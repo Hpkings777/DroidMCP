@@ -12,6 +12,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.droidmcp.agent.domain.AgentConfig
 import com.droidmcp.agent.domain.ExecutionTier
+import com.droidmcp.agent.domain.TunnelProviderType
 import com.droidmcp.agent.domain.WakeLockMode
 import com.google.crypto.tink.Aead
 import com.google.crypto.tink.KeyTemplates
@@ -37,10 +38,15 @@ private val Context.droidMcpDataStore: DataStore<Preferences> by preferencesData
 )
 
 @Singleton
-class SecureConfigStore @Inject constructor(
-    @ApplicationContext private val context: Context
+class SecureConfigStore internal constructor(
+    private val context: Context,
+    private val dataStore: DataStore<Preferences>
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Inject
+    constructor(@ApplicationContext context: Context) : this(context, context.droidMcpDataStore)
+
+    private val scopeJob = SupervisorJob()
+    private val scope = CoroutineScope(scopeJob + Dispatchers.IO)
     private val secureRandom = SecureRandom()
 
     private val aead: Aead by lazy { createAead() }
@@ -52,6 +58,11 @@ class SecureConfigStore @Inject constructor(
         scope.launch {
             initializeAndCollect()
         }
+    }
+
+    internal suspend fun close() {
+        scopeJob.cancel()
+        scopeJob.join()
     }
 
     private fun createAead(): Aead {
@@ -71,53 +82,21 @@ class SecureConfigStore @Inject constructor(
         }
     }
 
-    private suspend fun initializeAndCollect() {
-        val currentPrefs = context.droidMcpDataStore.data.first()
-        if (currentPrefs[KEY_BEARER_TOKEN_ENC].isNullOrBlank()) {
-            val freshToken = generateSecureBearerToken()
-            context.droidMcpDataStore.edit { prefs ->
-                prefs[KEY_BEARER_TOKEN_ENC] = encrypt(freshToken, AAD_BEARER)
-            }
-        }
-
-        context.droidMcpDataStore.data.collect { prefs ->
-            val bearer = decryptOrNull(prefs[KEY_BEARER_TOKEN_ENC], AAD_BEARER).orEmpty()
-            val ngrokToken = decryptOrNull(prefs[KEY_NGROK_TOKEN_ENC], AAD_NGROK).orEmpty()
-            _config.value = AgentConfig(
-                mcpBearerToken = bearer,
-                localPort = prefs[KEY_LOCAL_PORT] ?: DEFAULT_PORT,
-                bindAllInterfaces = prefs[KEY_BIND_ALL_INTERFACES] ?: false,
-                ngrokAuthToken = ngrokToken,
-                ngrokCustomDomain = prefs[KEY_NGROK_CUSTOM_DOMAIN].orEmpty(),
-                ngrokAutoStart = prefs[KEY_NGROK_AUTO_START] ?: false,
-                wakeLockMode = prefs[KEY_WAKE_LOCK_MODE]
-                    ?.let { runCatching { WakeLockMode.valueOf(it) }.getOrNull() }
-                    ?: WakeLockMode.ACTIVE_SESSION,
-                executionTier = prefs[KEY_EXECUTION_TIER]
-                    ?.let { runCatching { ExecutionTier.valueOf(it) }.getOrNull() }
-                    ?: ExecutionTier.GUARDED_CONTROL,
-                hitlTimeoutSec = prefs[KEY_HITL_TIMEOUT_SEC] ?: DEFAULT_HITL_TIMEOUT_SEC,
-                serviceDesiredRunning = prefs[KEY_SERVICE_DESIRED_RUNNING] ?: false
-            )
-        }
-    }
-
-    suspend fun awaitLoadedConfig(): AgentConfig {
-        val current = _config.value
-        if (current.mcpBearerToken.isNotBlank()) return current
-        val prefs = context.droidMcpDataStore.data.first()
-        var bearer = decryptOrNull(prefs[KEY_BEARER_TOKEN_ENC], AAD_BEARER).orEmpty()
-        if (bearer.isBlank()) {
-            bearer = generateSecureBearerToken()
-            context.droidMcpDataStore.edit { it[KEY_BEARER_TOKEN_ENC] = encrypt(bearer, AAD_BEARER) }
-        }
-        val loaded = AgentConfig(
+    private fun mapPreferences(prefs: Preferences, bearerOverride: String? = null): AgentConfig {
+        val bearer = bearerOverride ?: decryptOrNull(prefs[KEY_BEARER_TOKEN_ENC], AAD_BEARER).orEmpty()
+        val ngrokToken = decryptOrNull(prefs[KEY_NGROK_TOKEN_ENC], AAD_NGROK).orEmpty()
+        val provider = prefs[KEY_TUNNEL_PROVIDER]
+            ?.let { runCatching { TunnelProviderType.valueOf(it) }.getOrNull() }
+            ?: TunnelProviderType.NGROK
+        return AgentConfig(
             mcpBearerToken = bearer,
             localPort = prefs[KEY_LOCAL_PORT] ?: DEFAULT_PORT,
             bindAllInterfaces = prefs[KEY_BIND_ALL_INTERFACES] ?: false,
-            ngrokAuthToken = decryptOrNull(prefs[KEY_NGROK_TOKEN_ENC], AAD_NGROK).orEmpty(),
+            tunnelProvider = provider,
+            ngrokAuthToken = ngrokToken,
             ngrokCustomDomain = prefs[KEY_NGROK_CUSTOM_DOMAIN].orEmpty(),
             ngrokAutoStart = prefs[KEY_NGROK_AUTO_START] ?: false,
+            rateLimitRpm = sanitizeRateLimitRpm(prefs[KEY_RATE_LIMIT_RPM] ?: DEFAULT_RATE_LIMIT_RPM),
             wakeLockMode = prefs[KEY_WAKE_LOCK_MODE]
                 ?.let { runCatching { WakeLockMode.valueOf(it) }.getOrNull() }
                 ?: WakeLockMode.ACTIVE_SESSION,
@@ -127,6 +106,30 @@ class SecureConfigStore @Inject constructor(
             hitlTimeoutSec = prefs[KEY_HITL_TIMEOUT_SEC] ?: DEFAULT_HITL_TIMEOUT_SEC,
             serviceDesiredRunning = prefs[KEY_SERVICE_DESIRED_RUNNING] ?: false
         )
+    }
+
+    private suspend fun initializeAndCollect() {
+        val currentPrefs = dataStore.data.first()
+        if (currentPrefs[KEY_BEARER_TOKEN_ENC].isNullOrBlank()) {
+            val freshToken = generateSecureBearerToken()
+            dataStore.edit { prefs ->
+                prefs[KEY_BEARER_TOKEN_ENC] = encrypt(freshToken, AAD_BEARER)
+            }
+        }
+
+        dataStore.data.collect { prefs ->
+            _config.value = mapPreferences(prefs)
+        }
+    }
+
+    suspend fun awaitLoadedConfig(): AgentConfig {
+        val prefs = dataStore.data.first()
+        var bearer = decryptOrNull(prefs[KEY_BEARER_TOKEN_ENC], AAD_BEARER).orEmpty()
+        if (bearer.isBlank()) {
+            bearer = generateSecureBearerToken()
+            dataStore.edit { it[KEY_BEARER_TOKEN_ENC] = encrypt(bearer, AAD_BEARER) }
+        }
+        val loaded = mapPreferences(prefs, bearerOverride = bearer)
         _config.value = loaded
         return loaded
     }
@@ -139,7 +142,7 @@ class SecureConfigStore @Inject constructor(
 
     suspend fun rotateBearerToken(): String {
         val newToken = generateSecureBearerToken()
-        context.droidMcpDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[KEY_BEARER_TOKEN_ENC] = encrypt(newToken, AAD_BEARER)
         }
         return newToken
@@ -147,9 +150,22 @@ class SecureConfigStore @Inject constructor(
 
     suspend fun updateNetworkSettings(localPort: Int, bindAllInterfaces: Boolean) {
         val clampedPort = localPort.coerceIn(1024, 65535)
-        context.droidMcpDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[KEY_LOCAL_PORT] = clampedPort
             prefs[KEY_BIND_ALL_INTERFACES] = bindAllInterfaces
+        }
+    }
+
+    suspend fun updateTunnelProvider(provider: TunnelProviderType) {
+        dataStore.edit { prefs ->
+            prefs[KEY_TUNNEL_PROVIDER] = provider.name
+        }
+    }
+
+    suspend fun updateRateLimitRpm(rpm: Int) {
+        val sanitized = sanitizeRateLimitRpm(rpm)
+        dataStore.edit { prefs ->
+            prefs[KEY_RATE_LIMIT_RPM] = sanitized
         }
     }
 
@@ -163,7 +179,7 @@ class SecureConfigStore @Inject constructor(
             .removePrefix("https://")
             .removePrefix("http://")
             .trimEnd('/')
-        context.droidMcpDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             if (cleanToken.isBlank()) {
                 prefs.remove(KEY_NGROK_TOKEN_ENC)
             } else {
@@ -175,26 +191,26 @@ class SecureConfigStore @Inject constructor(
     }
 
     suspend fun updateWakeLockMode(mode: WakeLockMode) {
-        context.droidMcpDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[KEY_WAKE_LOCK_MODE] = mode.name
         }
     }
 
     suspend fun updateExecutionTier(tier: ExecutionTier) {
-        context.droidMcpDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[KEY_EXECUTION_TIER] = tier.name
         }
     }
 
     suspend fun updateHitlTimeoutSec(seconds: Int) {
         val clamped = seconds.coerceIn(5, 120)
-        context.droidMcpDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[KEY_HITL_TIMEOUT_SEC] = clamped
         }
     }
 
     suspend fun setServiceDesiredRunning(running: Boolean) {
-        context.droidMcpDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[KEY_SERVICE_DESIRED_RUNNING] = running
         }
     }
@@ -223,13 +239,22 @@ class SecureConfigStore @Inject constructor(
 
         const val DEFAULT_PORT = 8765
         const val DEFAULT_HITL_TIMEOUT_SEC = 15
+        const val DEFAULT_RATE_LIMIT_RPM = 120
+        val ALLOWED_RATE_LIMIT_PRESETS = listOf(60, 120, 300, 0)
+
+        fun sanitizeRateLimitRpm(rpm: Int): Int = when {
+            rpm <= 0 -> 0
+            else -> rpm.coerceIn(10, 10_000)
+        }
 
         private val KEY_BEARER_TOKEN_ENC = stringPreferencesKey("mcp_bearer_token_enc")
         private val KEY_LOCAL_PORT = intPreferencesKey("local_port")
         private val KEY_BIND_ALL_INTERFACES = booleanPreferencesKey("bind_all_interfaces")
+        private val KEY_TUNNEL_PROVIDER = stringPreferencesKey("tunnel_provider")
         private val KEY_NGROK_TOKEN_ENC = stringPreferencesKey("ngrok_auth_token_enc")
         private val KEY_NGROK_CUSTOM_DOMAIN = stringPreferencesKey("ngrok_custom_domain")
         private val KEY_NGROK_AUTO_START = booleanPreferencesKey("ngrok_auto_start")
+        private val KEY_RATE_LIMIT_RPM = intPreferencesKey("rate_limit_rpm")
         private val KEY_WAKE_LOCK_MODE = stringPreferencesKey("wake_lock_mode")
         private val KEY_EXECUTION_TIER = stringPreferencesKey("execution_tier")
         private val KEY_HITL_TIMEOUT_SEC = intPreferencesKey("hitl_timeout_sec")

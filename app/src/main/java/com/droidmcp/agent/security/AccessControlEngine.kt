@@ -2,7 +2,6 @@ package com.droidmcp.agent.security
 
 import com.droidmcp.agent.accessibility.DeviceToolExecutor
 import com.droidmcp.agent.accessibility.ToolExecutionResult
-import com.droidmcp.agent.data.config.SecureConfigStore
 import com.droidmcp.agent.data.db.AuditRepository
 import com.droidmcp.agent.data.db.PolicyRepository
 import com.droidmcp.agent.data.db.ToolPolicyEntity
@@ -56,12 +55,20 @@ class AgentActivityBus @Inject constructor() {
     private val _pillState = MutableStateFlow<AgentPillState>(AgentPillState.Idle)
     val pillState: StateFlow<AgentPillState> = _pillState.asStateFlow()
 
-    fun setExecuting(toolName: String, summary: String) {
-        _pillState.value = AgentPillState.Executing(toolName, summary)
+    fun setExecuting(toolName: String, summary: String, argsOneLiner: String = "") {
+        _pillState.value = AgentPillState.Executing(
+            toolName = toolName,
+            summary = summary,
+            argsOneLiner = argsOneLiner
+        )
     }
 
     fun setAwaitingHitl(request: HitlRequest, onDecision: (HitlDecision) -> Unit) {
         _pillState.value = AgentPillState.AwaitingHitl(request, onDecision)
+    }
+
+    fun setError(code: Int, message: String) {
+        _pillState.value = AgentPillState.Error(code = code, message = message)
     }
 
     fun setIdle() {
@@ -199,7 +206,11 @@ class AccessControlEngine(
         }
 
         // 4. Execute tool & broadcast live Dynamic Agent Pill status
-        activityBus.setExecuting(toolName, buildHumanSummary(toolName, args))
+        activityBus.setExecuting(
+            toolName = toolName,
+            summary = buildHumanSummary(toolName, args),
+            argsOneLiner = formatArgsOneLiner(sanitizedArgs)
+        )
         return try {
             val result = toolExecutor.executeTool(toolName, args)
             val duration = (clockMs() - startMs).coerceAtLeast(0L)
@@ -278,24 +289,42 @@ class AccessControlEngine(
             "transfer", "payment", "wire", "delete account", "factory reset"
         )
 
+        /**
+         * Pre-compiled word-bounded regexes so substrings inside innocuous words
+         * (e.g., "spinning", "wireless", "prototype", "opinion") do not false-positive.
+         */
+        private val SENSITIVE_KEYWORD_REGEXES: List<Regex> = SENSITIVE_KEYWORDS.map { keyword ->
+            Regex("""\b${Regex.escape(keyword)}\b""", RegexOption.IGNORE_CASE)
+        }
+
+        private val SECRET_KEY_REGEX = Regex(
+            """\b(?:password|passwd|passcode|token|secret|otp|pin|cvv|authtoken)\b""",
+            RegexOption.IGNORE_CASE
+        )
+
+        fun containsSensitiveKeywordText(text: String): Boolean {
+            if (text.isBlank()) return false
+            return SENSITIVE_KEYWORD_REGEXES.any { it.containsMatchIn(text) }
+        }
+
         fun hasSensitiveKeyword(args: JsonObject): Boolean {
-            val serialized = args.toString().lowercase()
-            return SENSITIVE_KEYWORDS.any { serialized.contains(it) }
+            for ((k, v) in args) {
+                if (containsSensitiveKeywordText(k)) return true
+                val rawValue = runCatching { v.jsonPrimitive.content }.getOrElse { v.toString() }
+                if (containsSensitiveKeywordText(rawValue)) return true
+            }
+            return false
         }
 
         fun sanitizeArgs(args: JsonObject): String {
             if (args.isEmpty()) return "{}"
             val sanitized = buildJsonObject {
                 for ((k, v) in args) {
-                    val lowerKey = k.lowercase()
-                    val isSecretKey = lowerKey.contains("password") ||
-                        lowerKey.contains("token") ||
-                        lowerKey.contains("secret") ||
-                        lowerKey.contains("otp") ||
-                        lowerKey.contains("pin")
+                    val normalizedKey = k.replace('_', ' ').replace('-', ' ')
+                    val isSecretKey = SECRET_KEY_REGEX.containsMatchIn(normalizedKey)
                     if (isSecretKey) {
                         put(k, JsonPrimitive("••••••••"))
-                    } else if (lowerKey == "text" && hasSensitiveKeyword(args)) {
+                    } else if (k.equals("text", ignoreCase = true) && hasSensitiveKeyword(args)) {
                         put(k, JsonPrimitive("[REDACTED_SENSITIVE_TEXT]"))
                     } else {
                         put(k, v)
@@ -303,6 +332,17 @@ class AccessControlEngine(
                 }
             }
             return sanitized.toString()
+        }
+
+        fun formatArgsOneLiner(sanitizedArgs: String): String {
+            val compact = sanitizedArgs.replace('\n', ' ').trim()
+            if (compact.isBlank() || compact == "{}") return ""
+            return compact
+                .removePrefix("{")
+                .removeSuffix("}")
+                .replace("\"", "")
+                .trim()
+                .take(80)
         }
 
         fun buildHumanSummary(toolName: String, args: JsonObject): String {
@@ -315,11 +355,14 @@ class AccessControlEngine(
                 "double_tap" -> "Agent double-tapping target"
                 "long_press" -> "Agent long-pressing target"
                 "swipe" -> "Agent swiping ${args["direction"]?.jsonPrimitive?.content ?: "custom"}"
+                "scroll_to" -> "Agent scrolling to '${args["query"]?.jsonPrimitive?.content ?: "target"}'"
                 "input_text" -> "Agent typing text into screen"
                 "press_key" -> "Agent pressing '${args["key"]?.jsonPrimitive?.content ?: "key"}'"
                 "take_screenshot" -> "Agent capturing screenshot"
                 "get_accessibility_tree" -> "Agent inspecting UI tree"
                 "find_nodes" -> "Agent searching '${args["query"]?.jsonPrimitive?.content ?: ""}'"
+                "wait_for_element" -> "Agent waiting for '${args["query"]?.jsonPrimitive?.content ?: "element"}'"
+                "wait_for_idle" -> "Agent waiting for UI to settle"
                 "launch_app" -> "Agent launching ${args["package_name"]?.jsonPrimitive?.content ?: "app"}"
                 "open_url" -> "Agent opening URL"
                 else -> "Agent executing $toolName"

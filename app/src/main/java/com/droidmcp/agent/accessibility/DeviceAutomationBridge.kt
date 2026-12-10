@@ -12,6 +12,7 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.Path
 import android.graphics.Rect
 import android.net.ConnectivityManager
@@ -91,11 +92,13 @@ class DeviceAutomationBridge @Inject constructor(
             "get_accessibility_tree" -> getAccessibilityTree(args)
             "find_nodes" -> findNodes(args)
             "wait_for_element" -> waitForElement(args)
+            "wait_for_idle" -> waitForIdle(args)
             "take_screenshot" -> takeScreenshot(args)
             "tap" -> performTap(args)
             "double_tap" -> performDoubleTap(args)
             "long_press" -> performLongPress(args)
             "swipe" -> performSwipe(args)
+            "scroll_to" -> performScrollTo(args)
             "input_text" -> performInputText(args)
             "press_key" -> performPressKey(args)
             "launch_app" -> launchApp(args)
@@ -201,69 +204,74 @@ class DeviceAutomationBridge @Inject constructor(
         )
     }
 
+    private suspend fun waitForIdle(args: JsonObject): ToolExecutionResult {
+        val svc = requireAccessibilityService()
+            ?: return errorResult("ERR_ACCESSIBILITY_DISABLED: Enable DroidMCP Accessibility Service.")
+        val stableMs = args.longArg("stable_ms", 500L).coerceIn(100L, 3_000L)
+        val timeoutMs = args.longArg("timeout_ms", 5_000L).coerceIn(stableMs, 15_000L)
+        val pollMs = args.longArg("poll_interval_ms", 150L).coerceIn(50L, 500L)
+
+        val outcome = awaitTreeIdle(
+            stableMs = stableMs,
+            timeoutMs = timeoutMs,
+            pollIntervalMs = pollMs,
+            nowMs = { SystemClock.elapsedRealtime() },
+            sleepFn = { delay(it) },
+            snapshotFingerprint = {
+                withContext(Dispatchers.Default) {
+                    val rawNodes = treeSerializer.fromAccessibilityNodes(svc.getAllWindowRoots(), 20)
+                    val tree = treeSerializer.serialize(
+                        rawRoots = rawNodes,
+                        foregroundPackage = getForegroundPackage(),
+                        interactiveOnly = false,
+                        maxDepth = 20
+                    )
+                    computeTreeFingerprint(tree)
+                }
+            }
+        )
+
+        val payload = buildJsonObject {
+            put("idle", outcome.idle)
+            put("stable_ms", stableMs)
+            put("elapsed_ms", outcome.elapsedMs)
+            put("polls", outcome.polls)
+        }
+        return if (outcome.idle) {
+            textResult(payload.toString(), "UI idle for ${stableMs}ms (elapsed ${outcome.elapsedMs}ms)")
+        } else {
+            ToolExecutionResult(
+                isError = true,
+                content = listOf(McpContentItem(type = "text", text = payload.toString())),
+                summary = "UI did not stabilize for ${stableMs}ms within ${timeoutMs}ms"
+            )
+        }
+    }
+
     private suspend fun takeScreenshot(args: JsonObject): ToolExecutionResult {
         val svc = requireAccessibilityService()
             ?: return errorResult("ERR_ACCESSIBILITY_DISABLED: Enable DroidMCP Accessibility Service.")
         val scale = args.floatArg("scale", 0.5f).coerceIn(0.2f, 1.0f)
         val quality = args.intArg("quality", 75).coerceIn(30, 100)
         val format = args.stringArg("format")?.lowercase() ?: "jpeg"
+        val redactStatusBar = args.boolArg("redact_status_bar", false)
 
         val captureResult = svc.captureScreenshotBitmap()
         val rawBitmap = captureResult.getOrElse { err ->
             return errorResult("ERR_SCREENSHOT_FAILED: ${err.message}")
         }
 
+        val statusBarHeightPx = if (redactStatusBar) getStatusBarHeightPx() else 0
+
         return withContext(Dispatchers.Default) {
-            var scaledBitmap: Bitmap? = null
-            try {
-                val targetW = (rawBitmap.width * scale).roundToInt().coerceAtLeast(1)
-                val targetH = (rawBitmap.height * scale).roundToInt().coerceAtLeast(1)
-                val outputBitmap = if (scale < 0.99f) {
-                    Bitmap.createScaledBitmap(rawBitmap, targetW, targetH, true).also {
-                        scaledBitmap = it
-                    }
-                } else {
-                    rawBitmap
-                }
-                val stream = ByteArrayOutputStream()
-                val (compressFormat, mimeType) = if (format == "webp") {
-                    val fmt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        Bitmap.CompressFormat.WEBP_LOSSY
-                    } else {
-                        @Suppress("DEPRECATION")
-                        Bitmap.CompressFormat.WEBP
-                    }
-                    fmt to "image/webp"
-                } else {
-                    Bitmap.CompressFormat.JPEG to "image/jpeg"
-                }
-                outputBitmap.compress(compressFormat, quality, stream)
-                val bytes = stream.toByteArray()
-                val base64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-
-                val metaJson = buildJsonObject {
-                    put("width", outputBitmap.width)
-                    put("height", outputBitmap.height)
-                    put("original_width", rawBitmap.width)
-                    put("original_height", rawBitmap.height)
-                    put("mimeType", mimeType)
-                    put("bytes", bytes.size)
-                }.toString()
-
-                ToolExecutionResult(
-                    isError = false,
-                    content = listOf(
-                        McpContentItem(type = "image", data = base64, mimeType = mimeType),
-                        McpContentItem(type = "text", text = metaJson)
-                    ),
-                    summary = "Captured ${outputBitmap.width}x${outputBitmap.height} $mimeType (${bytes.size / 1024} KB)"
-                )
-            } finally {
-                if (scaledBitmap != null && scaledBitmap !== rawBitmap) {
-                    scaledBitmap?.recycle()
-                }
-                rawBitmap.recycle()
-            }
+            encodeScreenshotBitmap(
+                rawBitmap = rawBitmap,
+                scale = scale,
+                quality = quality,
+                format = format,
+                redactStatusBar = redactStatusBar,
+                statusBarHeightPx = statusBarHeightPx
+            )
         }
     }
 
@@ -412,6 +420,75 @@ class DeviceAutomationBridge @Inject constructor(
             )
         } else {
             errorResult("Swipe gesture cancelled.")
+        }
+    }
+
+    private suspend fun performScrollTo(args: JsonObject): ToolExecutionResult {
+        val svc = requireAccessibilityService()
+            ?: return errorResult("ERR_ACCESSIBILITY_DISABLED: Enable DroidMCP Accessibility Service.")
+        val query = args.stringArg("query").orEmpty().trim()
+        if (query.isBlank()) return errorResult("Missing required argument: 'query'.")
+        val matchBy = args.stringArg("match_by") ?: "any"
+        val scrollDirection = args.stringArg("direction")?.lowercase()?.takeIf { it == "up" || it == "down" } ?: "down"
+        val maxAttempts = args.intArg("max_attempts", 5).coerceIn(1, 5)
+        val (screenW, screenH) = getDisplayDimensions()
+
+        // Scrolling "down" through content requires swiping finger "up" (and vice versa).
+        val swipeDirection = if (scrollDirection == "up") "down" else "up"
+
+        val result = executeScrollToLoop(
+            maxAttempts = maxAttempts,
+            screenWidth = screenW,
+            screenHeight = screenH,
+            findCandidate = {
+                withContext(Dispatchers.Default) {
+                    val rawNodes = treeSerializer.fromAccessibilityNodes(svc.getAllWindowRoots(), 25)
+                    val tree = treeSerializer.serialize(
+                        rawRoots = rawNodes,
+                        foregroundPackage = getForegroundPackage(),
+                        interactiveOnly = false,
+                        maxDepth = 25
+                    )
+                    treeSerializer.findMatchingNodes(tree, query, matchBy)
+                        .firstOrNull { isNodeVisibleInViewport(it.bounds, screenW, screenH) }
+                }
+            },
+            performScrollStep = {
+                val swipeRes = performSwipe(
+                    buildJsonObject {
+                        put("direction", swipeDirection)
+                        put("duration_ms", 320)
+                    }
+                )
+                !swipeRes.isError
+            },
+            settleDelay = { delay(350L) }
+        )
+
+        return if (result.found && result.matchedNode != null) {
+            val payload = buildJsonObject {
+                put("found", true)
+                put("query", query)
+                put("direction", scrollDirection)
+                put("attempts", result.attempts)
+                put("node", json.parseToJsonElement(json.encodeToString(result.matchedNode)))
+            }
+            textResult(
+                payload.toString(),
+                "Scrolled to '$query' (${result.matchedNode.node_id}) in ${result.attempts} attempt(s)"
+            )
+        } else {
+            val payload = buildJsonObject {
+                put("found", false)
+                put("query", query)
+                put("direction", scrollDirection)
+                put("attempts", result.attempts)
+            }
+            ToolExecutionResult(
+                isError = true,
+                content = listOf(McpContentItem(type = "text", text = payload.toString())),
+                summary = "Could not find '$query' after ${result.attempts} scroll attempt(s)"
+            )
         }
     }
 
@@ -738,6 +815,17 @@ class DeviceAutomationBridge @Inject constructor(
         }
     }
 
+    private fun getStatusBarHeightPx(): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            val topInset = wm.currentWindowMetrics.windowInsets
+                .getInsetsIgnoringVisibility(android.view.WindowInsets.Type.statusBars()).top
+            if (topInset > 0) return topInset
+        }
+        val resId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
+        return if (resId > 0) context.resources.getDimensionPixelSize(resId) else 72
+    }
+
     private fun findLiveNodeMatchingBounds(
         roots: List<AccessibilityNodeInfo>,
         target: NodeBounds
@@ -809,4 +897,196 @@ class DeviceAutomationBridge @Inject constructor(
         this[key]?.jsonPrimitive?.floatOrNull ?: default
 
     private data class Quad(val sx: Float, val sy: Float, val ex: Float, val ey: Float)
+
+    data class WaitForIdleOutcome(
+        val idle: Boolean,
+        val elapsedMs: Long,
+        val polls: Int
+    )
+
+    data class ScrollToOutcome(
+        val found: Boolean,
+        val attempts: Int,
+        val matchedNode: SerializedUiNode?
+    )
+
+    companion object {
+        fun computeTreeFingerprint(payload: AccessibilityTreePayload): String {
+            val sb = StringBuilder(256)
+            sb.append(payload.foregroundPackage.orEmpty()).append('|').append(payload.totalNodes).append('|')
+            fun walk(node: SerializedUiNode) {
+                sb.append(node.className).append(':')
+                    .append(node.text.orEmpty()).append(':')
+                    .append(node.contentDescription.orEmpty()).append(':')
+                    .append(node.bounds.left).append(',')
+                    .append(node.bounds.top).append(',')
+                    .append(node.bounds.right).append(',')
+                    .append(node.bounds.bottom).append(';')
+                node.children.forEach { walk(it) }
+            }
+            payload.roots.forEach { walk(it) }
+            return sb.toString()
+        }
+
+        suspend fun awaitTreeIdle(
+            stableMs: Long,
+            timeoutMs: Long,
+            pollIntervalMs: Long,
+            nowMs: () -> Long,
+            sleepFn: suspend (Long) -> Unit,
+            snapshotFingerprint: suspend () -> String
+        ): WaitForIdleOutcome {
+            val startedAt = nowMs()
+            var lastFingerprint = snapshotFingerprint()
+            var stableSince = startedAt
+            var polls = 1
+
+            while (true) {
+                val now = nowMs()
+                val elapsed = (now - startedAt).coerceAtLeast(0L)
+                if (now - stableSince >= stableMs) {
+                    return WaitForIdleOutcome(idle = true, elapsedMs = elapsed, polls = polls)
+                }
+                if (elapsed >= timeoutMs) {
+                    return WaitForIdleOutcome(idle = false, elapsedMs = elapsed, polls = polls)
+                }
+                sleepFn(pollIntervalMs)
+                val current = snapshotFingerprint()
+                polls++
+                val afterPoll = nowMs()
+                if (current != lastFingerprint) {
+                    lastFingerprint = current
+                    stableSince = afterPoll
+                }
+            }
+        }
+
+        fun isNodeVisibleInViewport(bounds: NodeBounds, screenWidth: Int, screenHeight: Int): Boolean {
+            if (bounds.width <= 0 || bounds.height <= 0) return false
+            val verticalMargin = (screenHeight * 0.04f).roundToInt()
+            val insideX = bounds.right > 0 && bounds.left < screenWidth
+            val insideY = bounds.centerY in verticalMargin..(screenHeight - verticalMargin)
+            return insideX && insideY
+        }
+
+        suspend fun executeScrollToLoop(
+            maxAttempts: Int,
+            screenWidth: Int,
+            screenHeight: Int,
+            findCandidate: suspend () -> SerializedUiNode?,
+            performScrollStep: suspend () -> Boolean,
+            settleDelay: suspend () -> Unit
+        ): ScrollToOutcome {
+            val clampedMax = maxAttempts.coerceIn(1, 5)
+            val initial = findCandidate()
+            if (initial != null && isNodeVisibleInViewport(initial.bounds, screenWidth, screenHeight)) {
+                return ScrollToOutcome(found = true, attempts = 0, matchedNode = initial)
+            }
+            var attempts = 0
+            while (attempts < clampedMax) {
+                attempts++
+                val scrolled = performScrollStep()
+                if (!scrolled) {
+                    return ScrollToOutcome(found = false, attempts = attempts, matchedNode = null)
+                }
+                settleDelay()
+                val found = findCandidate()
+                if (found != null && isNodeVisibleInViewport(found.bounds, screenWidth, screenHeight)) {
+                    return ScrollToOutcome(found = true, attempts = attempts, matchedNode = found)
+                }
+            }
+            return ScrollToOutcome(found = false, attempts = attempts, matchedNode = null)
+        }
+
+        fun redactStatusBarOnBitmap(source: Bitmap, statusBarHeightPx: Int): Bitmap {
+            val clampedHeight = statusBarHeightPx.coerceIn(0, source.height)
+            if (clampedHeight <= 0 || source.width <= 0) return source
+            val mutable = if (source.isMutable) {
+                source
+            } else {
+                source.copy(Bitmap.Config.ARGB_8888, true) ?: return source
+            }
+            val blackRow = IntArray(mutable.width) { Color.BLACK }
+            for (y in 0 until clampedHeight) {
+                mutable.setPixels(blackRow, 0, mutable.width, 0, y, mutable.width, 1)
+            }
+            return mutable
+        }
+
+        fun encodeScreenshotBitmap(
+            rawBitmap: Bitmap,
+            scale: Float,
+            quality: Int,
+            format: String,
+            redactStatusBar: Boolean,
+            statusBarHeightPx: Int
+        ): ToolExecutionResult {
+            var redactedBitmap: Bitmap? = null
+            var scaledBitmap: Bitmap? = null
+            try {
+                val preparedBitmap = if (redactStatusBar && statusBarHeightPx > 0) {
+                    redactStatusBarOnBitmap(rawBitmap, statusBarHeightPx).also {
+                        if (it !== rawBitmap) redactedBitmap = it
+                    }
+                } else {
+                    rawBitmap
+                }
+
+                val targetW = (preparedBitmap.width * scale).roundToInt().coerceAtLeast(1)
+                val targetH = (preparedBitmap.height * scale).roundToInt().coerceAtLeast(1)
+                val outputBitmap = if (scale < 0.99f) {
+                    Bitmap.createScaledBitmap(preparedBitmap, targetW, targetH, true).also {
+                        scaledBitmap = it
+                    }
+                } else {
+                    preparedBitmap
+                }
+
+                val stream = ByteArrayOutputStream()
+                val (compressFormat, mimeType, effectiveQuality) = when (format.lowercase()) {
+                    "png" -> Triple(Bitmap.CompressFormat.PNG, "image/png", 100)
+                    "webp" -> {
+                        val fmt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            Bitmap.CompressFormat.WEBP_LOSSY
+                        } else {
+                            @Suppress("DEPRECATION")
+                            Bitmap.CompressFormat.WEBP
+                        }
+                        Triple(fmt, "image/webp", quality)
+                    }
+                    else -> Triple(Bitmap.CompressFormat.JPEG, "image/jpeg", quality)
+                }
+                outputBitmap.compress(compressFormat, effectiveQuality, stream)
+                val bytes = stream.toByteArray()
+                val base64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+
+                val metaJson = buildJsonObject {
+                    put("width", outputBitmap.width)
+                    put("height", outputBitmap.height)
+                    put("original_width", rawBitmap.width)
+                    put("original_height", rawBitmap.height)
+                    put("mimeType", mimeType)
+                    put("bytes", bytes.size)
+                    put("redact_status_bar", redactStatusBar)
+                }.toString()
+
+                return ToolExecutionResult(
+                    isError = false,
+                    content = listOf(
+                        McpContentItem(type = "image", data = base64, mimeType = mimeType),
+                        McpContentItem(type = "text", text = metaJson)
+                    ),
+                    summary = "Captured ${outputBitmap.width}x${outputBitmap.height} $mimeType (${bytes.size / 1024} KB)"
+                )
+            } finally {
+                scaledBitmap?.let { bmp ->
+                    if (bmp !== rawBitmap && bmp !== redactedBitmap) bmp.recycle()
+                }
+                redactedBitmap?.let { bmp ->
+                    if (bmp !== rawBitmap) bmp.recycle()
+                }
+                rawBitmap.recycle()
+            }
+        }
+    }
 }

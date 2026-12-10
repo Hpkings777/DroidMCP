@@ -9,6 +9,8 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
+import io.ktor.server.application.ApplicationCallPipeline
+import io.ktor.server.application.call
 import io.ktor.server.application.install
 import io.ktor.server.cio.CIO
 import io.ktor.server.cio.CIOApplicationEngine
@@ -16,12 +18,14 @@ import io.ktor.server.engine.EmbeddedServer
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.request.header
+import io.ktor.server.request.path
 import io.ktor.server.request.receiveText
 import io.ktor.server.response.header
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
+import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
 import io.ktor.server.sse.SSE
 import io.ktor.server.sse.sse
@@ -39,24 +43,39 @@ import java.security.MessageDigest
 import java.util.ArrayDeque
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
+/**
+ * Per-peer sliding window rate limiter.
+ *
+ * - Set [maxRequestsPerMinute] <= 0 for unlimited mode (requests are still counted for RPM metrics).
+ * - Always keyed on the direct TCP peer address (never trusting spoofable `X-Forwarded-For` headers).
+ */
 class SlidingWindowRateLimiter(
-    private val maxRequestsPerMinute: Int = 120,
+    maxRequestsPerMinute: Int = 120,
     private val windowMs: Long = 60_000L,
     private val nowMs: () -> Long = { System.currentTimeMillis() }
 ) {
+    private val limit = AtomicInteger(maxRequestsPerMinute)
     private val buckets = ConcurrentHashMap<String, ArrayDeque<Long>>()
+
+    fun currentLimit(): Int = limit.get()
+
+    fun updateLimit(maxRequestsPerMinute: Int) {
+        limit.set(maxRequestsPerMinute)
+    }
 
     fun allow(clientKey: String): Boolean {
         val now = nowMs()
+        val currentMax = limit.get()
         val queue = buckets.computeIfAbsent(clientKey) { ArrayDeque() }
         synchronized(queue) {
             while (true) {
                 val oldest = queue.peekFirst() ?: break
                 if (now - oldest > windowMs) queue.pollFirst() else break
             }
-            if (queue.size >= maxRequestsPerMinute) {
+            if (currentMax > 0 && queue.size >= currentMax) {
                 return false
             }
             queue.addLast(now)
@@ -130,6 +149,16 @@ object McpSecurityValidator {
         return MessageDigest.isEqual(expectedBytes, providedBytes)
     }
 
+    /**
+     * Resolves the spoof-proof rate-limit & audit client key directly from the TCP peer address.
+     * Untrusted client headers such as `X-Forwarded-For` are intentionally ignored so callers
+     * cannot rotate spoofed headers to evade per-minute rate limits.
+     */
+    fun resolvePeerAddress(remoteAddress: String?): String {
+        val normalized = remoteAddress?.trim().orEmpty()
+        return normalized.ifBlank { "unknown" }
+    }
+
     fun isAllowedOrigin(originHeader: String?, customDomain: String = ""): Boolean {
         if (originHeader.isNullOrBlank()) return true
         val uri = runCatching { URI(originHeader) }.getOrNull() ?: return false
@@ -140,7 +169,11 @@ object McpSecurityValidator {
         if (host.endsWith(".ngrok-free.app") ||
             host.endsWith(".ngrok.app") ||
             host.endsWith(".ngrok.io") ||
-            host.endsWith(".ngrok-free.dev")
+            host.endsWith(".ngrok-free.dev") ||
+            host.endsWith(".lhr.life") ||
+            host.endsWith(".localhost.run") ||
+            host.endsWith(".serveo.net") ||
+            host.endsWith(".serveousercontent.com")
         ) {
             return true
         }
@@ -155,7 +188,7 @@ object McpSecurityValidator {
 fun Application.configureMcpRoutes(
     configProvider: () -> AgentConfig,
     rpcHandler: McpJsonRpcHandler,
-    rateLimiter: SlidingWindowRateLimiter = SlidingWindowRateLimiter(),
+    rateLimiter: SlidingWindowRateLimiter = SlidingWindowRateLimiter(configProvider().rateLimitRpm),
     sessionRegistry: McpSessionRegistry = McpSessionRegistry(),
     startedAtMs: Long = System.currentTimeMillis(),
     onRequestMetric: (rpm: Int, activeSessions: Int, toolName: String?) -> Unit = { _, _, _ -> },
@@ -171,8 +204,7 @@ fun Application.configureMcpRoutes(
 
     suspend fun enforceSecurity(call: ApplicationCall): String? {
         val cfg = configProvider()
-        val clientIp = call.request.header("X-Forwarded-For")?.substringBefore(",")?.trim()
-            ?: call.request.local.remoteAddress
+        val peerAddress = McpSecurityValidator.resolvePeerAddress(call.request.local.remoteAddress)
 
         val origin = call.request.header(HttpHeaders.Origin)
         if (!McpSecurityValidator.isAllowedOrigin(origin, cfg.ngrokCustomDomain)) {
@@ -195,107 +227,108 @@ fun Application.configureMcpRoutes(
             return null
         }
 
-        if (!rateLimiter.allow(clientIp)) {
+        if (!rateLimiter.allow(peerAddress)) {
+            val activeLimit = rateLimiter.currentLimit()
             call.response.header(HttpHeaders.RetryAfter, "60")
             call.respondText(
-                text = """{"error":"Too Many Requests: Rate limit 120 req/min exceeded"}""",
+                text = """{"error":"Too Many Requests: Rate limit $activeLimit req/min exceeded"}""",
                 contentType = ContentType.Application.Json,
                 status = HttpStatusCode.TooManyRequests
             )
             return null
         }
 
-        return clientIp
+        return peerAddress
+    }
+
+    intercept(ApplicationCallPipeline.Plugins) {
+        val normalizedPath = call.request.path().trimEnd('/')
+        if (normalizedPath == "/mcp" || normalizedPath == "/sse" || normalizedPath == "/messages") {
+            if (enforceSecurity(call) == null) {
+                finish()
+            }
+        }
     }
 
     routing {
-        // 1. Unauthenticated minimal health check for WatchdogWorker & Ngrok probes
+        // 1. Unauthenticated minimal health check for WatchdogWorker & tunnel probes
         get("/health") {
             val uptimeSec = ((System.currentTimeMillis() - startedAtMs) / 1000L).coerceAtLeast(0L)
             val body = buildJsonObject {
                 put("status", "ok")
                 put("uptime_sec", uptimeSec)
-                put("version", "1.0.0")
+                put("version", "1.1.0")
                 put("active_sessions", sessionRegistry.activeSessionCount())
             }.toString()
             call.respondText(body, ContentType.Application.Json, HttpStatusCode.OK)
         }
 
         // 2. MCP Streamable HTTP Transport (2025-03-26 / 2026-07-28)
-        post("/mcp") {
-            val clientIp = enforceSecurity(call) ?: return@post
-            val sessionId = sessionRegistry.touchStreamableSession(call.request.header("Mcp-Session-Id"))
-            call.response.header("Mcp-Session-Id", sessionId)
+        route("/mcp") {
+            post {
+                val clientIp = McpSecurityValidator.resolvePeerAddress(call.request.local.remoteAddress)
+                val sessionId = sessionRegistry.touchStreamableSession(call.request.header("Mcp-Session-Id"))
+                call.response.header("Mcp-Session-Id", sessionId)
 
-            val rawBody = call.receiveText()
-            var activeTool: String? = null
-            onActiveCallChanged(true)
-            val responseJson = try {
-                rpcHandler.handleMessage(rawBody, clientIp) { tool ->
-                    activeTool = tool
+                val rawBody = call.receiveText()
+                var activeTool: String? = null
+                onActiveCallChanged(true)
+                val responseJson = try {
+                    rpcHandler.handleMessage(rawBody, clientIp) { tool ->
+                        activeTool = tool
+                    }
+                } finally {
+                    onActiveCallChanged(false)
                 }
-            } finally {
-                onActiveCallChanged(false)
-            }
-            onRequestMetric(rateLimiter.currentGlobalRpm(), sessionRegistry.activeSessionCount(), activeTool)
+                onRequestMetric(rateLimiter.currentGlobalRpm(), sessionRegistry.activeSessionCount(), activeTool)
 
-            if (responseJson == null) {
-                call.respondText("", ContentType.Application.Json, HttpStatusCode.Accepted)
-            } else {
-                call.respondText(responseJson.toString(), ContentType.Application.Json, HttpStatusCode.OK)
-            }
-        }
-
-        delete("/mcp") {
-            enforceSecurity(call) ?: return@delete
-            call.request.header("Mcp-Session-Id")?.let { sessionRegistry.removeStreamableSession(it) }
-            onRequestMetric(rateLimiter.currentGlobalRpm(), sessionRegistry.activeSessionCount(), null)
-            call.respondText("""{"closed":true}""", ContentType.Application.Json, HttpStatusCode.OK)
-        }
-
-        sse("/mcp") {
-            val cfg = configProvider()
-            val authHeader = call.request.header(HttpHeaders.Authorization)
-            if (!McpSecurityValidator.verifyBearerToken(authHeader, cfg.mcpBearerToken)) {
-                send(ServerSentEvent(event = "error", data = """{"error":"Unauthorized"}"""))
-                return@sse
-            }
-            val (sessionId, channel) = sessionRegistry.registerSseSession()
-            onRequestMetric(rateLimiter.currentGlobalRpm(), sessionRegistry.activeSessionCount(), null)
-            try {
-                send(ServerSentEvent(event = "connected", data = """{"sessionId":"$sessionId"}"""))
-                for (event in channel) {
-                    send(event)
+                if (responseJson == null) {
+                    call.respondText("", ContentType.Application.Json, HttpStatusCode.Accepted)
+                } else {
+                    call.respondText(responseJson.toString(), ContentType.Application.Json, HttpStatusCode.OK)
                 }
-            } finally {
-                sessionRegistry.removeSseSession(sessionId)
+            }
+
+            delete {
+                call.request.header("Mcp-Session-Id")?.let { sessionRegistry.removeStreamableSession(it) }
                 onRequestMetric(rateLimiter.currentGlobalRpm(), sessionRegistry.activeSessionCount(), null)
+                call.respondText("""{"closed":true}""", ContentType.Application.Json, HttpStatusCode.OK)
+            }
+
+            sse {
+                val (sessionId, channel) = sessionRegistry.registerSseSession()
+                onRequestMetric(rateLimiter.currentGlobalRpm(), sessionRegistry.activeSessionCount(), null)
+                try {
+                    send(ServerSentEvent(event = "connected", data = """{"sessionId":"$sessionId"}"""))
+                    for (event in channel) {
+                        send(event)
+                    }
+                } finally {
+                    sessionRegistry.removeSseSession(sessionId)
+                    onRequestMetric(rateLimiter.currentGlobalRpm(), sessionRegistry.activeSessionCount(), null)
+                }
             }
         }
 
         // 3. Legacy MCP HTTP+SSE Transport (2024-11-05)
-        sse("/sse") {
-            val cfg = configProvider()
-            val authHeader = call.request.header(HttpHeaders.Authorization)
-            if (!McpSecurityValidator.verifyBearerToken(authHeader, cfg.mcpBearerToken)) {
-                send(ServerSentEvent(event = "error", data = """{"error":"Unauthorized"}"""))
-                return@sse
-            }
-            val (sessionId, channel) = sessionRegistry.registerSseSession()
-            onRequestMetric(rateLimiter.currentGlobalRpm(), sessionRegistry.activeSessionCount(), null)
-            try {
-                send(ServerSentEvent(event = "endpoint", data = "/messages?sessionId=$sessionId"))
-                for (event in channel) {
-                    send(event)
-                }
-            } finally {
-                sessionRegistry.removeSseSession(sessionId)
+        route("/sse") {
+            sse {
+                val (sessionId, channel) = sessionRegistry.registerSseSession()
                 onRequestMetric(rateLimiter.currentGlobalRpm(), sessionRegistry.activeSessionCount(), null)
+                try {
+                    send(ServerSentEvent(event = "endpoint", data = "/messages?sessionId=$sessionId"))
+                    for (event in channel) {
+                        send(event)
+                    }
+                } finally {
+                    sessionRegistry.removeSseSession(sessionId)
+                    onRequestMetric(rateLimiter.currentGlobalRpm(), sessionRegistry.activeSessionCount(), null)
+                }
             }
         }
 
         post("/messages") {
-            val clientIp = enforceSecurity(call) ?: return@post
+            val clientIp = McpSecurityValidator.resolvePeerAddress(call.request.local.remoteAddress)
             val sessionId = call.request.queryParameters["sessionId"].orEmpty()
             val channel = sessionRegistry.getSseChannel(sessionId)
             val rawBody = call.receiveText()
@@ -329,7 +362,7 @@ class McpHttpServer(
     private val rpcHandler: McpJsonRpcHandler
 ) {
     private var server: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
-    private val rateLimiter = SlidingWindowRateLimiter()
+    private var rateLimiter = SlidingWindowRateLimiter()
     private val sessionRegistry = McpSessionRegistry()
     private val totalRequestsCounter = AtomicLong(0L)
 
@@ -338,13 +371,23 @@ class McpHttpServer(
 
     var onActiveCallListener: ((Boolean) -> Unit)? = null
 
+    fun updateRateLimitRpm(rpm: Int) {
+        rateLimiter.updateLimit(rpm)
+    }
+
     @Synchronized
-    fun start(port: Int, bindAllInterfaces: Boolean): Result<Unit> {
+    fun start(
+        port: Int,
+        bindAllInterfaces: Boolean,
+        rateLimitRpm: Int = configProvider().rateLimitRpm
+    ): Result<Unit> {
         if (server != null) {
+            rateLimiter.updateLimit(rateLimitRpm)
             return Result.success(Unit)
         }
         val host = if (bindAllInterfaces) "0.0.0.0" else "127.0.0.1"
         val startTime = System.currentTimeMillis()
+        rateLimiter = SlidingWindowRateLimiter(maxRequestsPerMinute = rateLimitRpm)
         return runCatching {
             val engine = embeddedServer(CIO, port = port, host = host) {
                 configureMcpRoutes(
@@ -382,7 +425,7 @@ class McpHttpServer(
                 lastActiveTool = null,
                 lastError = null
             )
-            runCatching { Log.i(TAG, "Ktor CIO MCP server started on http://$host:$port") }
+            runCatching { Log.i(TAG, "Ktor CIO MCP server started on http://$host:$port (rateLimit=$rateLimitRpm rpm)") }
             Unit
         }.onFailure { err ->
             runCatching { Log.e(TAG, "Failed to start Ktor MCP server: ${err.message}", err) }

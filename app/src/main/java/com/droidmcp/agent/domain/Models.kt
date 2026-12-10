@@ -27,6 +27,38 @@ enum class ExecutionTier(val displayName: String, val shortLabel: String, val de
     )
 }
 
+enum class TunnelProviderType(
+    val displayName: String,
+    val shortLabel: String,
+    val subtitle: String,
+    val requiresBinary: Boolean
+) {
+    NGROK(
+        displayName = "Ngrok (v3 Native)",
+        shortLabel = "Ngrok",
+        subtitle = "Official ngrok v3 via bundled libngrok.so (authtoken passed via env)",
+        requiresBinary = true
+    ),
+    SSH_LOCALHOST_RUN(
+        displayName = "SSH — localhost.run",
+        shortLabel = "localhost.run",
+        subtitle = "Free, zero-binary pure-JVM SSH reverse tunnel (no signup required)",
+        requiresBinary = false
+    ),
+    SSH_SERVEO(
+        displayName = "SSH — serveo.net",
+        shortLabel = "serveo.net",
+        subtitle = "Free, zero-binary pure-JVM SSH reverse tunnel via serveo.net",
+        requiresBinary = false
+    ),
+    LOCALHOST_ONLY(
+        displayName = "Localhost Only",
+        shortLabel = "Local Only",
+        subtitle = "No outbound tunnel — loopback, LAN, or ADB port forwarding only",
+        requiresBinary = false
+    )
+}
+
 enum class ToolCategory(val label: String) {
     PERCEPTION("Perception"),
     ACTION("Action"),
@@ -37,9 +69,11 @@ data class AgentConfig(
     val mcpBearerToken: String = "",
     val localPort: Int = 8765,
     val bindAllInterfaces: Boolean = false,
+    val tunnelProvider: TunnelProviderType = TunnelProviderType.NGROK,
     val ngrokAuthToken: String = "",
     val ngrokCustomDomain: String = "",
     val ngrokAutoStart: Boolean = false,
+    val rateLimitRpm: Int = 120,
     val wakeLockMode: WakeLockMode = WakeLockMode.ACTIVE_SESSION,
     val executionTier: ExecutionTier = ExecutionTier.GUARDED_CONTROL,
     val hitlTimeoutSec: Int = 15,
@@ -137,11 +171,17 @@ sealed interface AgentPillState {
     data class Executing(
         val toolName: String,
         val summary: String,
+        val argsOneLiner: String = "",
         val startedAtMs: Long = System.currentTimeMillis()
     ) : AgentPillState
     data class AwaitingHitl(
         val request: HitlRequest,
         val onDecision: (HitlDecision) -> Unit
+    ) : AgentPillState
+    data class Error(
+        val code: Int,
+        val message: String,
+        val timestampMs: Long = System.currentTimeMillis()
     ) : AgentPillState
 }
 

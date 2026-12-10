@@ -19,11 +19,12 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.droidmcp.agent.data.config.SecureConfigStore
 import com.droidmcp.agent.data.db.PolicyRepository
+import com.droidmcp.agent.domain.TunnelProviderType
 import com.droidmcp.agent.domain.TunnelState
 import com.droidmcp.agent.domain.WakeLockMode
 import com.droidmcp.agent.mcp.McpHttpServer
 import com.droidmcp.agent.mcp.McpToolCatalog
-import com.droidmcp.agent.tunnel.NgrokTunnelManager
+import com.droidmcp.agent.tunnel.TunnelManager
 import com.example.MainActivity
 import com.example.R
 import dagger.hilt.android.AndroidEntryPoint
@@ -41,7 +42,7 @@ class McpHostForegroundService : Service() {
     @Inject lateinit var configStore: SecureConfigStore
     @Inject lateinit var policyRepository: PolicyRepository
     @Inject lateinit var mcpHttpServer: McpHttpServer
-    @Inject lateinit var ngrokTunnelManager: NgrokTunnelManager
+    @Inject lateinit var tunnelManager: TunnelManager
     @Inject lateinit var overlayController: DynamicAgentOverlayController
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -96,12 +97,18 @@ class McpHostForegroundService : Service() {
                     configStore.setServiceDesiredRunning(true)
 
                     applyWakeLockPolicy(cfg.wakeLockMode)
-                    mcpHttpServer.start(cfg.localPort, cfg.bindAllInterfaces)
+                    mcpHttpServer.start(cfg.localPort, cfg.bindAllInterfaces, cfg.rateLimitRpm)
                     overlayController.attachIfPermitted()
                     WatchdogWorker.schedulePeriodic(applicationContext)
 
-                    if (cfg.ngrokAutoStart && cfg.ngrokAuthToken.isNotBlank()) {
-                        ngrokTunnelManager.start(
+                    val canAutoStartTunnel = cfg.ngrokAutoStart && when (cfg.tunnelProvider) {
+                        TunnelProviderType.NGROK -> cfg.ngrokAuthToken.isNotBlank()
+                        TunnelProviderType.SSH_LOCALHOST_RUN, TunnelProviderType.SSH_SERVEO -> true
+                        TunnelProviderType.LOCALHOST_ONLY -> false
+                    }
+                    if (canAutoStartTunnel) {
+                        tunnelManager.start(
+                            providerType = cfg.tunnelProvider,
                             port = cfg.localPort,
                             authToken = cfg.ngrokAuthToken,
                             customDomain = cfg.ngrokCustomDomain
@@ -134,7 +141,7 @@ class McpHostForegroundService : Service() {
     private fun stopEverything() {
         mcpHttpServer.onActiveCallListener = null
         mcpHttpServer.stop()
-        ngrokTunnelManager.stop()
+        tunnelManager.stop()
         overlayController.detach()
         releaseLocks()
     }
@@ -144,12 +151,13 @@ class McpHostForegroundService : Service() {
             combine(
                 configStore.config,
                 mcpHttpServer.metrics,
-                ngrokTunnelManager.state,
+                tunnelManager.state,
                 policyRepository.enabledToolCount
             ) { cfg, metrics, tunnel, enabledCount ->
+                val providerLabel = cfg.tunnelProvider.shortLabel
                 val tunnelLabel = when (tunnel) {
-                    is TunnelState.Online -> "Ngrok Online"
-                    is TunnelState.Connecting -> "Ngrok Connecting"
+                    is TunnelState.Online -> "$providerLabel Online"
+                    is TunnelState.Connecting -> "$providerLabel Connecting"
                     is TunnelState.BinaryMissing -> "Local Only"
                     is TunnelState.Error -> "Tunnel Retry"
                     TunnelState.Disconnected -> "Local Only"
@@ -164,11 +172,12 @@ class McpHostForegroundService : Service() {
             }
         }
 
-        // React to WakeLockMode changes dynamically while running
+        // React to WakeLockMode & rate limit changes dynamically while running
         serviceScope.launch {
             configStore.config.collect { cfg ->
                 if (mcpHttpServer.metrics.value.isRunning) {
                     applyWakeLockPolicy(cfg.wakeLockMode)
+                    mcpHttpServer.updateRateLimitRpm(cfg.rateLimitRpm)
                 }
             }
         }
@@ -176,9 +185,10 @@ class McpHostForegroundService : Service() {
 
     private fun updateOngoingNotification() {
         val cfg = configStore.config.value
-        val tunnelLabel = when (ngrokTunnelManager.state.value) {
-            is TunnelState.Online -> "Ngrok Online"
-            is TunnelState.Connecting -> "Ngrok Connecting"
+        val providerLabel = cfg.tunnelProvider.shortLabel
+        val tunnelLabel = when (tunnelManager.state.value) {
+            is TunnelState.Online -> "$providerLabel Online"
+            is TunnelState.Connecting -> "$providerLabel Connecting"
             else -> "Local Only"
         }
         val text = "Local :${cfg.localPort} • $tunnelLabel • ${McpToolCatalog.allTools.size} Tools Ready"

@@ -45,12 +45,13 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.droidmcp.agent.domain.AgentPillState
 import com.droidmcp.agent.domain.TunnelState
-import com.droidmcp.agent.service.DynamicAgentPill
+import com.droidmcp.agent.mcp.McpToolCatalog
 import com.droidmcp.agent.ui.DroidMcpViewModel
 import com.droidmcp.agent.ui.screens.AuditInspectorScreen
 import com.droidmcp.agent.ui.screens.DashboardScreen
 import com.droidmcp.agent.ui.screens.SurvivalScreen
 import com.droidmcp.agent.ui.screens.ToolsAclScreen
+import com.droidmcp.agent.ui.theme.AgentPill
 import com.droidmcp.agent.ui.theme.LiquidAmbientBackdrop
 import com.droidmcp.agent.ui.theme.LiquidGlassBottomPillBar
 import com.droidmcp.agent.ui.theme.NavTabItem
@@ -113,6 +114,7 @@ fun DroidMcpRootApp(
     val blockedPackages by viewModel.blockedPackages.collectAsStateWithLifecycle()
     val auditLogs by viewModel.auditLogs.collectAsStateWithLifecycle()
     val pillState by viewModel.pillState.collectAsStateWithLifecycle()
+    val isOverlayAttached by viewModel.isOverlayAttached.collectAsStateWithLifecycle()
     val localLanIp by viewModel.localLanIp.collectAsStateWithLifecycle()
     val diagnosticResult by viewModel.diagnosticResult.collectAsStateWithLifecycle()
     val runningDiagnostic by viewModel.runningDiagnostic.collectAsStateWithLifecycle()
@@ -159,7 +161,7 @@ fun DroidMcpRootApp(
     }
 
     val enabledToolsCount = remember(toolPolicies) {
-        if (toolPolicies.isEmpty()) 16 else toolPolicies.count { it.enabled }
+        if (toolPolicies.isEmpty()) McpToolCatalog.allTools.size else toolPolicies.count { it.enabled }
     }
 
     LiquidAmbientBackdrop(orbMode = orbMode) {
@@ -214,7 +216,7 @@ fun DroidMcpRootApp(
                             onRotateToken = viewModel::rotateBearerToken,
                             onSelectTier = viewModel::updateExecutionTier,
                             onBuildMcpConfig = viewModel::buildMcpClientConfigJson,
-                            onSaveSettings = viewModel::saveServerAndNgrokSettings
+                            onSaveSettings = viewModel::saveServerAndTunnelSettings
                         )
 
                         ROUTE_SURVIVAL -> SurvivalScreen(
@@ -247,18 +249,24 @@ fun DroidMcpRootApp(
                         ROUTE_AUDIT -> AuditInspectorScreen(
                             logs = auditLogs,
                             onClearLogs = viewModel::clearAuditLogs,
-                            onExportJson = viewModel::exportAuditLogsJson
+                            onExportFile = viewModel::exportAuditLogsToFile
                         )
                     }
 
-                    // In-app Dynamic Agent Pill & HITL Approval banner (works even before overlay permission is granted)
-                    if (pillState !is AgentPillState.Idle) {
+                    // Single-source-of-truth in-app fallback: renders only when the system overlay
+                    // is not attached so there is never more than one pill visible on screen.
+                    if (!isOverlayAttached && pillState !is AgentPillState.Idle) {
                         Box(
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
                                 .padding(top = 6.dp)
                         ) {
-                            DynamicAgentPill(state = pillState)
+                            AgentPill(
+                                state = pillState,
+                                tunnelState = tunnelState,
+                                tunnelProvider = config.tunnelProvider,
+                                isVisible = true
+                            )
                         }
                     }
 

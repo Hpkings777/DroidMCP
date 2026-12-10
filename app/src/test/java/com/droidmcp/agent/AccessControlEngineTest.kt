@@ -193,4 +193,65 @@ class AccessControlEngineTest {
         assertEquals(1, promptCount)
         assertEquals(2, executed.size)
     }
+
+    @Test
+    fun sensitiveKeywordsAreWordBoundedAndAvoidSubstringFalsePositives() = runTest {
+        // Positive matches must trigger HITL in GUARDED_CONTROL even for read-only find_nodes
+        var hitlPrompts = 0
+        val (engine, _, _) = createFixture(
+            tier = ExecutionTier.GUARDED_CONTROL,
+            hitlDecisionProvider = {
+                hitlPrompts++
+                HitlDecision.ALLOW_ONCE
+            }
+        )
+
+        // Substrings inside innocuous words must NOT trigger HITL
+        val nonSensitiveQueries = listOf("spinning wheel", "wireless audio", "prototype build", "my opinion")
+        for (q in nonSensitiveQueries) {
+            val res = engine.evaluateAndExecute("find_nodes", buildJsonObject { put("query", q) })
+            assertTrue("Expected '$q' to succeed", res.isSuccess)
+        }
+        assertEquals("Innocuous substrings must not false-positive HITL", 0, hitlPrompts)
+
+        // Exact word-bounded sensitive keywords MUST trigger HITL
+        val sensitiveQueries = listOf("enter pin 1234", "verify otp code", "wire transfer")
+        for (q in sensitiveQueries) {
+            val res = engine.evaluateAndExecute("find_nodes", buildJsonObject { put("query", q) })
+            assertTrue(res.isSuccess)
+        }
+        assertEquals(sensitiveQueries.size, hitlPrompts)
+    }
+
+    @Test
+    fun waitForIdleIsReadOnlyWhileScrollToRequiresActionPolicy() = runTest {
+        val (observeEngine, observeAudits, observeExecuted) = createFixture(tier = ExecutionTier.OBSERVE_ONLY)
+
+        // wait_for_idle is PERCEPTION, non-mutating -> permitted in OBSERVE_ONLY
+        val idleRes = observeEngine.evaluateAndExecute("wait_for_idle", buildJsonObject { put("stable_ms", 500) })
+        assertTrue(idleRes.isSuccess)
+        assertEquals(listOf("wait_for_idle"), observeExecuted)
+
+        // scroll_to is ACTION, mutating -> blocked in OBSERVE_ONLY
+        val scrollBlocked = observeEngine.evaluateAndExecute("scroll_to", buildJsonObject { put("query", "About") })
+        assertTrue(scrollBlocked.isFailure)
+        val err = scrollBlocked.exceptionOrNull() as JsonRpcErrorException
+        assertEquals(AccessControlEngine.ERR_OBSERVE_ONLY, err.code)
+        assertEquals("TIER_BLOCKED", observeAudits.last().status)
+
+        // scroll_to in GUARDED_CONTROL triggers HITL
+        var promptedTool: String? = null
+        val (guardedEngine, _, guardedExecuted) = createFixture(
+            tier = ExecutionTier.GUARDED_CONTROL,
+            hitlDecisionProvider = { req ->
+                promptedTool = req.toolName
+                HitlDecision.ALLOW_ONCE
+            }
+        )
+        val scrollOk = guardedEngine.evaluateAndExecute("scroll_to", buildJsonObject { put("query", "About") })
+        assertTrue(scrollOk.isSuccess)
+        assertEquals("scroll_to", promptedTool)
+        assertEquals(listOf("scroll_to"), guardedExecuted)
+    }
 }
+

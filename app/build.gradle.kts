@@ -152,9 +152,10 @@ dependencies {
   implementation(libs.ktor.serialization.kotlinx.json)
   implementation(libs.kotlinx.serialization.json)
 
-  // Crypto (Tink) + Networking (OkHttp for local health & ngrok API polling)
+  // Crypto (Tink) + Networking (OkHttp for local health & ngrok API polling) + Pure-JVM SSH tunnel
   implementation(libs.tink.android)
   implementation(libs.okhttp)
+  implementation(libs.mwiede.jsch)
 
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)

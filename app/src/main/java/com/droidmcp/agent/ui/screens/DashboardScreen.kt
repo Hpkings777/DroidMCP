@@ -48,11 +48,15 @@ import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -82,10 +86,12 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.droidmcp.agent.data.config.SecureConfigStore
 import com.droidmcp.agent.domain.AgentConfig
 import com.droidmcp.agent.domain.AgentPillState
 import com.droidmcp.agent.domain.ExecutionTier
 import com.droidmcp.agent.domain.ServerMetrics
+import com.droidmcp.agent.domain.TunnelProviderType
 import com.droidmcp.agent.domain.TunnelState
 import com.droidmcp.agent.ui.theme.LiquidGlassCard
 import com.droidmcp.agent.ui.theme.LiquidSectionHeader
@@ -120,7 +126,7 @@ fun DashboardScreen(
     onRotateToken: () -> Unit,
     onSelectTier: (ExecutionTier) -> Unit,
     onBuildMcpConfig: () -> String,
-    onSaveSettings: (Int, Boolean, String, String, Boolean, Int) -> Unit,
+    onSaveSettings: (Int, Boolean, TunnelProviderType, String, String, Boolean, Int, Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -152,7 +158,7 @@ fun DashboardScreen(
             is AgentPillState.Executing -> pillState.summary
             else -> "Agent Executing"
         }
-        OrbMode.TUNNEL_LIVE -> "Public Ngrok Tunnel Live"
+        OrbMode.TUNNEL_LIVE -> "Public ${config.tunnelProvider.shortLabel} Tunnel Live"
         OrbMode.LOCAL_ACTIVE -> "Local MCP Server Active"
         OrbMode.IDLE -> "MCP Engine Standby"
     }
@@ -392,8 +398,9 @@ fun DashboardScreen(
                 }
             }
 
-            // Public Ngrok Tunnel Card
+            // Public Tunnel Card (Ngrok / Pure-JVM SSH / Localhost Only)
             item {
+                val provider = config.tunnelProvider
                 val tunnelColor = when (tunnelState) {
                     is TunnelState.Online -> palette.emerald
                     is TunnelState.Connecting -> palette.amber
@@ -417,18 +424,25 @@ fun DashboardScreen(
                                 modifier = Modifier.size(20.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Public Ngrok Tunnel",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = palette.primaryText
-                            )
+                            Column {
+                                Text(
+                                    text = "Public Tunnel",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = palette.primaryText
+                                )
+                                Text(
+                                    text = provider.displayName,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.mutedText
+                                )
+                            }
                         }
                         val pillLabel = when (tunnelState) {
-                            is TunnelState.Online -> "${tunnelState.latencyMs}ms"
+                            is TunnelState.Online -> if (tunnelState.latencyMs > 0L) "${tunnelState.latencyMs}ms" else "Online"
                             TunnelState.Connecting -> "Connecting"
                             TunnelState.BinaryMissing -> "Binary Needed"
                             is TunnelState.Error -> "Error"
-                            TunnelState.Disconnected -> "Offline"
+                            TunnelState.Disconnected -> if (provider == TunnelProviderType.LOCALHOST_ONLY) "Local Only" else "Offline"
                         }
                         StatusBadgePill(text = pillLabel, color = tunnelColor)
                     }
@@ -451,22 +465,18 @@ fun DashboardScreen(
 
                         TunnelState.BinaryMissing -> {
                             Text(
-                                text = "Bundle arm64-v8a libngrok.so via scripts/fetch_ngrok_arm64.sh and rebuild to enable public HTTPS tunneling.",
+                                text = "libngrok.so is not bundled. Switch to SSH (localhost.run / serveo.net) in Settings for zero-binary tunneling, or run scripts/fetch_ngrok_arm64.sh.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.mutedText
                             )
                             Spacer(modifier = Modifier.height(8.dp))
-                            Text(
-                                text = "./scripts/fetch_ngrok_arm64.sh",
-                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
-                                color = palette.cyan,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(palette.codeSurface)
-                                    .border(1.dp, palette.divider, RoundedCornerShape(10.dp))
-                                    .padding(10.dp)
-                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = { showSettingsSheet = true },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(14.dp)
+                                ) { Text("Switch Provider") }
+                            }
                         }
 
                         is TunnelState.Error -> {
@@ -489,8 +499,14 @@ fun DashboardScreen(
                         }
 
                         TunnelState.Connecting -> {
+                            val connectingMsg = when (provider) {
+                                TunnelProviderType.NGROK -> "Establishing TLS tunnel via Ngrok & polling 127.0.0.1:4040..."
+                                TunnelProviderType.SSH_LOCALHOST_RUN -> "Opening pure-JVM SSH reverse tunnel to localhost.run..."
+                                TunnelProviderType.SSH_SERVEO -> "Opening pure-JVM SSH reverse tunnel to serveo.net..."
+                                TunnelProviderType.LOCALHOST_ONLY -> "Localhost Only mode active."
+                            }
                             Text(
-                                text = "Establishing TLS tunnel to Ngrok edge & polling 127.0.0.1:4040...",
+                                text = connectingMsg,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.mutedText
                             )
@@ -502,32 +518,44 @@ fun DashboardScreen(
                         }
 
                         TunnelState.Disconnected -> {
+                            val disconnectedMsg = when (provider) {
+                                TunnelProviderType.LOCALHOST_ONLY ->
+                                    "Outbound tunneling is disabled. Connect over loopback, ADB forward, or LAN."
+                                TunnelProviderType.SSH_LOCALHOST_RUN ->
+                                    "Zero-binary pure-JVM SSH tunnel ready. No signup or native binary required — forwards port :${config.localPort} over HTTPS."
+                                TunnelProviderType.SSH_SERVEO ->
+                                    "Zero-binary pure-JVM SSH tunnel via serveo.net ready — forwards port :${config.localPort} over HTTPS."
+                                TunnelProviderType.NGROK -> when {
+                                    !ngrokBinaryAvailable ->
+                                        "libngrok.so not found. Switch to SSH (localhost.run) in Settings for zero-binary HTTPS tunneling, or bundle libngrok.so."
+                                    config.ngrokAuthToken.isBlank() ->
+                                        "libngrok.so detected! Add your Ngrok Authtoken in Settings (passed safely via env) to publish an HTTPS endpoint."
+                                    else ->
+                                        "Ready to expose port :${config.localPort} over an authenticated HTTPS Ngrok tunnel."
+                                }
+                            }
                             Text(
-                                text = if (!ngrokBinaryAvailable) {
-                                    "Local MCP is ready. To expose publicly over HTTPS, run scripts/fetch_ngrok_arm64.sh and add your Ngrok Authtoken."
-                                } else if (config.ngrokAuthToken.isBlank()) {
-                                    "libngrok.so detected! Add your Ngrok Authtoken in Settings to publish an HTTPS MCP endpoint."
-                                } else {
-                                    "Ready to expose port :${config.localPort} over an authenticated HTTPS Ngrok tunnel."
-                                },
+                                text = disconnectedMsg,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.mutedText
                             )
                             Spacer(modifier = Modifier.height(12.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(
-                                    onClick = onStartTunnel,
-                                    modifier = Modifier.weight(1f).testTag("start_tunnel_button"),
-                                    shape = RoundedCornerShape(14.dp)
-                                ) {
-                                    Text("Start Tunnel")
+                                if (provider != TunnelProviderType.LOCALHOST_ONLY) {
+                                    Button(
+                                        onClick = onStartTunnel,
+                                        modifier = Modifier.weight(1f).testTag("start_tunnel_button"),
+                                        shape = RoundedCornerShape(14.dp)
+                                    ) {
+                                        Text("Start Tunnel")
+                                    }
                                 }
                                 OutlinedButton(
                                     onClick = { showSettingsSheet = true },
                                     modifier = Modifier.weight(1f),
                                     shape = RoundedCornerShape(14.dp)
                                 ) {
-                                    Text("Token & Domain", color = palette.primaryText)
+                                    Text("Provider & Settings", color = palette.primaryText)
                                 }
                             }
                         }
@@ -728,8 +756,8 @@ fun DashboardScreen(
         ServerNgrokSettingsSheet(
             config = config,
             onDismiss = { showSettingsSheet = false },
-            onSave = { port, bindAll, token, domain, autoStart, timeout ->
-                onSaveSettings(port, bindAll, token, domain, autoStart, timeout)
+            onSave = { port, bindAll, provider, token, domain, autoStart, timeout, rateLimitRpm ->
+                onSaveSettings(port, bindAll, provider, token, domain, autoStart, timeout, rateLimitRpm)
                 showSettingsSheet = false
                 Toast.makeText(context, "Settings saved securely", Toast.LENGTH_SHORT).show()
             }
@@ -769,15 +797,18 @@ private fun FrostedCircleIconButton(
 private fun ServerNgrokSettingsSheet(
     config: AgentConfig,
     onDismiss: () -> Unit,
-    onSave: (Int, Boolean, String, String, Boolean, Int) -> Unit
+    onSave: (Int, Boolean, TunnelProviderType, String, String, Boolean, Int, Int) -> Unit
 ) {
     val palette = LocalLiquidGlass.current
     var portText by remember(config.localPort) { mutableStateOf(config.localPort.toString()) }
     var bindAll by remember(config.bindAllInterfaces) { mutableStateOf(config.bindAllInterfaces) }
+    var selectedProvider by remember(config.tunnelProvider) { mutableStateOf(config.tunnelProvider) }
+    var providerMenuExpanded by remember { mutableStateOf(false) }
     var ngrokToken by remember(config.ngrokAuthToken) { mutableStateOf(config.ngrokAuthToken) }
     var ngrokDomain by remember(config.ngrokCustomDomain) { mutableStateOf(config.ngrokCustomDomain) }
     var ngrokAuto by remember(config.ngrokAutoStart) { mutableStateOf(config.ngrokAutoStart) }
     var hitlTimeoutText by remember(config.hitlTimeoutSec) { mutableStateOf(config.hitlTimeoutSec.toString()) }
+    var selectedRateLimitRpm by remember(config.rateLimitRpm) { mutableStateOf(config.rateLimitRpm) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -793,7 +824,7 @@ private fun ServerNgrokSettingsSheet(
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("Server & Ngrok Configuration", style = MaterialTheme.typography.titleLarge, color = palette.primaryText)
+            Text("Server & Tunnel Configuration", style = MaterialTheme.typography.titleLarge, color = palette.primaryText)
 
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
@@ -818,6 +849,57 @@ private fun ServerNgrokSettingsSheet(
                 )
             }
 
+            // Rate Limit Selector (60 / 120 / 300 / Unlimited)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "MCP Rate Limit (req / min)",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = palette.primaryText
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(palette.codeSurface)
+                        .border(1.dp, palette.divider, RoundedCornerShape(14.dp))
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    SecureConfigStore.ALLOWED_RATE_LIMIT_PRESETS.forEach { preset ->
+                        val isSelected = selectedRateLimitRpm == preset
+                        val label = if (preset == 0) "Unlimited" else "$preset"
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    if (isSelected) palette.cyan.copy(alpha = if (palette.isDark) 0.28f else 0.18f)
+                                    else Color.Transparent
+                                )
+                                .border(
+                                    width = if (isSelected) 1.dp else 0.dp,
+                                    color = if (isSelected) palette.cyan.copy(alpha = 0.85f) else Color.Transparent,
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                .clickable { selectedRateLimitRpm = preset }
+                                .padding(vertical = 8.dp)
+                                .testTag("rate_limit_$preset"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                                ),
+                                color = if (isSelected) palette.cyan else palette.mutedText,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -826,7 +908,7 @@ private fun ServerNgrokSettingsSheet(
                 Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                     Text("Bind All Interfaces (0.0.0.0)", style = MaterialTheme.typography.titleSmall, color = palette.primaryText)
                     Text(
-                        "Off = loopback 127.0.0.1 only (recommended with ADB/Ngrok)",
+                        "Off = loopback 127.0.0.1 only (recommended with ADB / Tunnel)",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.mutedText
                     )
@@ -838,53 +920,125 @@ private fun ServerNgrokSettingsSheet(
                 )
             }
 
-            OutlinedTextField(
-                value = ngrokToken,
-                onValueChange = { ngrokToken = it },
-                label = { Text("Ngrok Authtoken (Encrypted via Tink)") },
-                visualTransformation = PasswordVisualTransformation(),
-                singleLine = true,
-                colors = liquidTextFieldColors(),
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            OutlinedTextField(
-                value = ngrokDomain,
-                onValueChange = { ngrokDomain = it },
-                label = { Text("Ngrok Static Domain (Optional)") },
-                placeholder = { Text("my-phone.ngrok-free.app") },
-                singleLine = true,
-                colors = liquidTextFieldColors(),
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+            // Tunnel Provider Dropdown
+            ExposedDropdownMenuBox(
+                expanded = providerMenuExpanded,
+                onExpandedChange = { providerMenuExpanded = !providerMenuExpanded }
             ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                    Text("Auto-Start Ngrok Tunnel", style = MaterialTheme.typography.titleSmall, color = palette.primaryText)
-                    Text(
-                        "Launch public tunnel automatically when MCP server starts",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.mutedText
+                OutlinedTextField(
+                    value = selectedProvider.displayName,
+                    onValueChange = {},
+                    readOnly = true,
+                    label = { Text("Outbound Tunnel Provider") },
+                    trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = providerMenuExpanded) },
+                    colors = liquidTextFieldColors(),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                        .testTag("tunnel_provider_dropdown")
+                )
+                ExposedDropdownMenu(
+                    expanded = providerMenuExpanded,
+                    onDismissRequest = { providerMenuExpanded = false }
+                ) {
+                    TunnelProviderType.entries.forEach { provider ->
+                        DropdownMenuItem(
+                            text = {
+                                Column {
+                                    Text(
+                                        text = provider.displayName,
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
+                                    )
+                                    Text(
+                                        text = provider.subtitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.mutedText
+                                    )
+                                }
+                            },
+                            onClick = {
+                                selectedProvider = provider
+                                providerMenuExpanded = false
+                            },
+                            modifier = Modifier.testTag("tunnel_provider_${provider.name.lowercase()}")
+                        )
+                    }
+                }
+            }
+
+            if (selectedProvider == TunnelProviderType.NGROK) {
+                OutlinedTextField(
+                    value = ngrokToken,
+                    onValueChange = { ngrokToken = it },
+                    label = { Text("Ngrok Authtoken (Encrypted • Passed via Env)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    colors = liquidTextFieldColors(),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = ngrokDomain,
+                    onValueChange = { ngrokDomain = it },
+                    label = { Text("Ngrok Static Domain (Optional)") },
+                    placeholder = { Text("my-phone.ngrok-free.app") },
+                    singleLine = true,
+                    colors = liquidTextFieldColors(),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            } else {
+                Text(
+                    text = selectedProvider.subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.mutedText,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(palette.codeSurface)
+                        .border(1.dp, palette.divider, RoundedCornerShape(12.dp))
+                        .padding(12.dp)
+                )
+            }
+
+            if (selectedProvider != TunnelProviderType.LOCALHOST_ONLY) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text("Auto-Start Tunnel", style = MaterialTheme.typography.titleSmall, color = palette.primaryText)
+                        Text(
+                            "Launch ${selectedProvider.shortLabel} tunnel automatically when MCP server starts",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.mutedText
+                        )
+                    }
+                    Switch(
+                        checked = ngrokAuto,
+                        onCheckedChange = { ngrokAuto = it },
+                        colors = liquidSwitchColors(palette.emerald)
                     )
                 }
-                Switch(
-                    checked = ngrokAuto,
-                    onCheckedChange = { ngrokAuto = it },
-                    colors = liquidSwitchColors(palette.emerald)
-                )
             }
 
             Button(
                 onClick = {
                     val port = portText.toIntOrNull()?.coerceIn(1024, 65535) ?: 8765
                     val timeout = hitlTimeoutText.toIntOrNull()?.coerceIn(5, 120) ?: 15
-                    onSave(port, bindAll, ngrokToken, ngrokDomain, ngrokAuto, timeout)
+                    onSave(
+                        port,
+                        bindAll,
+                        selectedProvider,
+                        ngrokToken,
+                        ngrokDomain,
+                        ngrokAuto,
+                        timeout,
+                        selectedRateLimitRpm
+                    )
                 },
                 modifier = Modifier
                     .fillMaxWidth()

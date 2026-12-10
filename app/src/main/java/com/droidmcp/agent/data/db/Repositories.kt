@@ -117,4 +117,44 @@ class AuditRepository @Inject constructor(
         val logs = auditLogDao.getRecent(500)
         return prettyJson.encodeToString(logs)
     }
+
+    suspend fun exportAsCsv(): String {
+        val logs = auditLogDao.getRecent(500)
+        return formatAsCsv(logs)
+    }
+
+    companion object {
+        const val CSV_HEADER = "id,timestamp_ms,tool_name,method,status,duration_ms,client_ip,sanitized_args,response_preview"
+
+        fun formatAsCsv(logs: List<AuditLogEntity>): String = buildString {
+            appendLine(CSV_HEADER)
+            for (log in logs) {
+                append(log.id).append(',')
+                append(log.timestampMs).append(',')
+                append(escapeCsvCell(log.toolName)).append(',')
+                append(escapeCsvCell(log.method)).append(',')
+                append(escapeCsvCell(log.status)).append(',')
+                append(log.durationMs).append(',')
+                append(escapeCsvCell(log.clientIp)).append(',')
+                append(escapeCsvCell(log.sanitizedArgs)).append(',')
+                appendLine(escapeCsvCell(log.responsePreview))
+            }
+        }
+
+        fun escapeCsvCell(value: String): String {
+            val normalized = value.replace("\r\n", " ").replace('\n', ' ').replace('\r', ' ')
+            // Neutralize spreadsheet formula triggers if cell starts with =, +, -, @
+            val safe = if (normalized.isNotEmpty() && normalized[0] in charArrayOf('=', '+', '-', '@')) {
+                "'$normalized"
+            } else {
+                normalized
+            }
+            val needsQuoting = safe.contains(',') || safe.contains('"') || safe.contains('\n')
+            return if (needsQuoting) {
+                "\"${safe.replace("\"", "\"\"")}\""
+            } else {
+                safe
+            }
+        }
+    }
 }

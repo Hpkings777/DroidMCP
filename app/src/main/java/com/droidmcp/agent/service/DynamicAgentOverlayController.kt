@@ -2,58 +2,18 @@ package com.droidmcp.agent.service
 
 import android.content.Context
 import android.graphics.PixelFormat
+import android.os.Build
 import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
+import android.view.WindowInsets
 import android.view.WindowManager
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.spring
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Security
-import androidx.compose.material.icons.filled.SmartToy
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
@@ -65,29 +25,41 @@ import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import com.droidmcp.agent.data.config.SecureConfigStore
 import com.droidmcp.agent.domain.AgentPillState
 import com.droidmcp.agent.domain.HitlDecision
 import com.droidmcp.agent.domain.HitlRequest
+import com.droidmcp.agent.domain.TunnelProviderType
+import com.droidmcp.agent.domain.TunnelState
 import com.droidmcp.agent.security.AgentActivityBus
 import com.droidmcp.agent.security.HitlPrompter
+import com.droidmcp.agent.tunnel.TunnelManager
+import com.droidmcp.agent.ui.theme.AgentPill
 import com.example.ui.theme.DroidMcpTheme
-import com.example.ui.theme.JetBrainsMonoFamily
-import com.example.ui.theme.LiquidAmber
-import com.example.ui.theme.LiquidCoral
-import com.example.ui.theme.LiquidCyan
-import com.example.ui.theme.LiquidEmerald
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import javax.inject.Singleton
 
+/**
+ * System overlay host for the unified [AgentPill] composable.
+ *
+ * Renders the exact same [AgentPill] component used in-app (one source of truth), preserves
+ * `WindowManager.LayoutParams` non-focusable/lock-screen flags, computes a safe top anchor below
+ * status bar & display cutout insets, and exposes [isOverlayAttached] so the in-app Activity
+ * never duplicates the pill when the system overlay is active.
+ */
 @Singleton
 class DynamicAgentOverlayController @Inject constructor(
     @ApplicationContext private val context: Context,
-    private val activityBus: AgentActivityBus
+    private val activityBus: AgentActivityBus,
+    private val tunnelManager: TunnelManager,
+    private val configStore: SecureConfigStore
 ) : HitlPrompter {
 
     private var windowManager: WindowManager? = null
@@ -95,12 +67,20 @@ class DynamicAgentOverlayController @Inject constructor(
     private var lifecycleOwner: OverlayLifecycleOwner? = null
     private var layoutParams: WindowManager.LayoutParams? = null
 
+    private val _isOverlayAttached = MutableStateFlow(false)
+    val isOverlayAttached: StateFlow<Boolean> = _isOverlayAttached.asStateFlow()
+
     suspend fun attachIfPermitted() = withContext(Dispatchers.Main) {
         if (composeView != null) return@withContext
-        if (!Settings.canDrawOverlays(context)) return@withContext
+        if (!Settings.canDrawOverlays(context)) {
+            _isOverlayAttached.value = false
+            return@withContext
+        }
         runCatching {
             val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
             val owner = OverlayLifecycleOwner().apply { onCreate(); onResume() }
+            val safeTopOffsetPx = computeSafeTopOffsetPx(wm)
+
             val params = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -111,7 +91,14 @@ class DynamicAgentOverlayController @Inject constructor(
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                y = 36
+                y = safeTopOffsetPx
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && wm.isCrossWindowBlurEnabled) {
+                    blurBehindRadius = 24
+                }
             }
 
             val view = ComposeView(context).apply {
@@ -120,9 +107,16 @@ class DynamicAgentOverlayController @Inject constructor(
                 setViewTreeViewModelStoreOwner(owner)
                 setViewTreeSavedStateRegistryOwner(owner)
                 setContent {
-                    DroidMcpTheme(darkTheme = true) {
+                    DroidMcpTheme {
                         val state by activityBus.pillState.collectAsState()
-                        DynamicAgentPill(state = state)
+                        val tunnel by tunnelManager.state.collectAsState()
+                        val cfg by configStore.config.collectAsState()
+                        AgentPill(
+                            state = state,
+                            tunnelState = tunnel,
+                            tunnelProvider = cfg.tunnelProvider,
+                            isVisible = true
+                        )
                     }
                 }
             }
@@ -132,19 +126,25 @@ class DynamicAgentOverlayController @Inject constructor(
             composeView = view
             lifecycleOwner = owner
             layoutParams = params
+            _isOverlayAttached.value = true
         }.onFailure { err ->
+            _isOverlayAttached.value = false
             Log.w(TAG, "Unable to attach DynamicAgentPill overlay: ${err.message}")
         }
     }
 
     fun detach() {
-        val view = composeView ?: return
+        val view = composeView ?: run {
+            _isOverlayAttached.value = false
+            return
+        }
         val wm = windowManager
         val owner = lifecycleOwner
         composeView = null
         windowManager = null
         lifecycleOwner = null
         layoutParams = null
+        _isOverlayAttached.value = false
         runCatching {
             view.post {
                 runCatching { wm?.removeViewImmediate(view) }
@@ -166,6 +166,20 @@ class DynamicAgentOverlayController @Inject constructor(
         } finally {
             activityBus.setIdle()
         }
+    }
+
+    private fun computeSafeTopOffsetPx(wm: WindowManager): Int {
+        val extraMarginPx = (8f * context.resources.displayMetrics.density).toInt()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val insets = wm.currentWindowMetrics.windowInsets
+                .getInsetsIgnoringVisibility(
+                    WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout()
+                )
+            if (insets.top > 0) return insets.top + extraMarginPx
+        }
+        val resId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
+        val statusBarPx = if (resId > 0) context.resources.getDimensionPixelSize(resId) else 36
+        return statusBarPx + extraMarginPx
     }
 
     private class OverlayLifecycleOwner :
@@ -203,184 +217,24 @@ class DynamicAgentOverlayController @Inject constructor(
     }
 }
 
+/**
+ * Compatibility alias delegating directly to the single-source-of-truth [AgentPill].
+ */
 @Composable
 fun DynamicAgentPill(
     state: AgentPillState,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    tunnelState: TunnelState = TunnelState.Disconnected,
+    tunnelProvider: TunnelProviderType = TunnelProviderType.NGROK,
+    isVisible: Boolean = true,
+    reducedMotionOverride: Boolean? = null
 ) {
-    val shape = RoundedCornerShape(28.dp)
-    val rimColor = when (state) {
-        AgentPillState.Idle -> LiquidEmerald.copy(alpha = 0.45f)
-        is AgentPillState.Executing -> LiquidCyan.copy(alpha = 0.75f)
-        is AgentPillState.AwaitingHitl -> LiquidAmber.copy(alpha = 0.85f)
-    }
-
-    Box(
-        modifier = modifier
-            .padding(horizontal = 12.dp, vertical = 4.dp)
-            .widthIn(min = 128.dp, max = 340.dp)
-            .shadow(16.dp, shape)
-            .clip(shape)
-            .background(
-                Brush.verticalGradient(
-                    listOf(Color(0xF20F172A), Color(0xF7060A13))
-                )
-            )
-            .border(1.dp, rimColor, shape)
-            .animateContentSize(animationSpec = spring(dampingRatio = 0.75f, stiffness = 350f))
-    ) {
-        AnimatedContent(targetState = state, label = "dynamicPillContent") { pill ->
-            when (pill) {
-                AgentPillState.Idle -> {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(LiquidEmerald)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "MCP Live",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = Color.White.copy(alpha = 0.85f)
-                        )
-                    }
-                }
-
-                is AgentPillState.Executing -> {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.SmartToy,
-                            contentDescription = "Agent Executing",
-                            tint = LiquidCyan,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = pill.summary,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = Color.White,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-
-                is AgentPillState.AwaitingHitl -> {
-                    HitlApprovalPillCard(
-                        request = pill.request,
-                        onDecision = pill.onDecision
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun HitlApprovalPillCard(
-    request: HitlRequest,
-    onDecision: (HitlDecision) -> Unit
-) {
-    var remainingFraction by remember(request.requestId) { mutableFloatStateOf(1f) }
-    LaunchedEffect(request.requestId) {
-        val totalMs = (request.timeoutSec * 1_000L).coerceAtLeast(1_000L)
-        val started = System.currentTimeMillis()
-        while (remainingFraction > 0f) {
-            val elapsed = System.currentTimeMillis() - started
-            remainingFraction = (1f - elapsed.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f)
-            delay(80L)
-        }
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(14.dp)
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(
-                imageVector = Icons.Default.Security,
-                contentDescription = "Approval Required",
-                tint = LiquidAmber,
-                modifier = Modifier.size(18.dp)
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-                text = "Approve MCP Action",
-                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                color = Color.White
-            )
-            Spacer(modifier = Modifier.weight(1f))
-            Text(
-                text = "${(remainingFraction * request.timeoutSec).toInt()}s",
-                style = MaterialTheme.typography.labelMedium,
-                color = LiquidAmber
-            )
-        }
-        Spacer(modifier = Modifier.height(6.dp))
-        Text(
-            text = request.summary,
-            style = MaterialTheme.typography.bodyMedium,
-            color = Color.White.copy(alpha = 0.92f)
-        )
-        if (request.argsPreview != "{}") {
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = request.argsPreview,
-                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
-                color = LiquidCyan.copy(alpha = 0.9f),
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        Spacer(modifier = Modifier.height(8.dp))
-        LinearProgressIndicator(
-            progress = { remainingFraction },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(4.dp)
-                .clip(RoundedCornerShape(50)),
-            color = LiquidAmber,
-            trackColor = Color.White.copy(alpha = 0.14f)
-        )
-        Spacer(modifier = Modifier.height(10.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            OutlinedButton(
-                onClick = { onDecision(HitlDecision.DENY) },
-                modifier = Modifier.weight(1f),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = LiquidCoral)
-            ) {
-                Icon(Icons.Default.Close, contentDescription = "Deny", modifier = Modifier.size(14.dp))
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("Deny", maxLines = 1)
-            }
-            Button(
-                onClick = { onDecision(HitlDecision.ALLOW_ONCE) },
-                modifier = Modifier.weight(1f),
-                colors = ButtonDefaults.buttonColors(containerColor = LiquidCyan, contentColor = Color.Black)
-            ) {
-                Icon(Icons.Default.Check, contentDescription = "Allow Once", modifier = Modifier.size(14.dp))
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("Once", maxLines = 1)
-            }
-            Button(
-                onClick = { onDecision(HitlDecision.ALLOW_5_MIN) },
-                modifier = Modifier.weight(1f),
-                colors = ButtonDefaults.buttonColors(containerColor = LiquidEmerald, contentColor = Color.Black)
-            ) {
-                Text("5 Min", maxLines = 1)
-            }
-        }
-    }
+    AgentPill(
+        state = state,
+        modifier = modifier,
+        tunnelState = tunnelState,
+        tunnelProvider = tunnelProvider,
+        isVisible = isVisible,
+        reducedMotionOverride = reducedMotionOverride
+    )
 }

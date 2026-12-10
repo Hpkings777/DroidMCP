@@ -100,15 +100,42 @@ object McpToolCatalog {
             )
         ),
         McpToolSpec(
+            name = "wait_for_idle",
+            category = ToolCategory.PERCEPTION,
+            description = "Waits until the active accessibility tree remains unchanged (no bounds or content changes) for stable_ms (default: 500ms, max: 3000ms).",
+            requiredPermission = "Accessibility",
+            defaultEnabled = true,
+            defaultRequiresHitl = false,
+            isMutating = false,
+            isPrivacySensitive = false,
+            sampleArgsJson = """{"stable_ms": 500, "timeout_ms": 5000}""",
+            inputSchema = schema(
+                properties = buildJsonObject {
+                    putJsonObject("stable_ms") {
+                        put("type", "integer")
+                        put("description", "Required quiet duration in milliseconds with no UI changes (100-3000, default: 500).")
+                    }
+                    putJsonObject("timeout_ms") {
+                        put("type", "integer")
+                        put("description", "Maximum wait timeout in milliseconds (500-15000, default: 5000).")
+                    }
+                    putJsonObject("poll_interval_ms") {
+                        put("type", "integer")
+                        put("description", "Polling interval in milliseconds (50-500, default: 150).")
+                    }
+                }
+            )
+        ),
+        McpToolSpec(
             name = "take_screenshot",
             category = ToolCategory.PERCEPTION,
-            description = "Captures a zero-prompt screenshot via AccessibilityService (Android 11+) and returns Base64 image data plus scaled dimensions.",
+            description = "Captures a zero-prompt screenshot via AccessibilityService (Android 11+) and returns Base64 image data plus scaled dimensions. Supports jpeg, webp, and lossless png (for OCR/template matching) plus optional status bar redaction.",
             requiredPermission = "Accessibility",
             defaultEnabled = true,
             defaultRequiresHitl = false,
             isMutating = false,
             isPrivacySensitive = true,
-            sampleArgsJson = """{"scale": 0.5, "quality": 75, "format": "jpeg"}""",
+            sampleArgsJson = """{"scale": 0.5, "quality": 75, "format": "jpeg", "redact_status_bar": false}""",
             inputSchema = schema(
                 properties = buildJsonObject {
                     putJsonObject("scale") {
@@ -117,15 +144,20 @@ object McpToolCatalog {
                     }
                     putJsonObject("quality") {
                         put("type", "integer")
-                        put("description", "Compression quality 30-100 (default: 75).")
+                        put("description", "Compression quality 30-100 for jpeg/webp (ignored for lossless png, default: 75).")
                     }
                     putJsonObject("format") {
                         put("type", "string")
                         put("enum", buildJsonArray {
                             add(JsonPrimitive("jpeg"))
                             add(JsonPrimitive("webp"))
+                            add(JsonPrimitive("png"))
                         })
-                        put("description", "Image output format (default: jpeg).")
+                        put("description", "Image output format: jpeg, webp, or lossless png (default: jpeg).")
+                    }
+                    putJsonObject("redact_status_bar") {
+                        put("type", "boolean")
+                        put("description", "When true, paints a solid black bar over the Android status bar before encoding so notification previews do not leak (default: false).")
                     }
                 }
             )
@@ -250,6 +282,49 @@ object McpToolCatalog {
                     putJsonObject("duration_ms") {
                         put("type", "integer")
                         put("description", "Swipe duration in milliseconds (120-2000, default: 320).")
+                    }
+                }
+            )
+        ),
+        McpToolSpec(
+            name = "scroll_to",
+            category = ToolCategory.ACTION,
+            description = "Searches for a UI node matching query and performs deterministic swipes to bring it into the visible viewport (up to 5 attempts).",
+            requiredPermission = "Accessibility",
+            defaultEnabled = true,
+            defaultRequiresHitl = false,
+            isMutating = true,
+            isPrivacySensitive = false,
+            sampleArgsJson = """{"query": "About phone", "direction": "down", "max_attempts": 5}""",
+            inputSchema = schema(
+                required = listOf("query"),
+                properties = buildJsonObject {
+                    putJsonObject("query") {
+                        put("type", "string")
+                        put("description", "Case-insensitive substring matching text, contentDescription, resource ID, or class name.")
+                    }
+                    putJsonObject("match_by") {
+                        put("type", "string")
+                        put("enum", buildJsonArray {
+                            add(JsonPrimitive("any"))
+                            add(JsonPrimitive("text"))
+                            add(JsonPrimitive("id"))
+                            add(JsonPrimitive("desc"))
+                            add(JsonPrimitive("class"))
+                        })
+                        put("description", "Field to match against (default: any).")
+                    }
+                    putJsonObject("direction") {
+                        put("type", "string")
+                        put("enum", buildJsonArray {
+                            add(JsonPrimitive("down"))
+                            add(JsonPrimitive("up"))
+                        })
+                        put("description", "Scroll direction through content: 'down' (swipes finger up) or 'up' (swipes finger down). Default: down.")
+                    }
+                    putJsonObject("max_attempts") {
+                        put("type", "integer")
+                        put("description", "Maximum scroll swipes to perform before giving up (1-5, default: 5).")
                     }
                 }
             )

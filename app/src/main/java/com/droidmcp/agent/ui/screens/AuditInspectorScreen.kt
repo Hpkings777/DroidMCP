@@ -49,12 +49,14 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import com.droidmcp.agent.data.db.AuditLogEntity
 import com.droidmcp.agent.ui.theme.LiquidGlassCard
 import com.droidmcp.agent.ui.theme.StatusBadgePill
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.LocalLiquidGlass
 import kotlinx.coroutines.launch
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -63,13 +65,38 @@ import java.util.Locale
 fun AuditInspectorScreen(
     logs: List<AuditLogEntity>,
     onClearLogs: () -> Unit,
-    onExportJson: suspend () -> String,
+    onExportFile: suspend (String) -> Pair<File, String>,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val palette = LocalLiquidGlass.current
     val scope = rememberCoroutineScope()
     val timeFormat = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+
+    fun shareAuditExport(extension: String, mimeType: String, title: String) {
+        scope.launch {
+            runCatching {
+                val (file, rawContent) = onExportFile(extension)
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("DroidMCP Audit ($extension)", rawContent))
+
+                val uri = FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    file
+                )
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = mimeType
+                    putExtra(Intent.EXTRA_SUBJECT, "DroidMCP Audit Export (${extension.uppercase()})")
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(Intent.createChooser(shareIntent, title))
+            }.onFailure {
+                Toast.makeText(context, "Audit $extension copied to clipboard", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -101,33 +128,29 @@ fun AuditInspectorScreen(
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     FilledTonalButton(
-                        onClick = {
-                            scope.launch {
-                                val exported = onExportJson()
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(ClipData.newPlainText("DroidMCP Audit Logs", exported))
-                                runCatching {
-                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                        type = "application/json"
-                                        putExtra(Intent.EXTRA_SUBJECT, "DroidMCP Audit Export")
-                                        putExtra(Intent.EXTRA_TEXT, exported)
-                                    }
-                                    context.startActivity(Intent.createChooser(shareIntent, "Export Audit JSON"))
-                                }.onFailure {
-                                    Toast.makeText(context, "Audit JSON copied to clipboard", Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                        },
+                        onClick = { shareAuditExport("json", "application/json", "Share Audit JSON") },
                         enabled = logs.isNotEmpty(),
                         shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.weight(1f).height(46.dp).testTag("export_logs_button")
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("export_logs_button")
                     ) {
                         Icon(Icons.Default.IosShare, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Export JSON")
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("JSON", maxLines = 1)
+                    }
+                    FilledTonalButton(
+                        onClick = { shareAuditExport("csv", "text/csv", "Share Audit CSV") },
+                        enabled = logs.isNotEmpty(),
+                        shape = RoundedCornerShape(14.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("export_csv_button")
+                    ) {
+                        Icon(Icons.Default.IosShare, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("CSV", maxLines = 1)
                     }
                     OutlinedButton(
                         onClick = {
@@ -136,11 +159,12 @@ fun AuditInspectorScreen(
                         },
                         enabled = logs.isNotEmpty(),
                         shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.weight(1f).height(46.dp).testTag("clear_logs_button")
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("clear_logs_button")
                     ) {
                         Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Clear Logs")
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Clear", maxLines = 1)
                     }
                 }
             }

@@ -16,16 +16,18 @@ import com.droidmcp.agent.domain.ExecutionTier
 import com.droidmcp.agent.domain.PermissionSnapshot
 import com.droidmcp.agent.domain.ServerMetrics
 import com.droidmcp.agent.domain.SurvivalDiagnosticResult
+import com.droidmcp.agent.domain.TunnelProviderType
 import com.droidmcp.agent.domain.TunnelState
 import com.droidmcp.agent.domain.WakeLockMode
 import com.droidmcp.agent.mcp.McpHttpServer
 import com.droidmcp.agent.mcp.McpToolCatalog
 import com.droidmcp.agent.security.AccessControlEngine
 import com.droidmcp.agent.security.AgentActivityBus
+import com.droidmcp.agent.service.DynamicAgentOverlayController
 import com.droidmcp.agent.service.McpHostForegroundService
 import com.droidmcp.agent.service.PermissionInspector
 import com.droidmcp.agent.service.WatchdogWorker
-import com.droidmcp.agent.tunnel.NgrokTunnelManager
+import com.droidmcp.agent.tunnel.TunnelManager
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
@@ -43,6 +45,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import okhttp3.OkHttpClient
+import java.io.File
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import javax.inject.Inject
@@ -63,7 +66,8 @@ class DroidMcpViewModel @Inject constructor(
     private val auditRepository: AuditRepository,
     private val permissionInspector: PermissionInspector,
     private val mcpHttpServer: McpHttpServer,
-    private val ngrokTunnelManager: NgrokTunnelManager,
+    private val tunnelManager: TunnelManager,
+    private val overlayController: DynamicAgentOverlayController,
     private val accessControlEngine: AccessControlEngine,
     private val activityBus: AgentActivityBus,
     private val okHttpClient: OkHttpClient
@@ -73,9 +77,10 @@ class DroidMcpViewModel @Inject constructor(
 
     val config: StateFlow<AgentConfig> = configStore.config
     val serverMetrics: StateFlow<ServerMetrics> = mcpHttpServer.metrics
-    val tunnelState: StateFlow<TunnelState> = ngrokTunnelManager.state
+    val tunnelState: StateFlow<TunnelState> = tunnelManager.state
     val permissions: StateFlow<PermissionSnapshot> = permissionInspector.snapshot
     val pillState: StateFlow<AgentPillState> = activityBus.pillState
+    val isOverlayAttached: StateFlow<Boolean> = overlayController.isOverlayAttached
 
     val toolPolicies: StateFlow<List<ToolPolicyEntity>> = policyRepository.toolPolicies
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -110,7 +115,7 @@ class DroidMcpViewModel @Inject constructor(
 
     fun refreshEnvironment() {
         permissionInspector.refresh()
-        _ngrokBinaryAvailable.value = ngrokTunnelManager.isBinaryAvailable()
+        _ngrokBinaryAvailable.value = tunnelManager.isNgrokBinaryAvailable()
         viewModelScope.launch(Dispatchers.IO) {
             _localLanIp.value = resolveLanIpv4()
         }
@@ -128,7 +133,8 @@ class DroidMcpViewModel @Inject constructor(
 
     fun startTunnel() {
         val cfg = config.value
-        ngrokTunnelManager.start(
+        tunnelManager.start(
+            providerType = cfg.tunnelProvider,
             port = cfg.localPort,
             authToken = cfg.ngrokAuthToken,
             customDomain = cfg.ngrokCustomDomain
@@ -136,7 +142,7 @@ class DroidMcpViewModel @Inject constructor(
     }
 
     fun stopTunnel() {
-        ngrokTunnelManager.stop()
+        tunnelManager.stop()
     }
 
     fun rotateBearerToken() {
@@ -157,30 +163,56 @@ class DroidMcpViewModel @Inject constructor(
         }
     }
 
-    fun saveServerAndNgrokSettings(
+    fun saveServerAndTunnelSettings(
         port: Int,
         bindAllInterfaces: Boolean,
+        tunnelProvider: TunnelProviderType,
         ngrokAuthToken: String,
         ngrokCustomDomain: String,
         ngrokAutoStart: Boolean,
-        hitlTimeoutSec: Int
+        hitlTimeoutSec: Int,
+        rateLimitRpm: Int
     ) {
         viewModelScope.launch {
             val wasRunning = serverMetrics.value.isRunning
             val wasTunnelRunning = tunnelState.value is TunnelState.Online || tunnelState.value is TunnelState.Connecting
             val prevCfg = config.value
             val clampedPort = port.coerceIn(1024, 65535)
+
             configStore.updateNetworkSettings(clampedPort, bindAllInterfaces)
+            configStore.updateTunnelProvider(tunnelProvider)
             configStore.updateNgrokSettings(ngrokAuthToken, ngrokCustomDomain, ngrokAutoStart)
             configStore.updateHitlTimeoutSec(hitlTimeoutSec)
-            if (wasRunning && (prevCfg.localPort != clampedPort || prevCfg.bindAllInterfaces != bindAllInterfaces)) {
-                mcpHttpServer.stop()
-                mcpHttpServer.start(clampedPort, bindAllInterfaces)
+            configStore.updateRateLimitRpm(rateLimitRpm)
+
+            if (wasRunning) {
+                if (prevCfg.localPort != clampedPort || prevCfg.bindAllInterfaces != bindAllInterfaces) {
+                    mcpHttpServer.stop()
+                    mcpHttpServer.start(clampedPort, bindAllInterfaces, rateLimitRpm)
+                } else {
+                    mcpHttpServer.updateRateLimitRpm(rateLimitRpm)
+                }
             }
-            if (wasTunnelRunning && (prevCfg.localPort != clampedPort || prevCfg.ngrokCustomDomain != ngrokCustomDomain.trim() || prevCfg.ngrokAuthToken != ngrokAuthToken.trim())) {
-                ngrokTunnelManager.stop()
-                if (ngrokAuthToken.isNotBlank()) {
-                    ngrokTunnelManager.start(clampedPort, ngrokAuthToken, ngrokCustomDomain)
+
+            val tunnelConfigChanged = prevCfg.tunnelProvider != tunnelProvider ||
+                prevCfg.localPort != clampedPort ||
+                prevCfg.ngrokCustomDomain != ngrokCustomDomain.trim() ||
+                prevCfg.ngrokAuthToken != ngrokAuthToken.trim()
+
+            if (wasTunnelRunning && tunnelConfigChanged) {
+                tunnelManager.stop()
+                val canRestart = when (tunnelProvider) {
+                    TunnelProviderType.NGROK -> ngrokAuthToken.isNotBlank()
+                    TunnelProviderType.SSH_LOCALHOST_RUN, TunnelProviderType.SSH_SERVEO -> true
+                    TunnelProviderType.LOCALHOST_ONLY -> false
+                }
+                if (canRestart) {
+                    tunnelManager.start(
+                        providerType = tunnelProvider,
+                        port = clampedPort,
+                        authToken = ngrokAuthToken,
+                        customDomain = ngrokCustomDomain
+                    )
                 }
             }
         }
@@ -316,7 +348,18 @@ class DroidMcpViewModel @Inject constructor(
         }
     }
 
-    suspend fun exportAuditLogsJson(): String = auditRepository.exportAsJson()
+    suspend fun exportAuditLogsToFile(extension: String): Pair<File, String> = withContext(Dispatchers.IO) {
+        val cleanExt = if (extension.equals("csv", ignoreCase = true)) "csv" else "json"
+        val content = if (cleanExt == "csv") {
+            auditRepository.exportAsCsv()
+        } else {
+            auditRepository.exportAsJson()
+        }
+        val exportDir = File(context.cacheDir, "audit_exports").apply { mkdirs() }
+        val file = File(exportDir, "droidmcp_audit_${System.currentTimeMillis()}.$cleanExt")
+        file.writeText(content, Charsets.UTF_8)
+        file to content
+    }
 
     fun buildMcpClientConfigJson(): String {
         val cfg = config.value

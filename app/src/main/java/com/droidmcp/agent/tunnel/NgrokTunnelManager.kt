@@ -1,14 +1,12 @@
 package com.droidmcp.agent.tunnel
 
 import android.content.Context
-import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.os.SystemClock
 import android.util.Log
+import com.droidmcp.agent.domain.TunnelProviderType
 import com.droidmcp.agent.domain.TunnelState
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -27,21 +25,76 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.BufferedReader
 import java.io.File
+import java.io.InputStream
 import java.io.InputStreamReader
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.min
 
+/**
+ * Minimal process abstraction for unit testing [NgrokTunnelManager]'s state machine & retry loop.
+ */
+interface ManagedProcess {
+    val inputStream: InputStream
+    val isAlive: Boolean
+    fun waitFor(): Int
+    fun destroy()
+}
+
+fun interface NgrokProcessLauncher {
+    fun launch(args: List<String>, env: Map<String, String>): ManagedProcess
+}
+
+fun interface NgrokUrlPoller {
+    fun poll(): Pair<String, Long>?
+}
+
+/**
+ * Official Ngrok v3 outbound tunnel provider.
+ *
+ * ### Why `nativeLibraryDir/libngrok.so` is used (Android API 29+ W^X):
+ * - On Android 10+ (API 29+), SELinux `execute_no_trans` / W^X policies prohibit `execve()` on files
+ *   extracted into writable app data directories (`/data/data/.../files` or `cacheDir`).
+ * - Official `ngrok-java` JNI fails on Android ART (`UnsatisfiedLinkError: Bad JNI version returned
+ *   from JNI_OnLoad: JNI_VERSION_1_8` instead of `JNI_VERSION_1_6`) without custom Rust+NDK forks.
+ * - Bundling the official ARM64 ngrok v3 binary as `jniLibs/arm64-v8a/libngrok.so` allows Android's
+ *   PackageManager to extract it into the read-only executable `applicationInfo.nativeLibraryDir`.
+ *
+ * ### Secret handling:
+ * - The Ngrok authtoken is NEVER passed on the command line (`argv` is readable via `/proc/<pid>/cmdline`).
+ * - Instead, it is injected strictly via the child process environment (`NGROK_AUTHTOKEN`), with
+ *   `HOME` and `TMPDIR` sandboxed to `cacheDir`, and all stdout/error logs scrubbed before logging.
+ */
 @Singleton
-class NgrokTunnelManager @Inject constructor(
-    @ApplicationContext private val context: Context,
-    private val okHttpClient: OkHttpClient
-) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val json = Json { ignoreUnknownKeys = true }
+class NgrokTunnelManager internal constructor(
+    private val binaryFileProvider: () -> File,
+    private val cacheDirProvider: () -> File,
+    private val processLauncher: NgrokProcessLauncher,
+    private val urlPoller: NgrokUrlPoller,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val initialBackoffMs: Long = TunnelBackoff.INITIAL_MS,
+    private val maxBackoffMs: Long = TunnelBackoff.MAX_MS,
+    private val pollInitialDelayMs: Long = 1_200L,
+    private val pollIntervalMs: Long = 4_000L
+) : TunnelProvider {
+
+    @Inject
+    constructor(
+        @ApplicationContext context: Context,
+        okHttpClient: OkHttpClient
+    ) : this(
+        binaryFileProvider = { File(context.applicationInfo.nativeLibraryDir, "libngrok.so") },
+        cacheDirProvider = { context.cacheDir },
+        processLauncher = defaultProcessLauncher(),
+        urlPoller = defaultUrlPoller(okHttpClient)
+    )
+
+    override val type: TunnelProviderType = TunnelProviderType.NGROK
+
+    private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
     private val _state = MutableStateFlow<TunnelState>(TunnelState.Disconnected)
-    val state: StateFlow<TunnelState> = _state.asStateFlow()
+    override val state: StateFlow<TunnelState> = _state.asStateFlow()
 
     @Volatile
     private var desiredRunning = false
@@ -52,28 +105,24 @@ class NgrokTunnelManager @Inject constructor(
     @Volatile
     private var activeCustomDomain = ""
 
-    private var process: Process? = null
+    private var process: ManagedProcess? = null
     private var supervisorJob: Job? = null
-    private var networkCallbackRegistered = false
 
-    private val connectivityManager: ConnectivityManager? by lazy {
-        context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-    }
-
-    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) {
-            if (desiredRunning && _state.value !is TunnelState.Online) {
-                Log.i(TAG, "Network available; scheduling Ngrok reconnect")
-                restartTunnelLoop()
-            }
-        }
-    }
-
-    fun getNgrokBinaryFile(): File = File(context.applicationInfo.nativeLibraryDir, "libngrok.so")
+    fun getNgrokBinaryFile(): File = binaryFileProvider()
 
     fun isBinaryAvailable(): Boolean {
         val file = getNgrokBinaryFile()
         return file.exists() && file.canExecute()
+    }
+
+    override fun isAvailable(): Boolean = isBinaryAvailable()
+
+    override fun start(config: TunnelLaunchConfig) {
+        start(
+            port = config.localPort,
+            authToken = config.authToken,
+            customDomain = config.customDomain
+        )
     }
 
     fun start(port: Int, authToken: String, customDomain: String = "") {
@@ -93,24 +142,28 @@ class NgrokTunnelManager @Inject constructor(
         }
 
         desiredRunning = true
-        registerNetworkCallbackIfNeeded()
         restartTunnelLoop()
     }
 
-    fun stop() {
+    override fun stop() {
         desiredRunning = false
         supervisorJob?.cancel()
         supervisorJob = null
         destroyProcess()
-        unregisterNetworkCallbackIfNeeded()
         _state.value = TunnelState.Disconnected
+    }
+
+    internal fun reconnectIfNeeded() {
+        if (desiredRunning && _state.value !is TunnelState.Online) {
+            restartTunnelLoop()
+        }
     }
 
     private fun restartTunnelLoop() {
         supervisorJob?.cancel()
         destroyProcess()
         supervisorJob = scope.launch {
-            var backoffMs = 2_000L
+            var backoffMs = initialBackoffMs
             while (isActive && desiredRunning) {
                 _state.value = TunnelState.Connecting
                 val binary = getNgrokBinaryFile()
@@ -119,29 +172,23 @@ class NgrokTunnelManager @Inject constructor(
                     return@launch
                 }
 
-                val args = buildList {
-                    add(binary.absolutePath)
-                    add("http")
-                    add(activePort.toString())
-                    add("--authtoken")
-                    add(activeAuthToken)
-                    add("--log=stdout")
-                    add("--log-format=json")
-                    if (activeCustomDomain.isNotBlank()) {
-                        add("--domain")
-                        add(activeCustomDomain)
-                    }
-                }
+                val args = buildCommandArgs(
+                    binaryPath = binary.absolutePath,
+                    port = activePort,
+                    customDomain = activeCustomDomain
+                )
+                val env = buildEnvironment(
+                    cacheDirPath = cacheDirProvider().absolutePath,
+                    authToken = activeAuthToken
+                )
 
                 val proc = runCatching {
-                    val pb = ProcessBuilder(args).redirectErrorStream(true)
-                    pb.environment()["HOME"] = context.cacheDir.absolutePath
-                    pb.environment()["TMPDIR"] = context.cacheDir.absolutePath
-                    pb.start()
+                    processLauncher.launch(args, env)
                 }.getOrElse { err ->
-                    _state.value = TunnelState.Error("Failed to launch libngrok.so: ${err.message}")
+                    val safeMsg = redactSecrets(err.message.orEmpty(), activeAuthToken)
+                    _state.value = TunnelState.Error("Failed to launch libngrok.so: $safeMsg")
                     delay(backoffMs)
-                    backoffMs = min(backoffMs * 2, 60_000L)
+                    backoffMs = min(backoffMs * 2, maxBackoffMs)
                     continue
                 }
 
@@ -153,9 +200,9 @@ class NgrokTunnelManager @Inject constructor(
                         BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
                             var line: String? = null
                             while (isActive && reader.readLine().also { line = it } != null) {
-                                val text = line.orEmpty()
+                                val text = redactSecrets(line.orEmpty(), activeAuthToken)
                                 if (text.contains("\"lvl\":\"eror\"") || text.contains("ERR_NGROK")) {
-                                    Log.w(TAG, "ngrok error: $text")
+                                    runCatching { Log.w(TAG, "ngrok error: $text") }
                                 }
                             }
                         }
@@ -164,11 +211,11 @@ class NgrokTunnelManager @Inject constructor(
 
                 // Poll local Ngrok inspection API http://127.0.0.1:4040/api/tunnels
                 val pollJob = launch {
-                    delay(1_200L)
+                    delay(pollInitialDelayMs)
                     while (isActive && proc.isAlive) {
-                        val polled = pollPublicTunnelUrl()
+                        val polled = urlPoller.poll()
                         if (polled != null) {
-                            backoffMs = 2_000L
+                            backoffMs = initialBackoffMs
                             val currentOnline = _state.value as? TunnelState.Online
                             _state.value = TunnelState.Online(
                                 publicUrl = polled.first,
@@ -176,7 +223,7 @@ class NgrokTunnelManager @Inject constructor(
                                 startedAtMs = currentOnline?.startedAtMs ?: System.currentTimeMillis()
                             )
                         }
-                        delay(4_000L)
+                        delay(pollIntervalMs)
                     }
                 }
 
@@ -186,60 +233,103 @@ class NgrokTunnelManager @Inject constructor(
                 destroyProcess()
 
                 if (!desiredRunning) break
-                _state.value = TunnelState.Error("Tunnel exited (code=$exitCode). Retrying in ${backoffMs / 1000}s...")
+                _state.value = TunnelState.Error(
+                    "Tunnel exited (code=$exitCode). Retrying in ${(backoffMs / 1000).coerceAtLeast(1)}s..."
+                )
                 delay(backoffMs)
-                backoffMs = min(backoffMs * 2, 60_000L)
+                backoffMs = min(backoffMs * 2, maxBackoffMs)
             }
         }
-    }
-
-    private fun pollPublicTunnelUrl(): Pair<String, Long>? {
-        return runCatching {
-            val start = SystemClock.elapsedRealtime()
-            val req = Request.Builder()
-                .url(NGROK_API_URL)
-                .get()
-                .build()
-            okHttpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                val latency = (SystemClock.elapsedRealtime() - start).coerceAtLeast(1L)
-                val body = resp.body?.string().orEmpty()
-                val root = json.parseToJsonElement(body).jsonObject
-                val tunnels = root["tunnels"]?.jsonArray ?: return null
-                val httpsUrl = tunnels.firstNotNullOfOrNull { item ->
-                    val url = item.jsonObject["public_url"]?.jsonPrimitive?.content
-                    url?.takeIf { it.startsWith("https://") }
-                } ?: tunnels.firstOrNull()?.jsonObject?.get("public_url")?.jsonPrimitive?.content
-                if (httpsUrl != null) httpsUrl to latency else null
-            }
-        }.getOrNull()
     }
 
     private fun destroyProcess() {
         runCatching { process?.destroy() }
-        runCatching { process?.destroyForcibly() }
         process = null
-    }
-
-    private fun registerNetworkCallbackIfNeeded() {
-        if (networkCallbackRegistered) return
-        runCatching {
-            val req = NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
-            connectivityManager?.registerNetworkCallback(req, networkCallback)
-            networkCallbackRegistered = true
-        }
-    }
-
-    private fun unregisterNetworkCallbackIfNeeded() {
-        if (!networkCallbackRegistered) return
-        runCatching { connectivityManager?.unregisterNetworkCallback(networkCallback) }
-        networkCallbackRegistered = false
     }
 
     companion object {
         private const val TAG = "NgrokTunnelManager"
         private const val NGROK_API_URL = "http://127.0.0.1:4040/api/tunnels"
+        const val ENV_NGROK_AUTHTOKEN = "NGROK_AUTHTOKEN"
+        private val json = Json { ignoreUnknownKeys = true }
+
+        /**
+         * Builds the ngrok CLI argv list. Intentionally excludes `--authtoken` so secrets never
+         * leak into `/proc/<pid>/cmdline` or crash reports.
+         */
+        fun buildCommandArgs(
+            binaryPath: String,
+            port: Int,
+            customDomain: String = ""
+        ): List<String> = buildList {
+            add(binaryPath)
+            add("http")
+            add(port.toString())
+            add("--log=stdout")
+            add("--log-format=json")
+            val cleanDomain = customDomain.trim()
+            if (cleanDomain.isNotBlank()) {
+                add("--domain")
+                add(cleanDomain)
+            }
+        }
+
+        /**
+         * Builds the sandboxed environment map for ngrok, injecting `NGROK_AUTHTOKEN` via env
+         * alongside `HOME` and `TMPDIR` confined to the app cache directory.
+         */
+        fun buildEnvironment(
+            cacheDirPath: String,
+            authToken: String
+        ): Map<String, String> = buildMap {
+            put("HOME", cacheDirPath)
+            put("TMPDIR", cacheDirPath)
+            val trimmed = authToken.trim()
+            if (trimmed.isNotBlank()) {
+                put(ENV_NGROK_AUTHTOKEN, trimmed)
+            }
+        }
+
+        fun redactSecrets(text: String, secret: String): String {
+            if (secret.isBlank() || text.isBlank()) return text
+            return text.replace(secret, "[REDACTED]")
+        }
+
+        private fun defaultProcessLauncher(): NgrokProcessLauncher = NgrokProcessLauncher { args, env ->
+            val pb = ProcessBuilder(args).redirectErrorStream(true)
+            pb.environment().putAll(env)
+            val realProcess = pb.start()
+            object : ManagedProcess {
+                override val inputStream: InputStream = realProcess.inputStream
+                override val isAlive: Boolean get() = realProcess.isAlive
+                override fun waitFor(): Int = realProcess.waitFor()
+                override fun destroy() {
+                    runCatching { realProcess.destroy() }
+                    runCatching { realProcess.destroyForcibly() }
+                }
+            }
+        }
+
+        private fun defaultUrlPoller(okHttpClient: OkHttpClient): NgrokUrlPoller = NgrokUrlPoller {
+            runCatching {
+                val start = SystemClock.elapsedRealtime()
+                val req = Request.Builder()
+                    .url(NGROK_API_URL)
+                    .get()
+                    .build()
+                okHttpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@NgrokUrlPoller null
+                    val latency = (SystemClock.elapsedRealtime() - start).coerceAtLeast(1L)
+                    val body = resp.body?.string().orEmpty()
+                    val root = json.parseToJsonElement(body).jsonObject
+                    val tunnels = root["tunnels"]?.jsonArray ?: return@NgrokUrlPoller null
+                    val httpsUrl = tunnels.firstNotNullOfOrNull { item ->
+                        val url = item.jsonObject["public_url"]?.jsonPrimitive?.content
+                        url?.takeIf { it.startsWith("https://") }
+                    } ?: tunnels.firstOrNull()?.jsonObject?.get("public_url")?.jsonPrimitive?.content
+                    if (httpsUrl != null) httpsUrl to latency else null
+                }
+            }.getOrNull()
+        }
     }
 }

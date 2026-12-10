@@ -266,4 +266,81 @@ class McpProtocolTest {
             httpClient.dispatcher.executorService.shutdown()
         }
     }
+
+    @Test
+    fun rateLimiterIgnoresSpoofedXForwardedForAndReturns429() = testApplication {
+        val cfg = AgentConfig(
+            mcpBearerToken = testToken,
+            executionTier = ExecutionTier.FULL_AUTONOMOUS,
+            rateLimitRpm = 2
+        )
+        application {
+            configureMcpRoutes(configProvider = { cfg }, rpcHandler = buildHandler(cfg))
+        }
+
+        // Rotate spoofed X-Forwarded-For on every request; direct peer must still be rate-limited at 2 rpm
+        val statuses = (1..3).map { idx ->
+            client.post("/mcp") {
+                header(HttpHeaders.Authorization, "Bearer $testToken")
+                header("X-Forwarded-For", "203.0.113.$idx")
+                contentType(ContentType.Application.Json)
+                setBody("""{"jsonrpc":"2.0","id":$idx,"method":"ping"}""")
+            }.status
+        }
+        assertEquals(HttpStatusCode.OK, statuses[0])
+        assertEquals(HttpStatusCode.OK, statuses[1])
+        assertEquals(HttpStatusCode.TooManyRequests, statuses[2])
+    }
+
+    @Test
+    fun sseEndpointsEnforceAuthOriginAndRateLimitBeforeStreamUpgrade() = testApplication {
+        val cfg = AgentConfig(
+            mcpBearerToken = testToken,
+            executionTier = ExecutionTier.FULL_AUTONOMOUS,
+            rateLimitRpm = 1
+        )
+        application {
+            configureMcpRoutes(configProvider = { cfg }, rpcHandler = buildHandler(cfg))
+        }
+
+        // Unauthenticated GET /sse and GET /mcp must return 401 before opening an SSE stream
+        assertEquals(HttpStatusCode.Unauthorized, client.get("/sse").status)
+        assertEquals(HttpStatusCode.Unauthorized, client.get("/mcp").status)
+
+        // Evil Origin on GET /sse and GET /mcp must return 403 before opening an SSE stream
+        val badOriginSse = client.get("/sse") {
+            header(HttpHeaders.Authorization, "Bearer $testToken")
+            header(HttpHeaders.Origin, "https://evil.attacker.invalid")
+        }
+        assertEquals(HttpStatusCode.Forbidden, badOriginSse.status)
+
+        val badOriginMcp = client.get("/mcp") {
+            header(HttpHeaders.Authorization, "Bearer $testToken")
+            header(HttpHeaders.Origin, "https://evil.attacker.invalid")
+        }
+        assertEquals(HttpStatusCode.Forbidden, badOriginMcp.status)
+
+        // Exhaust the 1 rpm budget with a POST /mcp, then GET /sse must return 429 before upgrading
+        val postResp = client.post("/mcp") {
+            header(HttpHeaders.Authorization, "Bearer $testToken")
+            contentType(ContentType.Application.Json)
+            setBody("""{"jsonrpc":"2.0","id":1,"method":"ping"}""")
+        }
+        assertEquals(HttpStatusCode.OK, postResp.status)
+
+        val rateLimitedSse = client.get("/sse") {
+            header(HttpHeaders.Authorization, "Bearer $testToken")
+        }
+        assertEquals(HttpStatusCode.TooManyRequests, rateLimitedSse.status)
+    }
+
+    @Test
+    fun sshTunnelOriginsAreAcceptedByDnsRebindingProtection() {
+        assertTrue(com.droidmcp.agent.mcp.McpSecurityValidator.isAllowedOrigin("https://abc123.lhr.life"))
+        assertTrue(com.droidmcp.agent.mcp.McpSecurityValidator.isAllowedOrigin("https://node.localhost.run"))
+        assertTrue(com.droidmcp.agent.mcp.McpSecurityValidator.isAllowedOrigin("https://agent.serveo.net"))
+        assertTrue(com.droidmcp.agent.mcp.McpSecurityValidator.isAllowedOrigin("https://agent.serveousercontent.com"))
+        assertFalse(com.droidmcp.agent.mcp.McpSecurityValidator.isAllowedOrigin("https://evil.example.com"))
+    }
 }
+
