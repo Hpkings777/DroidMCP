@@ -6,14 +6,22 @@ import androidx.test.core.app.ApplicationProvider
 import com.droidmcp.agent.data.config.SecureConfigStore
 import com.droidmcp.agent.domain.TunnelProviderType
 import com.droidmcp.agent.domain.TunnelState
+import com.droidmcp.agent.tunnel.AndroidJcaSshCapabilities
+import com.droidmcp.agent.tunnel.CloudflareEdgeResolver
+import com.droidmcp.agent.tunnel.CloudflareTunnelProvider
 import com.droidmcp.agent.tunnel.LocalhostOnlyTunnelProvider
 import com.droidmcp.agent.tunnel.ManagedProcess
 import com.droidmcp.agent.tunnel.NgrokProcessLauncher
 import com.droidmcp.agent.tunnel.NgrokTunnelManager
 import com.droidmcp.agent.tunnel.NgrokUrlPoller
+import com.droidmcp.agent.tunnel.QuickTunnelCredentials
+import com.droidmcp.agent.tunnel.QuickTunnelProvisioner
 import com.droidmcp.agent.tunnel.SshTunnelProvider
 import com.droidmcp.agent.tunnel.SshTunnelSessionHandle
 import com.droidmcp.agent.tunnel.TunnelLaunchConfig
+import com.droidmcp.agent.tunnel.TunnelLogBuffer
+import com.droidmcp.agent.tunnel.TunnelManager
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -578,63 +586,95 @@ class TunnelReworkTest {
     fun cloudflareQuickAndNamedTunnelArgsEnvAndStateMachineWorkSecurely() = runBlocking {
         val secretCfToken = "eyJhIjoiY2xvdWRmbGFyZV9zZWNyZXRfdG9rZW5fMTIzNDU2In0="
 
-        // 1. Quick Tunnel argv/env
-        val quickArgs = com.droidmcp.agent.tunnel.CloudflareTunnelProvider.buildCommandArgs(
+        // 1. Android Quick Tunnel provisioned files & separate --edge flags (never comma-separated)
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val quickCreds = CloudflareTunnelProvider.parseQuickTunnelResponse(
+            """{"success":true,"result":{"id":"11111111-2222-3333-4444-555555555555","hostname":"fast-droid-99.trycloudflare.com","account_tag":"acct123","secret":"super_quick_secret_abcdef"}}"""
+        )
+        assertEquals("fast-droid-99.trycloudflare.com", quickCreds.hostname)
+        val quickCfgFile = CloudflareTunnelProvider.writeQuickTunnelFiles(
+            cacheDir = context.cacheDir,
+            creds = quickCreds,
+            localPort = 8765
+        )
+        val yamlText = quickCfgFile.readText()
+        assertTrue(yamlText.contains("protocol: http2"))
+        assertTrue(yamlText.contains("service: http://127.0.0.1:8765"))
+
+        val quickArgs = CloudflareTunnelProvider.buildCommandArgs(
             binaryPath = "/data/app/lib/arm64/libcloudflared.so",
             port = 8765,
-            namedTunnel = false
+            namedTunnel = false,
+            edgeIpv4s = listOf("198.41.192.107", "198.41.200.53"),
+            configFilePath = quickCfgFile.absolutePath,
+            tunnelId = quickCreds.id
         )
         assertEquals(
-            listOf("/data/app/lib/arm64/libcloudflared.so", "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:8765"),
+            listOf(
+                "/data/app/lib/arm64/libcloudflared.so",
+                "tunnel",
+                "--no-autoupdate",
+                "--edge-ip-version", "4",
+                "--protocol", "http2",
+                "--edge", "198.41.192.107:7844",
+                "--edge", "198.41.200.53:7844",
+                "--config", quickCfgFile.absolutePath,
+                "run",
+                quickCreds.id
+            ),
             quickArgs
         )
+        assertFalse("Edge flags must never be comma-separated", quickArgs.any { it.contains(",") })
 
         // 2. Named Tunnel argv/env — secret NEVER in argv, strictly in TUNNEL_TOKEN env
-        val namedArgs = com.droidmcp.agent.tunnel.CloudflareTunnelProvider.buildCommandArgs(
+        val namedArgs = CloudflareTunnelProvider.buildCommandArgs(
             binaryPath = "/data/app/lib/arm64/libcloudflared.so",
             port = 8765,
-            namedTunnel = true
+            namedTunnel = true,
+            edgeIpv4s = listOf("198.41.192.7")
         )
         assertFalse("Argv must never include --token flag", namedArgs.any { it.contains("token", ignoreCase = true) })
         assertFalse("Argv must never leak secret token", namedArgs.any { it.contains(secretCfToken) })
-        val namedEnv = com.droidmcp.agent.tunnel.CloudflareTunnelProvider.buildEnvironment(
+        assertTrue(namedArgs.contains("--edge"))
+        assertTrue(namedArgs.contains("198.41.192.7:7844"))
+        val namedEnv = CloudflareTunnelProvider.buildEnvironment(
             cacheDirPath = "/data/user/0/com.droidmcp.zfzckr/cache",
             tunnelToken = secretCfToken
         )
-        assertEquals(secretCfToken, namedEnv[com.droidmcp.agent.tunnel.CloudflareTunnelProvider.ENV_TUNNEL_TOKEN])
+        assertEquals(secretCfToken, namedEnv[CloudflareTunnelProvider.ENV_TUNNEL_TOKEN])
 
         // 3. URL parsing for Quick Tunnel and Named Tunnel
         assertEquals(
             "https://gentle-river-42.trycloudflare.com",
-            com.droidmcp.agent.tunnel.CloudflareTunnelProvider.parseTunnelUrlFromLine(
+            CloudflareTunnelProvider.parseTunnelUrlFromLine(
                 "2026-12-10 INF |  https://gentle-river-42.trycloudflare.com  |"
             )
         )
         assertEquals(
             "https://mcp.example.com",
-            com.droidmcp.agent.tunnel.CloudflareTunnelProvider.parseTunnelUrlFromLine(
+            CloudflareTunnelProvider.parseTunnelUrlFromLine(
                 line = "2026-12-10 INF Registered tunnel connection connIndex=0",
                 configuredHostname = "https://mcp.example.com/",
                 isNamedTunnel = true
             )
         )
 
-        // 4. Full state machine smoke (Connecting -> Online Quick Tunnel -> Stop)
-        val context = ApplicationProvider.getApplicationContext<Context>()
+        // 4. Full state machine smoke with Online gating: stays Connecting until Registered tunnel connection
         val fakeBin = File(context.cacheDir, "fake_libcloudflared_${UUID.randomUUID()}.so").apply {
             writeText("#!/bin/sh\n")
             setExecutable(true)
         }
         val exitLatch = CountDownLatch(1)
-        val provider = com.droidmcp.agent.tunnel.CloudflareTunnelProvider(
+        val pipeIn = PipedInputStream()
+        val pipeOut = PipedOutputStream(pipeIn)
+        val logBuffer = TunnelLogBuffer()
+        val capturedArgs = mutableListOf<List<String>>()
+        val provider = CloudflareTunnelProvider(
             binaryFileProvider = { fakeBin },
             cacheDirProvider = { context.cacheDir },
-            processLauncher = { _, _ ->
+            processLauncher = { args, _ ->
+                capturedArgs.add(args)
                 val alive = AtomicBoolean(true)
-                val pipeIn = PipedInputStream()
-                val pipeOut = PipedOutputStream(pipeIn)
-                pipeOut.write("INF |  https://fast-droid-99.trycloudflare.com  |\n".toByteArray())
-                pipeOut.flush()
                 object : ManagedProcess {
                     override val inputStream: InputStream = pipeIn
                     override val isAlive: Boolean get() = alive.get()
@@ -652,6 +692,9 @@ class TunnelReworkTest {
                 }
             },
             okHttpClient = OkHttpClient(),
+            quickTunnelProvisioner = QuickTunnelProvisioner { quickCreds },
+            edgeResolver = CloudflareEdgeResolver { listOf("198.41.192.107", "198.41.200.53") },
+            logBuffer = logBuffer,
             ioDispatcher = Dispatchers.IO,
             initialBackoffMs = 40L,
             maxBackoffMs = 160L,
@@ -659,10 +702,31 @@ class TunnelReworkTest {
         )
         try {
             provider.start(TunnelLaunchConfig(localPort = 8765))
+            // Wait until process has launched and verify state is still Connecting BEFORE Registered line
+            withTimeout(3_000L) {
+                while (capturedArgs.isEmpty()) delay(15L)
+            }
+            pipeOut.write("2026-12-10 INF Starting tunnel tunnelID=${quickCreds.id} secret=${quickCreds.secret}\n".toByteArray())
+            pipeOut.flush()
+            delay(80L)
+            assertEquals(
+                "Quick Tunnel must stay Connecting until Registered tunnel connection is logged",
+                TunnelState.Connecting,
+                provider.state.value
+            )
+            assertTrue("Passed separate --edge flags", capturedArgs.first().count { it == "--edge" } == 2)
+
+            // Now emit Registered tunnel connection -> Online!
+            pipeOut.write("2026-12-10 INF Registered tunnel connection connIndex=0 protocol=http2\n".toByteArray())
+            pipeOut.flush()
             val online = withTimeout(5_000L) {
                 provider.state.first { it is TunnelState.Online } as TunnelState.Online
             }
             assertEquals("https://fast-droid-99.trycloudflare.com", online.publicUrl)
+            assertFalse(
+                "Quick tunnel secret must be redacted from TunnelLogBuffer",
+                logBuffer.exportText().contains(quickCreds.secret)
+            )
             provider.stop()
             assertEquals(TunnelState.Disconnected, provider.state.value)
         } finally {
@@ -708,7 +772,7 @@ class TunnelReworkTest {
     }
 
     @Test
-    fun tailscaleCgnatIpDetectionAndPublicTunnelGuardrailWorkCorrectly() {
+    fun tailscaleCgnatIpDetectionAndPublicTunnelGuardrailWorkCorrectly() = runBlocking {
         // RFC 6598 Tailscale CGNAT range: 100.64.0.0/10
         assertTrue(com.droidmcp.agent.ui.DroidMcpViewModel.isTailscaleCgnatIp("100.64.0.1"))
         assertTrue(com.droidmcp.agent.ui.DroidMcpViewModel.isTailscaleCgnatIp("100.100.42.7"))
@@ -718,13 +782,16 @@ class TunnelReworkTest {
         assertFalse(com.droidmcp.agent.ui.DroidMcpViewModel.isTailscaleCgnatIp("192.168.1.42"))
 
         // TunnelManager blocks starting any public tunnel when MCP Bearer token is missing/weak
+        // and guardrail error must NOT be overwritten by async stateForwardJob collecting Disconnected.
         val context = ApplicationProvider.getApplicationContext<Context>()
         val okHttp = OkHttpClient()
-        val manager = com.droidmcp.agent.tunnel.TunnelManager(
+        val logBuffer = TunnelLogBuffer()
+        val manager = TunnelManager(
             context = context,
-            ngrokProvider = NgrokTunnelManager(context, okHttp),
-            cloudflareProvider = com.droidmcp.agent.tunnel.CloudflareTunnelProvider(context, okHttp),
+            ngrokProvider = NgrokTunnelManager(context, okHttp, logBuffer),
+            cloudflareProvider = CloudflareTunnelProvider(context, okHttp, logBuffer),
             localhostOnlyProvider = LocalhostOnlyTunnelProvider(),
+            logBuffer = logBuffer,
             okHttpClient = okHttp
         )
         manager.start(
@@ -732,13 +799,190 @@ class TunnelReworkTest {
             port = 8765,
             mcpBearerToken = ""
         )
-        val blocked = manager.state.value as? TunnelState.Error
-        assertTrue("Public tunnel must be blocked when Bearer token is blank", blocked != null)
-        assertTrue(blocked!!.reason.contains("guardrail", ignoreCase = true))
+        val blockedImmediate = manager.state.value as? TunnelState.Error
+        assertTrue("Public tunnel must be blocked immediately when Bearer token is blank", blockedImmediate != null)
+        assertTrue(blockedImmediate!!.reason.contains("guardrail", ignoreCase = true))
+
+        // Wait for async stateForwardJob on Dispatchers.IO and confirm error stays latched
+        delay(120L)
+        val blockedAfterDelay = manager.state.value as? TunnelState.Error
+        assertTrue("Guardrail Error must not be overwritten by provider Disconnected state", blockedAfterDelay != null)
+        assertEquals(blockedImmediate.reason, blockedAfterDelay!!.reason)
 
         // LOCALHOST_ONLY remains permitted even with empty token parameter
         manager.start(providerType = TunnelProviderType.LOCALHOST_ONLY, port = 8765, mcpBearerToken = "")
         assertEquals(TunnelState.Disconnected, manager.state.value)
         manager.stop()
+    }
+
+    @Test
+    fun ngrokAndroidDnsConfigAndRealFailureDiagnosticsWork() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val secretToken = "ngrok_secret_diag_987654"
+        val cfgFile = NgrokTunnelManager.writeAndroidDnsConfigFile(
+            cacheDir = context.cacheDir,
+            dnsIps = listOf("192.168.1.1", "127.0.0.1", "1.1.1.1")
+        )
+        val yaml = cfgFile.readText()
+        assertTrue(yaml.contains("version: \"2\""))
+        assertTrue(yaml.contains("dns_resolver_ips:"))
+        assertTrue(yaml.contains("\"192.168.1.1\""))
+        assertTrue(yaml.contains("\"1.1.1.1\""))
+        assertTrue(yaml.contains("\"8.8.8.8\""))
+        assertFalse("Loopback DNS must be filtered out", yaml.contains("127.0.0.1"))
+        assertFalse("Authtoken must NEVER be written to ngrok_android.yml", yaml.contains("authtoken", ignoreCase = true))
+
+        val argsWithConfig = NgrokTunnelManager.buildCommandArgs(
+            binaryPath = "/data/app/lib/arm64/libngrok.so",
+            port = 8765,
+            configFilePath = cfgFile.absolutePath
+        )
+        assertTrue(argsWithConfig.contains("--config"))
+        assertTrue(argsWithConfig.contains(cfgFile.absolutePath))
+
+        // Verify real failure stderr/JSON line surfaces in TunnelState.Error and TunnelLogBuffer (redacted)
+        val fakeBin = File(context.cacheDir, "fake_libngrok_diag_${UUID.randomUUID()}.so").apply {
+            writeText("#!/bin/sh\n")
+            setExecutable(true)
+        }
+        val logBuffer = TunnelLogBuffer()
+        val manager = NgrokTunnelManager(
+            binaryFileProvider = { fakeBin },
+            cacheDirProvider = { context.cacheDir },
+            processLauncher = { _, _ ->
+                val payload = """{"lvl":"eror","msg":"authentication failed","err":"ERR_NGROK_105 invalid token $secretToken"}""" + "\n"
+                object : ManagedProcess {
+                    override val inputStream: InputStream = ByteArrayInputStream(payload.toByteArray())
+                    override val isAlive: Boolean = false
+                    override fun waitFor(): Int = 1
+                    override fun destroy() = Unit
+                }
+            },
+            urlPoller = { null },
+            dnsServersProvider = { listOf("9.9.9.9") },
+            logBuffer = logBuffer,
+            ioDispatcher = Dispatchers.IO,
+            initialBackoffMs = 5_000L,
+            maxBackoffMs = 10_000L
+        )
+        try {
+            manager.start(TunnelLaunchConfig(localPort = 8765, authToken = secretToken))
+            val err = withTimeout(4_000L) {
+                manager.state.first { it is TunnelState.Error } as TunnelState.Error
+            }
+            assertTrue("Expected ERR_NGROK_105 in error reason, got: ${err.reason}", err.reason.contains("ERR_NGROK_105"))
+            assertFalse("Secret must be redacted from TunnelState.Error", err.reason.contains(secretToken))
+            assertFalse("Secret must be redacted from TunnelLogBuffer", logBuffer.exportText().contains(secretToken))
+            assertTrue("TunnelLogBuffer should capture redacted error", logBuffer.exportText().contains("[REDACTED]"))
+        } finally {
+            manager.stop()
+            fakeBin.delete()
+        }
+    }
+
+    @Test
+    fun sshAndroidArtAlgorithmsAnonymousAuthOrderAndExecToShellFallbackWork() = runBlocking {
+        // 1. Anonymous endpoints do NOT send unregistered publickey first; Serveo keeps persistent key
+        assertFalse(SshTunnelProvider.PINGGY_SPEC.usePersistentKey)
+        assertTrue(SshTunnelProvider.PINGGY_SPEC.preferredAuthentications.startsWith("none"))
+        assertFalse(SshTunnelProvider.PINGGY_SPEC.requestPty)
+        assertTrue(SshTunnelProvider.PINGGY_SPEC.fallbackPty)
+
+        assertFalse(SshTunnelProvider.LOCALHOST_RUN_SPEC.usePersistentKey)
+        assertTrue(SshTunnelProvider.LOCALHOST_RUN_SPEC.preferredAuthentications.startsWith("none"))
+
+        assertTrue(SshTunnelProvider.SERVEO_SPEC.usePersistentKey)
+        assertTrue(SshTunnelProvider.SERVEO_SPEC.preferredAuthentications.startsWith("publickey"))
+
+        // 2. Android ART JCA capability probing excludes Ed25519/Curve25519 when unsupported
+        val restrictedProfile = AndroidJcaSshCapabilities.negotiatedSessionAlgorithms(
+            edDsaSupported = false,
+            xdhSupported = false
+        )
+        assertFalse(restrictedProfile.kex.contains("curve25519"))
+        assertTrue(restrictedProfile.kex.contains("ecdh-sha2-nistp256"))
+        assertFalse(restrictedProfile.serverHostKey.contains("ssh-ed25519"))
+        assertTrue(restrictedProfile.serverHostKey.contains("ecdsa-sha2-nistp256"))
+        assertTrue(restrictedProfile.serverHostKey.contains("rsa-sha2-512"))
+
+        val modernProfile = AndroidJcaSshCapabilities.negotiatedSessionAlgorithms(
+            edDsaSupported = true,
+            xdhSupported = true
+        )
+        assertTrue(modernProfile.kex.startsWith("curve25519-sha256"))
+        assertTrue(modernProfile.serverHostKey.startsWith("ssh-ed25519"))
+
+        // 3. localhost.run automatic exec -> ChannelShell retry fallback when exec EOFs without URL
+        val observedExecCommands = mutableListOf<String?>()
+        val logBuffer = TunnelLogBuffer()
+        var shellOut: PipedOutputStream? = null
+        val provider = SshTunnelProvider(
+            spec = SshTunnelProvider.LOCALHOST_RUN_SPEC,
+            okHttpClient = OkHttpClient(),
+            transport = { effectiveSpec, _ ->
+                observedExecCommands.add(effectiveSpec.execCommand)
+                if (effectiveSpec.execCommand != null) {
+                    // Simulate exec channel closing immediately without emitting a URL
+                    object : SshTunnelSessionHandle {
+                        override val stdout: InputStream = ByteArrayInputStream(ByteArray(0))
+                        override fun isConnected(): Boolean = false
+                        override fun close() = Unit
+                    }
+                } else {
+                    val pIn = PipedInputStream()
+                    val pOut = PipedOutputStream(pIn)
+                    shellOut = pOut
+                    pOut.write("fallback.lhr.life tunneled with tls termination, https://fallback.lhr.life\n".toByteArray())
+                    pOut.flush()
+                    object : SshTunnelSessionHandle {
+                        override val stdout: InputStream = pIn
+                        override fun isConnected(): Boolean = true
+                        override fun close() {
+                            runCatching { pOut.close() }
+                            runCatching { pIn.close() }
+                        }
+                    }
+                }
+            },
+            logBuffer = logBuffer,
+            ioDispatcher = Dispatchers.IO,
+            initialBackoffMs = 5_000L,
+            maxBackoffMs = 10_000L,
+            latencyProbeIntervalMs = 60_000L
+        )
+        try {
+            provider.start(TunnelLaunchConfig(localPort = 8765))
+            val online = withTimeout(4_000L) {
+                provider.state.first { it is TunnelState.Online } as TunnelState.Online
+            }
+            assertEquals("https://fallback.lhr.life", online.publicUrl)
+            assertEquals(listOf("-- --output json", null), observedExecCommands)
+        } finally {
+            runCatching { shellOut?.close() }
+            provider.stop()
+        }
+    }
+
+    @Test
+    fun tunnelLogBufferEnforcesRingCapStripsAnsiAndRedactsSecrets() {
+        val buf = TunnelLogBuffer()
+        val secret = "top_secret_bearer_token_999"
+        for (i in 1..40) {
+            buf.append(
+                source = "Test",
+                rawMessage = "\u001B[31mLine $i token=$secret\u001B[0m",
+                secretsToRedact = listOf(secret)
+            )
+        }
+        val lines = buf.lines.value
+        assertEquals(TunnelLogBuffer.MAX_ENTRIES, lines.size)
+        assertTrue(lines.first().contains("Line 11"))
+        assertTrue(lines.last().contains("Line 40"))
+        assertFalse(lines.any { it.contains(secret) })
+        assertFalse(lines.any { it.contains("\u001B") })
+        assertTrue(lines.last().contains("[REDACTED]"))
+
+        buf.clear()
+        assertTrue(buf.lines.value.isEmpty())
     }
 }

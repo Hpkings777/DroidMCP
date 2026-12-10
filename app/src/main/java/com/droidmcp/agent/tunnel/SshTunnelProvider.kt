@@ -9,6 +9,7 @@ import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.ChannelShell
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.KeyPair
+import com.jcraft.jsch.Logger
 import com.jcraft.jsch.Session
 import com.jcraft.jsch.UserInfo
 import kotlinx.coroutines.CoroutineDispatcher
@@ -35,8 +36,82 @@ import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
+import java.security.KeyFactory
+import java.security.KeyPairGenerator
+import java.security.Signature
 import java.util.Properties
 import java.util.concurrent.atomic.AtomicReference
+import javax.crypto.KeyAgreement
+
+/**
+ * Negotiated JSch algorithm lists tailored to the active Android ART / JVM JCA security providers.
+ */
+data class SshAlgorithmProfile(
+    val kex: String,
+    val serverHostKey: String,
+    val pubkeyAcceptedAlgorithms: String,
+    val edDsaSupported: Boolean,
+    val xdhSupported: Boolean
+)
+
+/**
+ * Probes runtime JCA capabilities so `mwiede:jsch` never negotiates `ssh-ed25519` or
+ * `curve25519-sha256` on Android ART versions that lack Java 15 `EdDSA` / `XDH` providers.
+ */
+object AndroidJcaSshCapabilities {
+
+    fun isEdDsaSupported(): Boolean {
+        val hasFactory = runCatching { KeyFactory.getInstance("EdDSA") }.isSuccess ||
+            runCatching { KeyFactory.getInstance("Ed25519") }.isSuccess
+        val hasSig = runCatching { Signature.getInstance("Ed25519") }.isSuccess ||
+            runCatching { Signature.getInstance("EdDSA") }.isSuccess
+        return hasFactory && hasSig
+    }
+
+    fun isXdhSupported(): Boolean {
+        return runCatching { KeyAgreement.getInstance("XDH") }.isSuccess ||
+            runCatching { KeyAgreement.getInstance("X25519") }.isSuccess
+    }
+
+    fun negotiatedSessionAlgorithms(
+        edDsaSupported: Boolean = isEdDsaSupported(),
+        xdhSupported: Boolean = isXdhSupported()
+    ): SshAlgorithmProfile {
+        val kexList = buildList {
+            if (xdhSupported) {
+                add("curve25519-sha256")
+                add("curve25519-sha256@libssh.org")
+            }
+            add("ecdh-sha2-nistp256")
+            add("ecdh-sha2-nistp384")
+            add("ecdh-sha2-nistp521")
+            add("diffie-hellman-group-exchange-sha256")
+            add("diffie-hellman-group16-sha512")
+            add("diffie-hellman-group14-sha256")
+        }
+
+        val hostKeyList = buildList {
+            if (edDsaSupported) {
+                add("ssh-ed25519")
+            }
+            add("ecdsa-sha2-nistp256")
+            add("ecdsa-sha2-nistp384")
+            add("ecdsa-sha2-nistp521")
+            add("rsa-sha2-512")
+            add("rsa-sha2-256")
+            add("ssh-rsa")
+        }
+
+        val joinedHostKeys = hostKeyList.joinToString(",")
+        return SshAlgorithmProfile(
+            kex = kexList.joinToString(","),
+            serverHostKey = joinedHostKeys,
+            pubkeyAcceptedAlgorithms = joinedHostKeys,
+            edDsaSupported = edDsaSupported,
+            xdhSupported = xdhSupported
+        )
+    }
+}
 
 /**
  * Endpoint definition for a free, zero-binary SSH reverse-tunnel gateway.
@@ -53,7 +128,8 @@ data class SshGatewaySpec(
     val fallbackToShell: Boolean = false,
     val requestPty: Boolean = false,
     val fallbackPty: Boolean = true,
-    val usePersistentKey: Boolean = true
+    val usePersistentKey: Boolean = true,
+    val preferredAuthentications: String = "publickey,none,keyboard-interactive,password"
 ) {
     fun candidatePorts(): List<Int> = buildList {
         add(port)
@@ -62,8 +138,8 @@ data class SshGatewaySpec(
 }
 
 /**
- * Materialized app-scoped SSH keypair used to stabilize gateway sessions (avoiding Serveo
- * anonymous 10-minute cutoffs and localhost.run `nokey` rate limits).
+ * Materialized app-scoped SSH keypair used to stabilize gateway sessions (e.g. avoiding Serveo
+ * anonymous 10-minute cutoffs).
  */
 data class SshIdentityKey(
     val name: String,
@@ -73,12 +149,12 @@ data class SshIdentityKey(
 )
 
 /**
- * Generates and persists an app-scoped Ed25519 SSH keypair inside the app's private directory
+ * Generates and persists an app-scoped SSH keypair inside the app's private directory
  * with owner-only (`0600`) file permissions.
  *
- * Uses OpenSSH `openssh-key-v1` encoding for Ed25519 (fully supported by `mwiede:jsch`
- * `addIdentity`), and automatically falls back to JSch `KeyPair.ECDSA` (256-bit) or
- * `KeyPair.RSA` (2048-bit) on older Android APIs lacking JCA Ed25519.
+ * Uses OpenSSH `openssh-key-v1` encoding for Ed25519 when JCA `EdDSA` is available,
+ * and automatically falls back to JSch `KeyPair.ECDSA` (256-bit) or `KeyPair.RSA` (2048-bit)
+ * on Android ART runtimes lacking JCA Ed25519.
  */
 class SshIdentityStore(
     private val keyDirectoryProvider: () -> File
@@ -94,12 +170,16 @@ class SshIdentityStore(
                 val prv = privateFile.readBytes()
                 val pub = publicFile.readBytes()
                 val algo = detectAlgorithm(pub)
-                return SshIdentityKey(
-                    name = IDENTITY_NAME,
-                    algorithm = algo,
-                    privateKeyBytes = prv,
-                    publicKeyBytes = pub
-                )
+                // If an Ed25519 key was persisted on another runtime but current ART lacks EdDSA,
+                // regenerate an ECDSA-256 key so authentication never throws NoSuchAlgorithmException.
+                if (algo != "ssh-ed25519" || AndroidJcaSshCapabilities.isEdDsaSupported()) {
+                    return SshIdentityKey(
+                        name = IDENTITY_NAME,
+                        algorithm = algo,
+                        privateKeyBytes = prv,
+                        publicKeyBytes = pub
+                    )
+                }
             }
 
             val generated = generateBestSerializableKey(jsch)
@@ -113,15 +193,16 @@ class SshIdentityStore(
     }
 
     private fun generateBestSerializableKey(jsch: JSch): SshIdentityKey {
-        // 1. Prefer Ed25519 serialized to standard OpenSSH private key format (RFC 8410 + PROTOCOL.key)
-        runCatching {
-            val candidate = generateOpenSshEd25519Key()
-            // Validate round-trip loadability by JSch before persisting
-            JSch().addIdentity(candidate.name, candidate.privateKeyBytes, candidate.publicKeyBytes, null)
-            return candidate
+        // 1. Prefer Ed25519 only when JCA EdDSA is actually available on this Android ART runtime
+        if (AndroidJcaSshCapabilities.isEdDsaSupported()) {
+            runCatching {
+                val candidate = generateOpenSshEd25519Key()
+                JSch().addIdentity(candidate.name, candidate.privateKeyBytes, candidate.publicKeyBytes, null)
+                return candidate
+            }
         }
 
-        // 2. Fallback to JSch ECDSA-256 (works on Android API 29+)
+        // 2. Fallback to JSch ECDSA-256 (universally supported by Conscrypt on Android API 29+)
         runCatching {
             return generateJschKeyPair(jsch, KeyPair.ECDSA, 256, "ecdsa-sha2-nistp256")
         }
@@ -154,7 +235,7 @@ class SshIdentityStore(
     }
 
     private fun generateOpenSshEd25519Key(): SshIdentityKey {
-        val kpg = java.security.KeyPairGenerator.getInstance("Ed25519")
+        val kpg = KeyPairGenerator.getInstance("Ed25519")
         val jcaPair = kpg.generateKeyPair()
         val pkcs8 = jcaPair.private.encoded
         val spki = jcaPair.public.encoded
@@ -308,32 +389,37 @@ internal fun interface SshSessionConnector {
 /**
  * Pure-JVM SSH reverse-tunnel transport built on maintained JSch (`com.github.mwiede:jsch`).
  *
- * Hardened transport invariants:
+ * Hardened Android ART transport invariants:
  * 1. **Channel-before-forward**: Opens & connects `ChannelShell` / `ChannelExec` BEFORE requesting
  *    `setPortForwardingR(...)` so gateways like Serveo & Pinggy emit the URL/banner on an already-open channel.
- * 2. **Captures `stderr` (`extInputStream`)**: Surfaces auth/rate-limit banners or URLs emitted on stderr.
+ * 2. **Captures `stderr` (`extInputStream`) & JSch `Logger`**: Surfaces KEX, host-key, auth-method,
+ *    and channel-open diagnostics into [TunnelLogBuffer] and `logcat`.
  * 3. **Keep-alive stdin & PTY resilience**: Attaches a non-closing [PipedInputStream] to `ChannelShell`
  *    so gateways never terminate immediately on stdin EOF, with automatic `setPty(true)` and
  *    `ChannelExec -> ChannelShell` fallbacks.
- * 4. **Carrier port resilience & persistent identity**: Tries [SshGatewaySpec.candidatePorts] in order
- *    (e.g. `443 -> 22`) and loads an app-scoped persistent Ed25519 keypair from [SshIdentityStore].
+ * 4. **Android ART JCA algorithm negotiation & per-gateway auth**: Dynamically probes `EdDSA`/`XDH`
+ *    so KEX and host-key verification never crash on Conscrypt, and skips `publickey` on anonymous
+ *    gateways (`nokey@localhost.run`, `a.pinggy.io`).
  */
 class JschSshTransport internal constructor(
     private val connectTimeoutMs: Int = 12_000,
     private val serverAliveIntervalMs: Int = 15_000,
     private val identityStore: SshIdentityStore? = null,
+    private val logBuffer: TunnelLogBuffer = TunnelLogBuffer(),
     private val sessionConnector: SshSessionConnector
 ) : SshTransport {
 
     constructor(
         connectTimeoutMs: Int = 12_000,
         serverAliveIntervalMs: Int = 15_000,
-        identityStore: SshIdentityStore? = null
+        identityStore: SshIdentityStore? = null,
+        logBuffer: TunnelLogBuffer = TunnelLogBuffer()
     ) : this(
         connectTimeoutMs = connectTimeoutMs,
         serverAliveIntervalMs = serverAliveIntervalMs,
         identityStore = identityStore,
-        sessionConnector = defaultSessionConnector(connectTimeoutMs, serverAliveIntervalMs)
+        logBuffer = logBuffer,
+        sessionConnector = defaultSessionConnector(connectTimeoutMs, serverAliveIntervalMs, logBuffer)
     )
 
     override fun openSession(spec: SshGatewaySpec, localPort: Int): SshTunnelSessionHandle {
@@ -343,12 +429,18 @@ class JschSshTransport internal constructor(
 
         for (port in ports) {
             try {
+                logBuffer.append(
+                    LOG_SOURCE,
+                    "Connecting ${spec.username}@${spec.host}:$port (auth=${spec.preferredAuthentications}, key=${identity?.algorithm ?: "none"}, exec=${spec.execCommand ?: "shell"})"
+                )
                 return openSessionOnPort(spec, port, localPort, identity)
             } catch (t: Throwable) {
                 lastError = t
-                runCatching {
-                    Log.w(TAG, "${spec.host}:$port connect attempt failed: ${t.message}")
-                }
+                logBuffer.append(
+                    LOG_SOURCE,
+                    "${spec.host}:$port connect failed: ${t.javaClass.simpleName}: ${t.message}",
+                    isError = true
+                )
             }
         }
         throw lastError ?: IllegalStateException("Failed connecting to ${spec.host}")
@@ -378,6 +470,10 @@ class JschSshTransport internal constructor(
             } else {
                 session.setPortForwardingR(spec.remotePort, "127.0.0.1", localPort)
             }
+            logBuffer.append(
+                LOG_SOURCE,
+                "${spec.host}:$port remote forward active (remote:${spec.remotePort} -> 127.0.0.1:$localPort)"
+            )
 
             val channel = openedChannel
             val stdoutStream = channelResult.stdout
@@ -459,6 +555,10 @@ class JschSshTransport internal constructor(
                 val stdout = ch.inputStream
                 val stderr = ch.extInputStream
                 ch.connect(connectTimeoutMs)
+                logBuffer.append(
+                    LOG_SOURCE,
+                    "${spec.host} channel opened (type=${attempt.type}, pty=${attempt.pty})"
+                )
 
                 return ConnectedChannelResult(
                     channel = ch,
@@ -469,6 +569,11 @@ class JschSshTransport internal constructor(
                 )
             } catch (t: Throwable) {
                 lastError = t
+                logBuffer.append(
+                    LOG_SOURCE,
+                    "${spec.host} channel ${attempt.type} (pty=${attempt.pty}) rejected: ${t.message}",
+                    isError = true
+                )
                 runCatching { pipedOut?.close() }
                 runCatching { pipedIn?.close() }
                 runCatching { ch?.disconnect() }
@@ -493,29 +598,56 @@ class JschSshTransport internal constructor(
     }
 
     companion object {
-        private const val TAG = "JschSshTransport"
+        private const val LOG_SOURCE = "JSch"
+
+        internal fun createJschLogger(logBuffer: TunnelLogBuffer): Logger = object : Logger {
+            override fun isEnabled(level: Int): Boolean = level >= Logger.INFO
+
+            override fun log(level: Int, message: String?) {
+                val msg = message?.trim().orEmpty()
+                if (msg.isEmpty()) return
+                val isError = level >= Logger.WARN
+                // Capture all WARN/ERROR/FATAL lines plus high-signal INFO negotiation lines
+                val highSignalInfo = msg.contains("kex", ignoreCase = true) ||
+                    msg.contains("Authentications", ignoreCase = true) ||
+                    msg.contains("Authentication", ignoreCase = true) ||
+                    msg.contains("Host", ignoreCase = true) ||
+                    msg.contains("Connecting", ignoreCase = true) ||
+                    msg.contains("Connection established", ignoreCase = true) ||
+                    msg.contains("Disconnecting", ignoreCase = true) ||
+                    msg.contains("signature", ignoreCase = true) ||
+                    msg.contains("channel", ignoreCase = true)
+                if (isError || highSignalInfo) {
+                    logBuffer.append(LOG_SOURCE, msg, isError = isError)
+                }
+            }
+        }
 
         private fun defaultSessionConnector(
             connectTimeoutMs: Int,
-            serverAliveIntervalMs: Int
+            serverAliveIntervalMs: Int,
+            logBuffer: TunnelLogBuffer
         ): SshSessionConnector = SshSessionConnector { spec, port, identity ->
+            JSch.setLogger(createJschLogger(logBuffer))
             val jsch = JSch()
-            if (identity != null) {
+            if (identity != null && spec.usePersistentKey) {
                 runCatching {
                     jsch.addIdentity(identity.name, identity.privateKeyBytes, identity.publicKeyBytes, null)
+                }.onFailure { err ->
+                    logBuffer.append(LOG_SOURCE, "Failed loading SSH identity: ${err.message}", isError = true)
                 }
             }
+            val algoProfile = AndroidJcaSshCapabilities.negotiatedSessionAlgorithms()
             val session: Session = jsch.getSession(spec.username, spec.host, port).apply {
-                val authOrder = if (identity != null) {
-                    "publickey,none,keyboard-interactive,password"
-                } else {
-                    "none,keyboard-interactive,password,publickey"
-                }
                 val config = Properties().apply {
                     // Public ephemeral tunnel gateways rotate edge host keys across POPs.
                     put("StrictHostKeyChecking", "no")
-                    put("PreferredAuthentications", authOrder)
+                    put("PreferredAuthentications", spec.preferredAuthentications)
+                    put("MaxAuthTries", "6")
                     put("ConnectTimeout", (connectTimeoutMs / 1000).coerceAtLeast(5).toString())
+                    put("kex", algoProfile.kex)
+                    put("server_host_key", algoProfile.serverHostKey)
+                    put("PubkeyAcceptedAlgorithms", algoProfile.pubkeyAcceptedAlgorithms)
                 }
                 setConfig(config)
                 setPassword("")
@@ -590,7 +722,9 @@ class JschSshTransport internal constructor(
  * Keeps full parity with [NgrokTunnelManager] robustness:
  * - Supervisor loop with 2s -> 60s exponential backoff
  * - Parallel stdout + stderr (`extInputStream`) drains so SSH channel pipes never stall and
- *   gateway error banners surface directly in [TunnelState.Error]
+ *   gateway error banners surface directly in [TunnelState.Error] and [TunnelLogBuffer]
+ * - Automatic `ChannelExec -> ChannelShell` retry fallback if an `exec`-mode session closes
+ *   without ever emitting a public URL (e.g. `localhost.run` banner fallback)
  * - Lightweight OkHttp `/health` latency probe once the public URL is assigned
  * - Zero native binaries or `.so` extraction required (works on every Android ABI and API 29+ W^X)
  */
@@ -598,6 +732,7 @@ class SshTunnelProvider(
     private val spec: SshGatewaySpec,
     private val okHttpClient: OkHttpClient,
     private val transport: SshTransport = JschSshTransport(),
+    private val logBuffer: TunnelLogBuffer = TunnelLogBuffer(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val initialBackoffMs: Long = TunnelBackoff.INITIAL_MS,
     private val maxBackoffMs: Long = TunnelBackoff.MAX_MS,
@@ -647,15 +782,24 @@ class SshTunnelProvider(
         closeActiveSession()
         supervisorJob = scope.launch {
             var backoffMs = initialBackoffMs
+            var forceShellFallback = false
+            val logSource = "SSH:${spec.host}"
+
             while (isActive && desiredRunning) {
                 _state.value = TunnelState.Connecting
 
+                val effectiveSpec = if (forceShellFallback) {
+                    spec.copy(execCommand = null)
+                } else {
+                    spec
+                }
+
                 val session = runCatching {
-                    transport.openSession(spec, activePort)
+                    transport.openSession(effectiveSpec, activePort)
                 }.getOrElse { err ->
                     if (!desiredRunning) break
                     val msg = err.message?.take(140) ?: "SSH connection failed"
-                    runCatching { Log.w(TAG, "${spec.host} connect error: $msg") }
+                    logBuffer.append(logSource, "Connect error: $msg", isError = true)
                     _state.value = TunnelState.Error(
                         "${spec.host}: $msg. Retrying in ${(backoffMs / 1000).coerceAtLeast(1)}s..."
                     )
@@ -674,6 +818,7 @@ class SshTunnelProvider(
                     val parsed = parseTunnelUrlFromLine(rawLine)
                     if (parsed != null && resolvedUrlRef.getAndSet(parsed) != parsed) {
                         backoffMs = initialBackoffMs
+                        logBuffer.append(logSource, "Assigned URL: $parsed")
                         val currentOnline = _state.value as? TunnelState.Online
                         _state.value = TunnelState.Online(
                             publicUrl = parsed,
@@ -701,8 +846,10 @@ class SshTunnelProvider(
                     val diagnostic = extractDiagnosticLine(rawLine)
                     if (diagnostic != null) {
                         if (isStderr) {
+                            logBuffer.append(logSource, "stderr: $diagnostic", isError = true)
                             lastStderrDiag.set(diagnostic)
                         } else if (isHighSignalDiagnostic(diagnostic) || lastStdoutDiag.get() == null) {
+                            logBuffer.append(logSource, "stdout: $diagnostic", isError = isHighSignalDiagnostic(diagnostic))
                             lastStdoutDiag.set(diagnostic)
                         }
                     }
@@ -730,7 +877,7 @@ class SshTunnelProvider(
                     }
                 } catch (err: Exception) {
                     if (desiredRunning) {
-                        runCatching { Log.w(TAG, "${spec.host} stream interrupted: ${err.message}") }
+                        logBuffer.append(logSource, "Stream interrupted: ${err.message}", isError = true)
                     }
                 } finally {
                     // Allow stderr drain a brief moment to flush final banner bytes before cancelling
@@ -745,15 +892,31 @@ class SshTunnelProvider(
                 }
 
                 if (!desiredRunning) break
+
+                // Automatic exec -> ChannelShell fallback if exec exited/EOFs without emitting a URL
+                if (!effectiveSpec.execCommand.isNullOrBlank() &&
+                    resolvedUrlRef.get() == null &&
+                    spec.fallbackToShell &&
+                    !forceShellFallback
+                ) {
+                    forceShellFallback = true
+                    logBuffer.append(
+                        logSource,
+                        "Exec mode closed without URL; retrying immediately in ChannelShell banner mode"
+                    )
+                    delay(100L)
+                    continue
+                }
+
                 val diag = lastStderrDiag.get() ?: lastStdoutDiag.get()
                 val retrySec = (backoffMs / 1000).coerceAtLeast(1)
-                _state.value = TunnelState.Error(
-                    if (!diag.isNullOrBlank()) {
-                        "${spec.host}: $diag. Retrying in ${retrySec}s..."
-                    } else {
-                        "${spec.host} tunnel disconnected. Retrying in ${retrySec}s..."
-                    }
-                )
+                val errMessage = if (!diag.isNullOrBlank()) {
+                    "${spec.host}: $diag. Retrying in ${retrySec}s..."
+                } else {
+                    "${spec.host} tunnel disconnected. Retrying in ${retrySec}s..."
+                }
+                logBuffer.append(logSource, errMessage, isError = true)
+                _state.value = TunnelState.Error(errMessage)
                 delay(backoffMs)
                 backoffMs = (backoffMs * 2L).coerceAtMost(maxBackoffMs)
             }
@@ -781,7 +944,6 @@ class SshTunnelProvider(
     }
 
     companion object {
-        private const val TAG = "SshTunnelProvider"
         private val json = Json { ignoreUnknownKeys = true }
 
         // Matches public HTTPS tunnel URLs emitted by:
@@ -802,9 +964,10 @@ class SshTunnelProvider(
             remotePort = 0,
             execCommand = null,
             fallbackToShell = false,
-            requestPty = true,
-            fallbackPty = false,
-            usePersistentKey = true
+            requestPty = false,
+            fallbackPty = true,
+            usePersistentKey = false,
+            preferredAuthentications = "none,password,keyboard-interactive"
         )
 
         val LOCALHOST_RUN_SPEC = SshGatewaySpec(
@@ -818,7 +981,8 @@ class SshTunnelProvider(
             fallbackToShell = true,
             requestPty = false,
             fallbackPty = true,
-            usePersistentKey = true
+            usePersistentKey = false,
+            preferredAuthentications = "none,keyboard-interactive,password"
         )
 
         val SERVEO_SPEC = SshGatewaySpec(
@@ -832,7 +996,8 @@ class SshTunnelProvider(
             fallbackToShell = false,
             requestPty = false,
             fallbackPty = true,
-            usePersistentKey = true
+            usePersistentKey = true,
+            preferredAuthentications = "publickey,none,keyboard-interactive,password"
         )
 
         /**

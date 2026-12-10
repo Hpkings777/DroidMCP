@@ -85,6 +85,7 @@ class DroidMcpViewModel @Inject constructor(
     val config: StateFlow<AgentConfig> = configStore.config
     val serverMetrics: StateFlow<ServerMetrics> = mcpHttpServer.metrics
     val tunnelState: StateFlow<TunnelState> = tunnelManager.state
+    val tunnelLogs: StateFlow<List<String>> = tunnelManager.logs
     val permissions: StateFlow<PermissionSnapshot> = permissionInspector.snapshot
     val pillState: StateFlow<AgentPillState> = activityBus.pillState
     val isOverlayAttached: StateFlow<Boolean> = overlayController.isOverlayAttached
@@ -149,23 +150,31 @@ class DroidMcpViewModel @Inject constructor(
     }
 
     fun startTunnel() {
-        val cfg = config.value
-        val (providerToken, providerDomain) = when (cfg.tunnelProvider) {
-            TunnelProviderType.CLOUDFLARE -> cfg.cloudflareTunnelToken to cfg.cloudflareHostname
-            else -> cfg.ngrokAuthToken to cfg.ngrokCustomDomain
+        viewModelScope.launch {
+            val cfg = configStore.awaitLoadedConfig()
+            val (providerToken, providerDomain) = when (cfg.tunnelProvider) {
+                TunnelProviderType.CLOUDFLARE -> cfg.cloudflareTunnelToken to cfg.cloudflareHostname
+                else -> cfg.ngrokAuthToken to cfg.ngrokCustomDomain
+            }
+            tunnelManager.start(
+                providerType = cfg.tunnelProvider,
+                port = cfg.localPort,
+                authToken = providerToken,
+                customDomain = providerDomain,
+                mcpBearerToken = cfg.mcpBearerToken
+            )
         }
-        tunnelManager.start(
-            providerType = cfg.tunnelProvider,
-            port = cfg.localPort,
-            authToken = providerToken,
-            customDomain = providerDomain,
-            mcpBearerToken = cfg.mcpBearerToken
-        )
     }
 
     fun stopTunnel() {
         tunnelManager.stop()
     }
+
+    fun clearTunnelLogs() {
+        tunnelManager.clearLogs()
+    }
+
+    fun exportTunnelLogs(): String = tunnelManager.exportLogs()
 
     fun rotateBearerToken() {
         viewModelScope.launch {
@@ -241,12 +250,13 @@ class DroidMcpViewModel @Inject constructor(
                         TunnelProviderType.CLOUDFLARE -> cloudflareTunnelToken to cloudflareHostname
                         else -> ngrokAuthToken to ngrokCustomDomain
                     }
+                    val latestCfg = configStore.awaitLoadedConfig()
                     tunnelManager.start(
                         providerType = tunnelProvider,
                         port = clampedPort,
                         authToken = providerToken,
                         customDomain = providerDomain,
-                        mcpBearerToken = prevCfg.mcpBearerToken
+                        mcpBearerToken = latestCfg.mcpBearerToken
                     )
                 }
             }

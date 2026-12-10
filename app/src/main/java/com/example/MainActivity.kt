@@ -262,6 +262,7 @@ private fun DashboardRoute(
     val config by viewModel.config.collectAsStateWithLifecycle()
     val metrics by viewModel.serverMetrics.collectAsStateWithLifecycle()
     val tunnelState by viewModel.tunnelState.collectAsStateWithLifecycle()
+    val tunnelLogs by viewModel.tunnelLogs.collectAsStateWithLifecycle()
     val pillState by viewModel.pillState.collectAsStateWithLifecycle()
     val permissions by viewModel.permissions.collectAsStateWithLifecycle()
     val localLanIp by viewModel.localLanIp.collectAsStateWithLifecycle()
@@ -278,6 +279,7 @@ private fun DashboardRoute(
         config = config,
         metrics = metrics,
         tunnelState = tunnelState,
+        tunnelLogs = tunnelLogs,
         pillState = pillState,
         localLanIp = localLanIp,
         tailscaleIp = tailscaleIp,
@@ -294,6 +296,8 @@ private fun DashboardRoute(
         },
         onStartTunnel = viewModel::startTunnel,
         onStopTunnel = viewModel::stopTunnel,
+        onClearTunnelLogs = viewModel::clearTunnelLogs,
+        onExportTunnelLogs = viewModel::exportTunnelLogs,
         onRotateToken = viewModel::rotateBearerToken,
         onSelectTier = viewModel::updateExecutionTier,
         onBuildMcpConfig = viewModel::buildMcpClientConfigJson,

@@ -40,6 +40,7 @@ import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Wifi
@@ -122,6 +123,7 @@ fun DashboardScreen(
     config: AgentConfig,
     metrics: ServerMetrics,
     tunnelState: TunnelState,
+    tunnelLogs: List<String> = emptyList(),
     pillState: AgentPillState,
     localLanIp: String,
     tailscaleIp: String? = null,
@@ -133,6 +135,8 @@ fun DashboardScreen(
     onToggleServer: () -> Unit,
     onStartTunnel: () -> Unit,
     onStopTunnel: () -> Unit,
+    onClearTunnelLogs: () -> Unit = {},
+    onExportTunnelLogs: () -> String = { tunnelLogs.joinToString("\n") },
     onRotateToken: () -> Unit,
     onSelectTier: (ExecutionTier) -> Unit,
     onBuildMcpConfig: (McpClientPreset) -> String,
@@ -145,6 +149,7 @@ fun DashboardScreen(
     val haptics = LocalHapticFeedback.current
 
     var showSettingsSheet by remember { mutableStateOf(false) }
+    var showTunnelLogSheet by remember { mutableStateOf(false) }
     var connectSheetInitialTab by remember { mutableStateOf<ConnectSheetTab?>(null) }
     var revealToken by remember { mutableStateOf(false) }
 
@@ -467,7 +472,25 @@ fun DashboardScreen(
                             is TunnelState.Error -> "Error"
                             TunnelState.Disconnected -> if (provider == TunnelProviderType.LOCALHOST_ONLY) "Local" else "Offline"
                         }
-                        StatusBadgePill(text = pillLabel, color = tunnelColor)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            if (tunnelLogs.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { showTunnelLogSheet = true },
+                                    modifier = Modifier.testTag("tunnel_log_header_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Terminal,
+                                        contentDescription = "View tunnel diagnostic log",
+                                        tint = palette.mutedText,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                            StatusBadgePill(text = pillLabel, color = tunnelColor)
+                        }
                     }
 
                     Spacer(modifier = Modifier.height(10.dp))
@@ -525,6 +548,26 @@ fun DashboardScreen(
                                     shape = RoundedCornerShape(12.dp),
                                     modifier = Modifier.weight(1f)
                                 ) { Text("Configure", color = palette.primaryText) }
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            OutlinedButton(
+                                onClick = { showTunnelLogSheet = true },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("view_tunnel_log_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Terminal,
+                                    contentDescription = null,
+                                    tint = palette.primaryText,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "View / Copy Tunnel Log (${tunnelLogs.size})",
+                                    color = palette.primaryText
+                                )
                             }
                         }
 
@@ -811,6 +854,17 @@ fun DashboardScreen(
                 showSettingsSheet = false
                 Toast.makeText(context, "Settings saved securely", Toast.LENGTH_SHORT).show()
             }
+        )
+    }
+
+    if (showTunnelLogSheet) {
+        TunnelLogBottomSheet(
+            logs = tunnelLogs,
+            onCopy = {
+                copyToClipboard(context, "Tunnel Diagnostic Log", onExportTunnelLogs())
+            },
+            onClear = onClearTunnelLogs,
+            onDismiss = { showTunnelLogSheet = false }
         )
     }
 }
@@ -1401,6 +1455,112 @@ private fun ServerNgrokSettingsSheet(
                 Text("SAVE CONFIGURATION", style = MaterialTheme.typography.labelLarge.copy(fontFamily = JetBrainsMonoFamily))
             }
             Spacer(modifier = Modifier.height(20.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun TunnelLogBottomSheet(
+    logs: List<String>,
+    onCopy: () -> Unit,
+    onClear: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalLiquidGlass.current
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surface,
+        contentColor = palette.primaryText,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text(
+                        text = "TUNNEL DIAGNOSTIC LOG",
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontFamily = JetBrainsMonoFamily,
+                            letterSpacing = 1.2.sp,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = palette.primaryText
+                    )
+                    Text(
+                        text = "Last ${logs.size} redacted lines (secrets stripped)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.mutedText
+                    )
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(260.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.codeSurface)
+                    .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
+                    .verticalScroll(rememberScrollState())
+                    .padding(12.dp)
+                    .testTag("tunnel_log_console")
+            ) {
+                Text(
+                    text = if (logs.isEmpty()) {
+                        "No tunnel log lines captured yet. Start a tunnel to stream live provider diagnostics."
+                    } else {
+                        logs.joinToString("\n")
+                    },
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp
+                    ),
+                    color = palette.primaryText
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = onCopy,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("copy_tunnel_log_button"),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ContentCopy,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Copy Log")
+                }
+                OutlinedButton(
+                    onClick = onClear,
+                    enabled = logs.isNotEmpty(),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("clear_tunnel_log_button"),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("Clear", color = palette.primaryText)
+                }
+            }
+            Spacer(modifier = Modifier.height(16.dp))
         }
     }
 }
