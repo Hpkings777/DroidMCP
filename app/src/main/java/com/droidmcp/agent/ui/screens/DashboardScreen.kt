@@ -24,7 +24,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -34,15 +33,13 @@ import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DarkMode
-import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Wifi
@@ -74,11 +71,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -86,6 +84,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.droidmcp.agent.data.config.SecureConfigStore
 import com.droidmcp.agent.domain.AgentConfig
 import com.droidmcp.agent.domain.AgentPillState
@@ -93,20 +92,29 @@ import com.droidmcp.agent.domain.ExecutionTier
 import com.droidmcp.agent.domain.ServerMetrics
 import com.droidmcp.agent.domain.TunnelProviderType
 import com.droidmcp.agent.domain.TunnelState
+import com.droidmcp.agent.mcp.McpClientPreset
+import com.droidmcp.agent.mcp.QrCodeMatrixEncoder
 import com.droidmcp.agent.ui.theme.LiquidGlassCard
 import com.droidmcp.agent.ui.theme.LiquidSectionHeader
 import com.droidmcp.agent.ui.theme.LiquidStatusOrb
 import com.droidmcp.agent.ui.theme.OrbMode
+import com.droidmcp.agent.ui.theme.QrCodeCanvas
 import com.droidmcp.agent.ui.theme.StatusBadgePill
+import com.droidmcp.agent.ui.theme.TactileMetricCell
 import com.droidmcp.agent.ui.theme.liquidSwitchColors
 import com.droidmcp.agent.ui.theme.liquidTextFieldColors
 import com.example.R
+import com.example.ui.theme.DotoDisplayFamily
 import com.example.ui.theme.JetBrainsMonoFamily
-import com.example.ui.theme.LiquidBlue
-import com.example.ui.theme.LiquidCoral
-import com.example.ui.theme.LiquidCyan
 import com.example.ui.theme.LocalLiquidGlass
 import kotlinx.coroutines.delay
+
+enum class ConnectSheetTab(val label: String) {
+    OPENCODE("OpenCode"),
+    CLAUDE("Claude"),
+    CURSOR("Cursor"),
+    QR("QR")
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -116,7 +124,9 @@ fun DashboardScreen(
     tunnelState: TunnelState,
     pillState: AgentPillState,
     localLanIp: String,
+    tailscaleIp: String? = null,
     ngrokBinaryAvailable: Boolean,
+    cloudflareBinaryAvailable: Boolean = false,
     enabledToolsCount: Int,
     darkTheme: Boolean,
     onToggleTheme: () -> Unit,
@@ -125,25 +135,18 @@ fun DashboardScreen(
     onStopTunnel: () -> Unit,
     onRotateToken: () -> Unit,
     onSelectTier: (ExecutionTier) -> Unit,
-    onBuildMcpConfig: () -> String,
-    onSaveSettings: (Int, Boolean, TunnelProviderType, String, String, Boolean, Int, Int) -> Unit,
+    onBuildMcpConfig: (McpClientPreset) -> String,
+    onBuildQrPayload: (Boolean) -> String = { "" },
+    onSaveSettings: (Int, Boolean, TunnelProviderType, String, String, String, String, Boolean, Int, Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val palette = LocalLiquidGlass.current
+    val haptics = LocalHapticFeedback.current
 
     var showSettingsSheet by remember { mutableStateOf(false) }
-    var showConfigSnippetSheet by remember { mutableStateOf(false) }
+    var connectSheetInitialTab by remember { mutableStateOf<ConnectSheetTab?>(null) }
     var revealToken by remember { mutableStateOf(false) }
-    var uptimeSeconds by remember { mutableLongStateOf(0L) }
-
-    LaunchedEffect(metrics.isRunning, metrics.startedAtMs) {
-        while (metrics.isRunning && metrics.startedAtMs > 0L) {
-            uptimeSeconds = ((System.currentTimeMillis() - metrics.startedAtMs) / 1000L).coerceAtLeast(0L)
-            delay(1000L)
-        }
-        if (!metrics.isRunning) uptimeSeconds = 0L
-    }
 
     val orbMode = when {
         pillState is AgentPillState.Executing || pillState is AgentPillState.AwaitingHitl -> OrbMode.AGENT_ACTIVE
@@ -154,20 +157,20 @@ fun DashboardScreen(
 
     val statusText = when (orbMode) {
         OrbMode.AGENT_ACTIVE -> when (pillState) {
-            is AgentPillState.AwaitingHitl -> "Awaiting HITL Approval"
+            is AgentPillState.AwaitingHitl -> "HITL Approval"
             is AgentPillState.Executing -> pillState.summary
-            else -> "Agent Executing"
+            else -> "Agent Active"
         }
-        OrbMode.TUNNEL_LIVE -> "Public ${config.tunnelProvider.shortLabel} Tunnel Live"
-        OrbMode.LOCAL_ACTIVE -> "Local MCP Server Active"
-        OrbMode.IDLE -> "MCP Engine Standby"
+        OrbMode.TUNNEL_LIVE -> "${config.tunnelProvider.shortLabel} Live"
+        OrbMode.LOCAL_ACTIVE -> "Local :${config.localPort}"
+        OrbMode.IDLE -> "Standby"
     }
 
     val statusColor = when (orbMode) {
-        OrbMode.AGENT_ACTIVE -> palette.amber
+        OrbMode.AGENT_ACTIVE -> palette.signalRed
         OrbMode.TUNNEL_LIVE -> palette.emerald
-        OrbMode.LOCAL_ACTIVE -> palette.cyan
-        OrbMode.IDLE -> palette.indigo
+        OrbMode.LOCAL_ACTIVE -> palette.emerald
+        OrbMode.IDLE -> palette.slate
     }
 
     Box(
@@ -179,10 +182,10 @@ fun DashboardScreen(
                 .fillMaxSize()
                 .widthIn(max = 720.dp),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 116.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Top Brand Bar with App Emblem + Frosted Action Buttons
-            item {
+            // Tactile Minimal Top Brand Bar
+            item(key = "header", contentType = "header") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -194,34 +197,43 @@ fun DashboardScreen(
                             contentDescription = "DroidMCP Emblem",
                             contentScale = ContentScale.Crop,
                             modifier = Modifier
-                                .size(44.dp)
-                                .clip(RoundedCornerShape(14.dp))
-                                .border(1.dp, palette.rimHighlight, RoundedCornerShape(14.dp))
+                                .size(42.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
                         )
                         Spacer(modifier = Modifier.width(12.dp))
                         Column {
                             Text(
-                                text = "DroidMCP",
-                                style = MaterialTheme.typography.headlineMedium,
+                                text = "DROIDMCP",
+                                style = MaterialTheme.typography.headlineSmall.copy(
+                                    fontFamily = DotoDisplayFamily,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 23.sp,
+                                    letterSpacing = 1.4.sp
+                                ),
                                 color = palette.primaryText
                             )
                             Text(
-                                text = "Android MCP Server • $enabledToolsCount Tools Ready",
-                                style = MaterialTheme.typography.bodySmall,
+                                text = "$enabledToolsCount TOOLS READY // STREAMABLE HTTP",
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 9.5.sp,
+                                    letterSpacing = 0.7.sp
+                                ),
                                 color = palette.mutedText
                             )
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FrostedCircleIconButton(
+                        TactileIconButton(
                             icon = if (darkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
                             contentDescription = "Toggle Light or Dark Theme",
                             onClick = onToggleTheme,
                             testTag = "toggle_theme_button"
                         )
-                        FrostedCircleIconButton(
+                        TactileIconButton(
                             icon = Icons.Default.Settings,
-                            contentDescription = "Open Server and Ngrok Settings",
+                            contentDescription = "Open Server and Tunnel Settings",
                             onClick = { showSettingsSheet = true },
                             testTag = "open_settings_button"
                         )
@@ -229,39 +241,53 @@ fun DashboardScreen(
                 }
             }
 
-            // Hero Orb & Master Power Control Card
-            item {
+            // Hero Hardware Control Console
+            item(key = "hero_power", contentType = "hero") {
                 LiquidGlassCard(
                     modifier = Modifier.fillMaxWidth(),
-                    accentBorder = statusColor
+                    accentBorder = if (metrics.isRunning) statusColor else null
                 ) {
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        StatusBadgePill(text = statusText, color = statusColor)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "ENGINE CONTROL",
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontFamily = JetBrainsMonoFamily,
+                                    letterSpacing = 1.2.sp
+                                ),
+                                color = palette.mutedText
+                            )
+                            StatusBadgePill(text = statusText, color = statusColor)
+                        }
+
                         Spacer(modifier = Modifier.height(14.dp))
                         LiquidStatusOrb(
                             mode = orbMode,
-                            size = 156.dp,
+                            size = 136.dp,
                             onClick = onToggleServer
                         )
                         Spacer(modifier = Modifier.height(16.dp))
 
-                        val ctaBrush = if (metrics.isRunning) {
-                            Brush.horizontalGradient(listOf(LiquidCoral, Color(0xFFE11D48)))
-                        } else {
-                            Brush.horizontalGradient(listOf(LiquidCyan, LiquidBlue))
-                        }
+                        val ctaBg = if (metrics.isRunning) palette.signalRed else palette.invertedSurface
+                        val ctaFg = if (metrics.isRunning) Color.White else palette.invertedText
 
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(52.dp)
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(ctaBrush)
-                                .border(1.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
-                                .clickable(onClick = onToggleServer)
+                                .height(50.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(ctaBg)
+                                .clickable {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onToggleServer()
+                                }
                                 .testTag("master_power_toggle"),
                             contentAlignment = Alignment.Center
                         ) {
@@ -272,14 +298,18 @@ fun DashboardScreen(
                                 Icon(
                                     imageVector = Icons.Default.PowerSettingsNew,
                                     contentDescription = null,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(20.dp)
+                                    tint = ctaFg,
+                                    modifier = Modifier.size(19.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = if (metrics.isRunning) "Stop MCP Server" else "Start MCP Server",
-                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                    color = Color.White
+                                    text = if (metrics.isRunning) "STOP MCP SERVER" else "START MCP SERVER",
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontFamily = JetBrainsMonoFamily,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 0.8.sp
+                                    ),
+                                    color = ctaFg
                                 )
                             }
                         }
@@ -289,57 +319,57 @@ fun DashboardScreen(
                             Text(
                                 text = metrics.lastError,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = palette.coral
+                                color = palette.signalRed
                             )
                         }
                     }
                 }
             }
 
-            // Live 3-Column Metrics Strip
-            item {
+            // Live 3-Column Dot-Matrix Telemetry Strip (Uptime isolated in leaf composable!)
+            item(key = "telemetry", contentType = "metrics") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    MetricMiniCard(
-                        label = "Req / Min",
+                    TactileMetricCell(
                         value = "${metrics.requestsPerMinute}",
-                        icon = Icons.Default.Speed,
-                        accent = palette.cyan,
+                        label = "REQ / MIN",
+                        valueColor = palette.primaryText,
                         modifier = Modifier.weight(1f)
                     )
-                    MetricMiniCard(
-                        label = "Sessions",
+                    TactileMetricCell(
                         value = "${metrics.activeSessions}",
-                        icon = Icons.Default.Hub,
-                        accent = palette.emerald,
+                        label = "SESSIONS",
+                        valueColor = if (metrics.activeSessions > 0) palette.emerald else palette.primaryText,
                         modifier = Modifier.weight(1f)
                     )
-                    MetricMiniCard(
-                        label = "Uptime",
-                        value = formatUptime(uptimeSeconds),
-                        icon = Icons.Default.Schedule,
-                        accent = palette.amber,
+                    UptimeMetricCell(
+                        isRunning = metrics.isRunning,
+                        startedAtMs = metrics.startedAtMs,
                         modifier = Modifier.weight(1f)
                     )
                 }
             }
 
             // Execution Tier Selector
-            item {
+            item(key = "tier", contentType = "tier") {
                 LiquidGlassCard(modifier = Modifier.fillMaxWidth()) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
                             imageVector = Icons.Default.Shield,
                             contentDescription = null,
-                            tint = palette.cyan,
-                            modifier = Modifier.size(19.dp)
+                            tint = palette.primaryText,
+                            modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "Execution Tier",
-                            style = MaterialTheme.typography.titleMedium,
+                            text = "EXECUTION TIER",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontFamily = JetBrainsMonoFamily,
+                                letterSpacing = 1.1.sp,
+                                fontWeight = FontWeight.Bold
+                            ),
                             color = palette.primaryText
                         )
                     }
@@ -347,44 +377,33 @@ fun DashboardScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
+                            .clip(RoundedCornerShape(14.dp))
                             .background(palette.codeSurface)
-                            .border(1.dp, palette.divider, RoundedCornerShape(16.dp))
+                            .border(1.dp, palette.hairline, RoundedCornerShape(14.dp))
                             .padding(4.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         ExecutionTier.entries.forEach { tier ->
                             val selected = config.executionTier == tier
-                            val tierColor = when (tier) {
-                                ExecutionTier.OBSERVE_ONLY -> palette.cyan
-                                ExecutionTier.GUARDED_CONTROL -> palette.amber
-                                ExecutionTier.FULL_AUTONOMOUS -> palette.emerald
-                            }
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
                                     .minimumInteractiveComponentSize()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(
-                                        if (selected) tierColor.copy(alpha = if (palette.isDark) 0.28f else 0.18f)
-                                        else Color.Transparent
-                                    )
-                                    .border(
-                                        width = if (selected) 1.dp else 0.dp,
-                                        color = if (selected) tierColor.copy(alpha = 0.80f) else Color.Transparent,
-                                        shape = RoundedCornerShape(12.dp)
-                                    )
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (selected) palette.invertedSurface else Color.Transparent)
                                     .clickable { onSelectTier(tier) }
                                     .padding(vertical = 10.dp)
                                     .testTag("tier_${tier.name.lowercase()}"),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
-                                    text = tier.shortLabel,
-                                    style = MaterialTheme.typography.labelLarge.copy(
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                    text = tier.shortLabel.uppercase(),
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontFamily = JetBrainsMonoFamily,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        letterSpacing = 0.6.sp
                                     ),
-                                    color = if (selected) tierColor else palette.mutedText
+                                    color = if (selected) palette.invertedText else palette.mutedText
                                 )
                             }
                         }
@@ -399,12 +418,12 @@ fun DashboardScreen(
             }
 
             // Public Tunnel Card (Ngrok / Pure-JVM SSH / Localhost Only)
-            item {
+            item(key = "tunnel", contentType = "tunnel") {
                 val provider = config.tunnelProvider
                 val tunnelColor = when (tunnelState) {
                     is TunnelState.Online -> palette.emerald
                     is TunnelState.Connecting -> palette.amber
-                    is TunnelState.Error, TunnelState.BinaryMissing -> palette.coral
+                    is TunnelState.Error, TunnelState.BinaryMissing -> palette.signalRed
                     TunnelState.Disconnected -> palette.slate
                 }
                 LiquidGlassCard(
@@ -421,18 +440,22 @@ fun DashboardScreen(
                                 imageVector = if (tunnelState is TunnelState.Online) Icons.Default.Cloud else Icons.Default.CloudOff,
                                 contentDescription = null,
                                 tint = tunnelColor,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Column {
                                 Text(
-                                    text = "Public Tunnel",
-                                    style = MaterialTheme.typography.titleMedium,
+                                    text = "PUBLIC TUNNEL",
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontFamily = JetBrainsMonoFamily,
+                                        letterSpacing = 1.1.sp,
+                                        fontWeight = FontWeight.Bold
+                                    ),
                                     color = palette.primaryText
                                 )
                                 Text(
                                     text = provider.displayName,
-                                    style = MaterialTheme.typography.labelSmall,
+                                    style = MaterialTheme.typography.bodySmall,
                                     color = palette.mutedText
                                 )
                             }
@@ -440,9 +463,9 @@ fun DashboardScreen(
                         val pillLabel = when (tunnelState) {
                             is TunnelState.Online -> if (tunnelState.latencyMs > 0L) "${tunnelState.latencyMs}ms" else "Online"
                             TunnelState.Connecting -> "Connecting"
-                            TunnelState.BinaryMissing -> "Binary Needed"
+                            TunnelState.BinaryMissing -> "No Binary"
                             is TunnelState.Error -> "Error"
-                            TunnelState.Disconnected -> if (provider == TunnelProviderType.LOCALHOST_ONLY) "Local Only" else "Offline"
+                            TunnelState.Disconnected -> if (provider == TunnelProviderType.LOCALHOST_ONLY) "Local" else "Offline"
                         }
                         StatusBadgePill(text = pillLabel, color = tunnelColor)
                     }
@@ -457,6 +480,7 @@ fun DashboardScreen(
                             Spacer(modifier = Modifier.height(10.dp))
                             OutlinedButton(
                                 onClick = onStopTunnel,
+                                shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier.fillMaxWidth().testTag("stop_tunnel_button")
                             ) {
                                 Text("Disconnect Tunnel", color = palette.primaryText)
@@ -464,35 +488,41 @@ fun DashboardScreen(
                         }
 
                         TunnelState.BinaryMissing -> {
+                            val missingMsg = when (provider) {
+                                TunnelProviderType.CLOUDFLARE ->
+                                    "libcloudflared.so is not bundled. Run scripts/fetch_cloudflared_arm64.sh or switch to SSH (Pinggy / serveo.net / localhost.run) for zero-binary tunneling."
+                                else ->
+                                    "libngrok.so is not bundled. Switch to SSH (Pinggy / serveo.net / localhost.run) in Settings for zero-binary tunneling."
+                            }
                             Text(
-                                text = "libngrok.so is not bundled. Switch to SSH (localhost.run / serveo.net) in Settings for zero-binary tunneling, or run scripts/fetch_ngrok_arm64.sh.",
+                                text = missingMsg,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.mutedText
                             )
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(
-                                    onClick = { showSettingsSheet = true },
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(14.dp)
-                                ) { Text("Switch Provider") }
-                            }
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Button(
+                                onClick = { showSettingsSheet = true },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp)
+                            ) { Text("Switch Provider") }
                         }
 
                         is TunnelState.Error -> {
                             Text(
                                 text = tunnelState.reason,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = palette.coral
+                                color = palette.signalRed
                             )
                             Spacer(modifier = Modifier.height(10.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 FilledTonalButton(
                                     onClick = onStartTunnel,
+                                    shape = RoundedCornerShape(12.dp),
                                     modifier = Modifier.weight(1f).testTag("retry_tunnel_button")
-                                ) { Text("Retry Tunnel") }
+                                ) { Text("Retry") }
                                 OutlinedButton(
                                     onClick = { showSettingsSheet = true },
+                                    shape = RoundedCornerShape(12.dp),
                                     modifier = Modifier.weight(1f)
                                 ) { Text("Configure", color = palette.primaryText) }
                             }
@@ -501,9 +531,15 @@ fun DashboardScreen(
                         TunnelState.Connecting -> {
                             val connectingMsg = when (provider) {
                                 TunnelProviderType.NGROK -> "Establishing TLS tunnel via Ngrok & polling 127.0.0.1:4040..."
+                                TunnelProviderType.SSH_PINGGY -> "Opening pure-JVM SSH reverse tunnel to a.pinggy.io:443..."
                                 TunnelProviderType.SSH_LOCALHOST_RUN -> "Opening pure-JVM SSH reverse tunnel to localhost.run..."
-                                TunnelProviderType.SSH_SERVEO -> "Opening pure-JVM SSH reverse tunnel to serveo.net..."
-                                TunnelProviderType.LOCALHOST_ONLY -> "Localhost Only mode active."
+                                TunnelProviderType.SSH_SERVEO -> "Opening pure-JVM SSH reverse tunnel to serveo.net:443..."
+                                TunnelProviderType.CLOUDFLARE -> if (config.cloudflareTunnelToken.isNotBlank()) {
+                                    "Connecting Named Cloudflare Tunnel via libcloudflared.so (token via env)..."
+                                } else {
+                                    "Starting zero-account Cloudflare Quick Tunnel (*.trycloudflare.com)..."
+                                }
+                                TunnelProviderType.LOCALHOST_ONLY -> "Local / Tailscale Mesh mode active."
                             }
                             Text(
                                 text = connectingMsg,
@@ -513,25 +549,41 @@ fun DashboardScreen(
                             Spacer(modifier = Modifier.height(10.dp))
                             OutlinedButton(
                                 onClick = onStopTunnel,
+                                shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier.fillMaxWidth()
                             ) { Text("Cancel", color = palette.primaryText) }
                         }
 
                         TunnelState.Disconnected -> {
+                            val authMissingForPublic = provider.isPublicTunnel && config.mcpBearerToken.trim().length < 16
                             val disconnectedMsg = when (provider) {
                                 TunnelProviderType.LOCALHOST_ONLY ->
-                                    "Outbound tunneling is disabled. Connect over loopback, ADB forward, or LAN."
+                                    if (!tailscaleIp.isNullOrBlank()) {
+                                        "Zero public exposure. Tailscale private mesh detected ($tailscaleIp) — enable 0.0.0.0 bind or run Tailscale Funnel for HTTPS."
+                                    } else {
+                                        "Zero public exposure. Connect over loopback, ADB forward, LAN, or Tailscale private mesh (100.x.y.z / optional Funnel HTTPS)."
+                                    }
+                                TunnelProviderType.SSH_PINGGY ->
+                                    "Zero-binary pure-JVM SSH over port 443 (a.pinggy.io) ready. Carrier-friendly — forwards :${config.localPort} over HTTPS."
                                 TunnelProviderType.SSH_LOCALHOST_RUN ->
-                                    "Zero-binary pure-JVM SSH tunnel ready. No signup or native binary required — forwards port :${config.localPort} over HTTPS."
+                                    "Zero-binary pure-JVM SSH tunnel ready with persistent app key — forwards :${config.localPort} over HTTPS."
                                 TunnelProviderType.SSH_SERVEO ->
-                                    "Zero-binary pure-JVM SSH tunnel via serveo.net ready — forwards port :${config.localPort} over HTTPS."
+                                    "Zero-binary pure-JVM SSH tunnel via serveo.net:443 (port 22 fallback) ready — forwards :${config.localPort} over HTTPS."
+                                TunnelProviderType.CLOUDFLARE -> when {
+                                    !cloudflareBinaryAvailable ->
+                                        "libcloudflared.so not found. Run scripts/fetch_cloudflared_arm64.sh or pick SSH Pinggy (port 443) in Settings."
+                                    config.cloudflareTunnelToken.isNotBlank() ->
+                                        "libcloudflared.so ready for Named Tunnel (${config.cloudflareHostname.ifBlank { "token via env" }})."
+                                    else ->
+                                        "libcloudflared.so detected. Ready for zero-account Quick Tunnel (*.trycloudflare.com) — no login required."
+                                }
                                 TunnelProviderType.NGROK -> when {
                                     !ngrokBinaryAvailable ->
-                                        "libngrok.so not found. Switch to SSH (localhost.run) in Settings for zero-binary HTTPS tunneling, or bundle libngrok.so."
+                                        "libngrok.so not found. Switch to SSH Pinggy (port 443) or serveo.net in Settings for zero-binary HTTPS tunneling."
                                     config.ngrokAuthToken.isBlank() ->
-                                        "libngrok.so detected! Add your Ngrok Authtoken in Settings (passed safely via env) to publish an HTTPS endpoint."
+                                        "libngrok.so detected. Add your Ngrok Authtoken in Settings (passed via env)."
                                     else ->
-                                        "Ready to expose port :${config.localPort} over an authenticated HTTPS Ngrok tunnel."
+                                        "Ready to expose :${config.localPort} over an authenticated HTTPS Ngrok tunnel."
                                 }
                             }
                             Text(
@@ -539,13 +591,31 @@ fun DashboardScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.mutedText
                             )
+                            if (provider == TunnelProviderType.LOCALHOST_ONLY && !tailscaleIp.isNullOrBlank()) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                val tsUrl = "http://$tailscaleIp:${config.localPort}/mcp"
+                                EndpointCopyBox(
+                                    url = tsUrl,
+                                    onCopy = { copyToClipboard(context, "Tailscale Mesh MCP URL", tsUrl) }
+                                )
+                            }
+                            if (authMissingForPublic) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = "Guardrail: Strong MCP Bearer Token required before starting a public tunnel.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.signalRed,
+                                    modifier = Modifier.testTag("public_tunnel_auth_guardrail_warning")
+                                )
+                            }
                             Spacer(modifier = Modifier.height(12.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 if (provider != TunnelProviderType.LOCALHOST_ONLY) {
                                     Button(
                                         onClick = onStartTunnel,
+                                        enabled = !authMissingForPublic,
                                         modifier = Modifier.weight(1f).testTag("start_tunnel_button"),
-                                        shape = RoundedCornerShape(14.dp)
+                                        shape = RoundedCornerShape(12.dp)
                                     ) {
                                         Text("Start Tunnel")
                                     }
@@ -553,9 +623,9 @@ fun DashboardScreen(
                                 OutlinedButton(
                                     onClick = { showSettingsSheet = true },
                                     modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(14.dp)
+                                    shape = RoundedCornerShape(12.dp)
                                 ) {
-                                    Text("Provider & Settings", color = palette.primaryText)
+                                    Text("Settings", color = palette.primaryText)
                                 }
                             }
                         }
@@ -563,8 +633,8 @@ fun DashboardScreen(
                 }
             }
 
-            // Local Endpoint, Bearer Token & MCP Config Snippet Card
-            item {
+            // Local Endpoint, Bearer Token & Multi-Client Connect + QR Card
+            item(key = "endpoints", contentType = "endpoints") {
                 val localUrl = if (config.bindAllInterfaces) {
                     "http://$localLanIp:${config.localPort}/mcp"
                 } else {
@@ -574,8 +644,8 @@ fun DashboardScreen(
 
                 LiquidGlassCard(modifier = Modifier.fillMaxWidth()) {
                     LiquidSectionHeader(
-                        title = "Local MCP Endpoints & Auth",
-                        subtitle = if (config.bindAllInterfaces) "Bound to 0.0.0.0 (LAN + Loopback)" else "Loopback 127.0.0.1 only (ADB forward)"
+                        title = "Endpoints & Client Connect",
+                        subtitle = if (config.bindAllInterfaces) "0.0.0.0 (LAN + Loopback)" else "127.0.0.1 Loopback (ADB forward)"
                     )
                     Spacer(modifier = Modifier.height(12.dp))
 
@@ -583,11 +653,11 @@ fun DashboardScreen(
                         Icon(
                             imageVector = Icons.Default.Wifi,
                             contentDescription = null,
-                            tint = palette.cyan,
-                            modifier = Modifier.size(16.dp)
+                            tint = palette.primaryText,
+                            modifier = Modifier.size(15.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Streamable HTTP", style = MaterialTheme.typography.labelMedium, color = palette.mutedText)
+                        Text("STREAMABLE HTTP", style = MaterialTheme.typography.labelMedium, color = palette.mutedText)
                     }
                     Spacer(modifier = Modifier.height(6.dp))
                     EndpointCopyBox(
@@ -595,10 +665,10 @@ fun DashboardScreen(
                         onCopy = { copyToClipboard(context, "Local MCP URL", localUrl) }
                     )
 
-                    Spacer(modifier = Modifier.height(8.dp))
+                    Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Legacy SSE (2024-11-05): $legacySseUrl",
-                        style = MaterialTheme.typography.bodySmall,
+                        text = "Legacy SSE: $legacySseUrl",
+                        style = MaterialTheme.typography.labelSmall,
                         color = palette.mutedText
                     )
 
@@ -613,10 +683,10 @@ fun DashboardScreen(
                                 imageVector = Icons.Default.Key,
                                 contentDescription = null,
                                 tint = palette.amber,
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(15.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Bearer Token (Tink AES-256)", style = MaterialTheme.typography.labelMedium, color = palette.mutedText)
+                            Text("BEARER TOKEN (AES-256)", style = MaterialTheme.typography.labelMedium, color = palette.mutedText)
                         }
                         Row {
                             IconButton(
@@ -640,7 +710,7 @@ fun DashboardScreen(
                                 Icon(
                                     imageVector = Icons.Default.Refresh,
                                     contentDescription = "Rotate Bearer token",
-                                    tint = palette.cyan,
+                                    tint = palette.signalRed,
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
@@ -671,29 +741,49 @@ fun DashboardScreen(
                     ) {
                         Button(
                             onClick = {
-                                copyToClipboard(context, "MCP Client JSON Config", onBuildMcpConfig())
+                                copyToClipboard(
+                                    context,
+                                    "OpenCode MCP Config",
+                                    onBuildMcpConfig(McpClientPreset.OPENCODE)
+                                )
                             },
                             modifier = Modifier
                                 .weight(1f)
                                 .height(48.dp)
                                 .testTag("copy_mcp_config_button"),
-                            shape = RoundedCornerShape(14.dp)
+                            shape = RoundedCornerShape(12.dp)
                         ) {
                             Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Copy MCP Config", maxLines = 1)
+                            Text("Copy Config", maxLines = 1)
                         }
                         OutlinedButton(
-                            onClick = { showConfigSnippetSheet = true },
+                            onClick = { connectSheetInitialTab = ConnectSheetTab.OPENCODE },
                             modifier = Modifier
                                 .height(48.dp)
                                 .testTag("preview_mcp_config_button"),
-                            shape = RoundedCornerShape(14.dp)
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp)
                         ) {
                             Icon(
                                 Icons.Default.Code,
-                                contentDescription = "Preview JSON",
+                                contentDescription = "Client Presets",
                                 tint = palette.primaryText,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = { connectSheetInitialTab = ConnectSheetTab.QR },
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("qr_connect_button"),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.QrCode2,
+                                contentDescription = "Quick-Connect QR Code",
+                                tint = palette.signalRed,
                                 modifier = Modifier.size(18.dp)
                             )
                         }
@@ -703,61 +793,21 @@ fun DashboardScreen(
         }
     }
 
-    if (showConfigSnippetSheet) {
-        val snippet = remember(config, tunnelState, localLanIp) { onBuildMcpConfig() }
-        ModalBottomSheet(
-            onDismissRequest = { showConfigSnippetSheet = false },
-            containerColor = MaterialTheme.colorScheme.surface,
-            contentColor = palette.primaryText,
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp, vertical = 12.dp)
-            ) {
-                Text("Claude Desktop / Cursor MCP Config", style = MaterialTheme.typography.titleLarge, color = palette.primaryText)
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    "Paste into claude_desktop_config.json or .cursor/mcp.json",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.mutedText
-                )
-                Spacer(modifier = Modifier.height(12.dp))
-                Text(
-                    text = snippet,
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
-                    color = palette.primaryText,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(palette.codeSurface)
-                        .border(1.dp, palette.divider, RoundedCornerShape(14.dp))
-                        .padding(14.dp)
-                )
-                Spacer(modifier = Modifier.height(14.dp))
-                Button(
-                    onClick = {
-                        copyToClipboard(context, "MCP Config JSON", snippet)
-                        showConfigSnippetSheet = false
-                    },
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
-                    shape = RoundedCornerShape(14.dp)
-                ) {
-                    Text("Copy to Clipboard")
-                }
-                Spacer(modifier = Modifier.height(24.dp))
-            }
-        }
+    connectSheetInitialTab?.let { initialTab ->
+        ConnectClientQrSheet(
+            initialTab = initialTab,
+            onBuildPresetJson = onBuildMcpConfig,
+            onBuildQrPayload = onBuildQrPayload,
+            onDismiss = { connectSheetInitialTab = null }
+        )
     }
 
     if (showSettingsSheet) {
         ServerNgrokSettingsSheet(
             config = config,
             onDismiss = { showSettingsSheet = false },
-            onSave = { port, bindAll, provider, token, domain, autoStart, timeout, rateLimitRpm ->
-                onSaveSettings(port, bindAll, provider, token, domain, autoStart, timeout, rateLimitRpm)
+            onSave = { port, bindAll, provider, ngrokToken, ngrokDomain, cfToken, cfHost, autoStart, timeout, rateLimitRpm ->
+                onSaveSettings(port, bindAll, provider, ngrokToken, ngrokDomain, cfToken, cfHost, autoStart, timeout, rateLimitRpm)
                 showSettingsSheet = false
                 Toast.makeText(context, "Settings saved securely", Toast.LENGTH_SHORT).show()
             }
@@ -765,20 +815,258 @@ fun DashboardScreen(
     }
 }
 
+/**
+ * Isolated leaf composable for the 1-second uptime clock so ticks NEVER recompose DashboardScreen.
+ */
 @Composable
-private fun FrostedCircleIconButton(
+private fun UptimeMetricCell(
+    isRunning: Boolean,
+    startedAtMs: Long,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalLiquidGlass.current
+    var uptimeSeconds by remember(isRunning, startedAtMs) { mutableLongStateOf(0L) }
+
+    LaunchedEffect(isRunning, startedAtMs) {
+        if (!isRunning || startedAtMs <= 0L) {
+            uptimeSeconds = 0L
+            return@LaunchedEffect
+        }
+        while (true) {
+            uptimeSeconds = ((System.currentTimeMillis() - startedAtMs) / 1000L).coerceAtLeast(0L)
+            delay(1_000L)
+        }
+    }
+
+    TactileMetricCell(
+        value = formatUptime(uptimeSeconds),
+        label = "UPTIME",
+        valueColor = if (isRunning) palette.primaryText else palette.mutedText,
+        modifier = modifier
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ConnectClientQrSheet(
+    initialTab: ConnectSheetTab = ConnectSheetTab.OPENCODE,
+    onBuildPresetJson: (McpClientPreset) -> String,
+    onBuildQrPayload: (Boolean) -> String,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val palette = LocalLiquidGlass.current
+    var activeTab by remember(initialTab) { mutableStateOf(initialTab) }
+    var includeBearerInQr by remember { mutableStateOf(false) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surface,
+        contentColor = palette.primaryText,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "CONNECT MCP CLIENT",
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontFamily = JetBrainsMonoFamily,
+                    letterSpacing = 1.2.sp,
+                    fontWeight = FontWeight.Bold
+                ),
+                color = palette.primaryText
+            )
+
+            // 4-tab segmented selector: OpenCode / Claude / Cursor / QR
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.codeSurface)
+                    .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                ConnectSheetTab.entries.forEach { tab ->
+                    val selected = activeTab == tab
+                    val tag = when (tab) {
+                        ConnectSheetTab.OPENCODE -> "preset_tab_opencode"
+                        ConnectSheetTab.CLAUDE -> "preset_tab_claude_desktop"
+                        ConnectSheetTab.CURSOR -> "preset_tab_cursor"
+                        ConnectSheetTab.QR -> "preset_tab_qr"
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(if (selected) palette.invertedSurface else Color.Transparent)
+                            .clickable { activeTab = tab }
+                            .padding(vertical = 8.dp)
+                            .testTag(tag),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = tab.label.uppercase(),
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 10.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                            ),
+                            color = if (selected) palette.invertedText else palette.mutedText,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+
+            if (activeTab == ConnectSheetTab.QR) {
+                val payload = remember(includeBearerInQr) { onBuildQrPayload(includeBearerInQr) }
+                val qrMatrix = remember(payload) { QrCodeMatrixEncoder.encode(payload) }
+
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    if (qrMatrix != null) {
+                        QrCodeCanvas(
+                            matrix = qrMatrix,
+                            modifier = Modifier
+                                .size(220.dp)
+                                .testTag("qr_code_canvas")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(palette.surfaceElevated)
+                            .border(
+                                1.dp,
+                                if (includeBearerInQr) palette.signalRed.copy(alpha = 0.65f) else palette.hairline,
+                                RoundedCornerShape(12.dp)
+                            )
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text(
+                                text = "Include Bearer Token",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = palette.primaryText
+                            )
+                            Text(
+                                text = if (includeBearerInQr) {
+                                    "Caution: Anyone scanning this QR receives full auth credentials."
+                                } else {
+                                    "Safe default: QR encodes only the MCP endpoint URL."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (includeBearerInQr) palette.signalRed else palette.mutedText
+                            )
+                        }
+                        Switch(
+                            checked = includeBearerInQr,
+                            onCheckedChange = { includeBearerInQr = it },
+                            colors = liquidSwitchColors(palette.signalRed),
+                            modifier = Modifier.testTag("qr_include_token_switch")
+                        )
+                    }
+
+                    Text(
+                        text = payload,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                        color = palette.mutedText,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(palette.codeSurface)
+                            .border(1.dp, palette.hairline, RoundedCornerShape(10.dp))
+                            .padding(10.dp)
+                    )
+
+                    Button(
+                        onClick = { copyToClipboard(context, "QR Pairing Payload", payload) },
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(if (includeBearerInQr) "Copy Pairing JSON" else "Copy Endpoint URL")
+                    }
+                }
+            } else {
+                val preset = when (activeTab) {
+                    ConnectSheetTab.OPENCODE -> McpClientPreset.OPENCODE
+                    ConnectSheetTab.CLAUDE -> McpClientPreset.CLAUDE_DESKTOP
+                    ConnectSheetTab.CURSOR -> McpClientPreset.CURSOR
+                    ConnectSheetTab.QR -> McpClientPreset.OPENCODE
+                }
+                val snippet = remember(preset) { onBuildPresetJson(preset) }
+
+                Text(
+                    text = "Paste into ${preset.fileHint}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.mutedText
+                )
+                Text(
+                    text = snippet,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                    color = palette.primaryText,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(palette.codeSurface)
+                        .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
+                        .padding(14.dp)
+                        .testTag("preset_config_preview")
+                )
+                Button(
+                    onClick = {
+                        copyToClipboard(context, "${preset.displayName} MCP Config", snippet)
+                        onDismiss()
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("copy_preset_config_button"),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Copy ${preset.displayName} JSON")
+                }
+            }
+            Spacer(modifier = Modifier.height(22.dp))
+        }
+    }
+}
+
+@Composable
+private fun TactileIconButton(
     icon: ImageVector,
     contentDescription: String,
     onClick: () -> Unit,
     testTag: String
 ) {
     val palette = LocalLiquidGlass.current
+    val shape = remember { RoundedCornerShape(12.dp) }
     Box(
         modifier = Modifier
             .size(44.dp)
-            .clip(CircleShape)
+            .clip(shape)
             .background(palette.glassTop)
-            .border(1.dp, palette.rimHighlight, CircleShape)
+            .border(1.dp, palette.hairline, shape)
             .clickable(onClick = onClick)
             .testTag(testTag),
         contentAlignment = Alignment.Center
@@ -797,7 +1085,7 @@ private fun FrostedCircleIconButton(
 private fun ServerNgrokSettingsSheet(
     config: AgentConfig,
     onDismiss: () -> Unit,
-    onSave: (Int, Boolean, TunnelProviderType, String, String, Boolean, Int, Int) -> Unit
+    onSave: (Int, Boolean, TunnelProviderType, String, String, String, String, Boolean, Int, Int) -> Unit
 ) {
     val palette = LocalLiquidGlass.current
     var portText by remember(config.localPort) { mutableStateOf(config.localPort.toString()) }
@@ -806,6 +1094,8 @@ private fun ServerNgrokSettingsSheet(
     var providerMenuExpanded by remember { mutableStateOf(false) }
     var ngrokToken by remember(config.ngrokAuthToken) { mutableStateOf(config.ngrokAuthToken) }
     var ngrokDomain by remember(config.ngrokCustomDomain) { mutableStateOf(config.ngrokCustomDomain) }
+    var cfToken by remember(config.cloudflareTunnelToken) { mutableStateOf(config.cloudflareTunnelToken) }
+    var cfHostname by remember(config.cloudflareHostname) { mutableStateOf(config.cloudflareHostname) }
     var ngrokAuto by remember(config.ngrokAutoStart) { mutableStateOf(config.ngrokAutoStart) }
     var hitlTimeoutText by remember(config.hitlTimeoutSec) { mutableStateOf(config.hitlTimeoutSec.toString()) }
     var selectedRateLimitRpm by remember(config.rateLimitRpm) { mutableStateOf(config.rateLimitRpm) }
@@ -824,7 +1114,15 @@ private fun ServerNgrokSettingsSheet(
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("Server & Tunnel Configuration", style = MaterialTheme.typography.titleLarge, color = palette.primaryText)
+            Text(
+                text = "SERVER & TUNNEL CONFIG",
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontFamily = JetBrainsMonoFamily,
+                    letterSpacing = 1.2.sp,
+                    fontWeight = FontWeight.Bold
+                ),
+                color = palette.primaryText
+            )
 
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
@@ -834,7 +1132,7 @@ private fun ServerNgrokSettingsSheet(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
                     colors = liquidTextFieldColors(),
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.weight(1f)
                 )
                 OutlinedTextField(
@@ -844,7 +1142,7 @@ private fun ServerNgrokSettingsSheet(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
                     colors = liquidTextFieldColors(),
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -852,36 +1150,28 @@ private fun ServerNgrokSettingsSheet(
             // Rate Limit Selector (60 / 120 / 300 / Unlimited)
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                    text = "MCP Rate Limit (req / min)",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = palette.primaryText
+                    text = "MCP RATE LIMIT (REQ / MIN)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = palette.mutedText
                 )
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
+                        .clip(RoundedCornerShape(12.dp))
                         .background(palette.codeSurface)
-                        .border(1.dp, palette.divider, RoundedCornerShape(14.dp))
+                        .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
                         .padding(4.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     SecureConfigStore.ALLOWED_RATE_LIMIT_PRESETS.forEach { preset ->
                         val isSelected = selectedRateLimitRpm == preset
-                        val label = if (preset == 0) "Unlimited" else "$preset"
+                        val label = if (preset == 0) "∞" else "$preset"
                         Box(
                             modifier = Modifier
                                 .weight(1f)
                                 .minimumInteractiveComponentSize()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(
-                                    if (isSelected) palette.cyan.copy(alpha = if (palette.isDark) 0.28f else 0.18f)
-                                    else Color.Transparent
-                                )
-                                .border(
-                                    width = if (isSelected) 1.dp else 0.dp,
-                                    color = if (isSelected) palette.cyan.copy(alpha = 0.85f) else Color.Transparent,
-                                    shape = RoundedCornerShape(10.dp)
-                                )
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(if (isSelected) palette.invertedSurface else Color.Transparent)
                                 .clickable { selectedRateLimitRpm = preset }
                                 .padding(vertical = 8.dp)
                                 .testTag("rate_limit_$preset"),
@@ -890,9 +1180,10 @@ private fun ServerNgrokSettingsSheet(
                             Text(
                                 text = label,
                                 style = MaterialTheme.typography.labelMedium.copy(
+                                    fontFamily = JetBrainsMonoFamily,
                                     fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
                                 ),
-                                color = if (isSelected) palette.cyan else palette.mutedText,
+                                color = if (isSelected) palette.invertedText else palette.mutedText,
                                 maxLines = 1
                             )
                         }
@@ -916,7 +1207,7 @@ private fun ServerNgrokSettingsSheet(
                 Switch(
                     checked = bindAll,
                     onCheckedChange = { bindAll = it },
-                    colors = liquidSwitchColors(palette.cyan)
+                    colors = liquidSwitchColors(palette.signalRed)
                 )
             }
 
@@ -932,7 +1223,7 @@ private fun ServerNgrokSettingsSheet(
                     label = { Text("Outbound Tunnel Provider") },
                     trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = providerMenuExpanded) },
                     colors = liquidTextFieldColors(),
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .menuAnchor(MenuAnchorType.PrimaryNotEditable)
@@ -967,40 +1258,95 @@ private fun ServerNgrokSettingsSheet(
                 }
             }
 
-            if (selectedProvider == TunnelProviderType.NGROK) {
-                OutlinedTextField(
-                    value = ngrokToken,
-                    onValueChange = { ngrokToken = it },
-                    label = { Text("Ngrok Authtoken (Encrypted • Passed via Env)") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    singleLine = true,
-                    colors = liquidTextFieldColors(),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
+            when (selectedProvider) {
+                TunnelProviderType.NGROK -> {
+                    OutlinedTextField(
+                        value = ngrokToken,
+                        onValueChange = { ngrokToken = it },
+                        label = { Text("Ngrok Authtoken (Encrypted • Passed via Env)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        colors = liquidTextFieldColors(),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
 
-                OutlinedTextField(
-                    value = ngrokDomain,
-                    onValueChange = { ngrokDomain = it },
-                    label = { Text("Ngrok Static Domain (Optional)") },
-                    placeholder = { Text("my-phone.ngrok-free.app") },
-                    singleLine = true,
-                    colors = liquidTextFieldColors(),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-            } else {
-                Text(
-                    text = selectedProvider.subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.mutedText,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(palette.codeSurface)
-                        .border(1.dp, palette.divider, RoundedCornerShape(12.dp))
-                        .padding(12.dp)
-                )
+                    OutlinedTextField(
+                        value = ngrokDomain,
+                        onValueChange = { ngrokDomain = it },
+                        label = { Text("Ngrok Static Domain (Optional)") },
+                        placeholder = { Text("my-phone.ngrok-free.app") },
+                        singleLine = true,
+                        colors = liquidTextFieldColors(),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                TunnelProviderType.CLOUDFLARE -> {
+                    OutlinedTextField(
+                        value = cfToken,
+                        onValueChange = { cfToken = it },
+                        label = { Text("Cloudflare Tunnel Token (Optional • Env Only)") },
+                        placeholder = { Text("Leave blank for zero-account Quick Tunnel") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        colors = liquidTextFieldColors(),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().testTag("cloudflare_token_input")
+                    )
+
+                    OutlinedTextField(
+                        value = cfHostname,
+                        onValueChange = { cfHostname = it },
+                        label = { Text("Named Tunnel Public Hostname (Optional)") },
+                        placeholder = { Text("mcp.yourdomain.com") },
+                        singleLine = true,
+                        colors = liquidTextFieldColors(),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().testTag("cloudflare_hostname_input")
+                    )
+
+                    Text(
+                        text = "Blank token = free *.trycloudflare.com Quick Tunnel. Named Tunnel token is passed via TUNNEL_TOKEN env (never argv) and supports Cloudflare Access.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.mutedText,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(palette.codeSurface)
+                            .border(1.dp, palette.hairline, RoundedCornerShape(10.dp))
+                            .padding(12.dp)
+                    )
+                }
+
+                TunnelProviderType.LOCALHOST_ONLY -> {
+                    Text(
+                        text = "Private Mesh & Local Mode: Zero public exposure. Enable 'Bind All Interfaces (0.0.0.0)' to reach DroidMCP over your Tailscale 100.x IP or LAN, or run 'tailscale funnel <port>' for private-managed HTTPS (*.ts.net allowed automatically).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.mutedText,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(palette.codeSurface)
+                            .border(1.dp, palette.hairline, RoundedCornerShape(10.dp))
+                            .padding(12.dp)
+                    )
+                }
+
+                else -> {
+                    Text(
+                        text = "${selectedProvider.subtitle}. Uses a persistent app-scoped Ed25519 SSH keypair and enforces Bearer auth + per-session loopback rate limiting.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.mutedText,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(palette.codeSurface)
+                            .border(1.dp, palette.hairline, RoundedCornerShape(10.dp))
+                            .padding(12.dp)
+                    )
+                }
             }
 
             if (selectedProvider != TunnelProviderType.LOCALHOST_ONLY) {
@@ -1035,6 +1381,8 @@ private fun ServerNgrokSettingsSheet(
                         selectedProvider,
                         ngrokToken,
                         ngrokDomain,
+                        cfToken,
+                        cfHostname,
                         ngrokAuto,
                         timeout,
                         selectedRateLimitRpm
@@ -1044,54 +1392,16 @@ private fun ServerNgrokSettingsSheet(
                     .fillMaxWidth()
                     .height(50.dp)
                     .testTag("save_settings_button"),
-                shape = RoundedCornerShape(14.dp)
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = palette.invertedSurface,
+                    contentColor = palette.invertedText
+                )
             ) {
-                Text("Save Configuration", style = MaterialTheme.typography.titleSmall)
+                Text("SAVE CONFIGURATION", style = MaterialTheme.typography.labelLarge.copy(fontFamily = JetBrainsMonoFamily))
             }
             Spacer(modifier = Modifier.height(20.dp))
         }
-    }
-}
-
-@Composable
-private fun MetricMiniCard(
-    label: String,
-    value: String,
-    icon: ImageVector,
-    accent: Color,
-    modifier: Modifier = Modifier
-) {
-    val palette = LocalLiquidGlass.current
-    LiquidGlassCard(
-        modifier = modifier,
-        cornerRadius = 20.dp,
-        contentPadding = 14.dp,
-        accentBorder = accent.copy(alpha = 0.35f)
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = accent,
-                modifier = Modifier.size(14.dp)
-            )
-            Spacer(modifier = Modifier.width(5.dp))
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium,
-                color = palette.mutedText,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        Spacer(modifier = Modifier.height(6.dp))
-        Text(
-            text = value,
-            style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.ExtraBold),
-            color = accent,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
     }
 }
 
@@ -1104,9 +1414,9 @@ private fun EndpointCopyBox(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(10.dp))
             .background(palette.codeSurface)
-            .border(1.dp, palette.divider, RoundedCornerShape(12.dp))
+            .border(1.dp, palette.hairline, RoundedCornerShape(10.dp))
             .clickable(onClick = onCopy)
             .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -1123,8 +1433,8 @@ private fun EndpointCopyBox(
             Icon(
                 imageVector = Icons.Default.ContentCopy,
                 contentDescription = "Copy to clipboard",
-                tint = palette.cyan,
-                modifier = Modifier.size(17.dp)
+                tint = palette.primaryText,
+                modifier = Modifier.size(16.dp)
             )
         }
     }

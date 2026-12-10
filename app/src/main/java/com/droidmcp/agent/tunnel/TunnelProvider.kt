@@ -15,7 +15,8 @@ import kotlin.math.min
 data class TunnelLaunchConfig(
     val localPort: Int,
     val authToken: String = "",
-    val customDomain: String = ""
+    val customDomain: String = "",
+    val mcpBearerToken: String = ""
 )
 
 /**

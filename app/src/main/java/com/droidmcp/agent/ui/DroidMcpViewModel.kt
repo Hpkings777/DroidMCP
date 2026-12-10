@@ -19,8 +19,12 @@ import com.droidmcp.agent.domain.SurvivalDiagnosticResult
 import com.droidmcp.agent.domain.TunnelProviderType
 import com.droidmcp.agent.domain.TunnelState
 import com.droidmcp.agent.domain.WakeLockMode
+import com.droidmcp.agent.mcp.McpClientPreset
+import com.droidmcp.agent.mcp.McpClientPresets
 import com.droidmcp.agent.mcp.McpHttpServer
 import com.droidmcp.agent.mcp.McpToolCatalog
+import com.droidmcp.agent.mcp.McpTrafficBus
+import com.droidmcp.agent.mcp.McpTrafficEvent
 import com.droidmcp.agent.security.AccessControlEngine
 import com.droidmcp.agent.security.AgentActivityBus
 import com.droidmcp.agent.service.DynamicAgentOverlayController
@@ -55,7 +59,9 @@ data class ToolTestState(
     val lastToolName: String = "",
     val output: String = "",
     val isError: Boolean = false,
-    val durationMs: Long = 0L
+    val durationMs: Long = 0L,
+    val imageBase64: String? = null,
+    val imageMimeType: String? = null
 )
 
 @HiltViewModel
@@ -70,6 +76,7 @@ class DroidMcpViewModel @Inject constructor(
     private val overlayController: DynamicAgentOverlayController,
     private val accessControlEngine: AccessControlEngine,
     private val activityBus: AgentActivityBus,
+    private val trafficBus: McpTrafficBus,
     private val okHttpClient: OkHttpClient
 ) : ViewModel() {
 
@@ -81,6 +88,7 @@ class DroidMcpViewModel @Inject constructor(
     val permissions: StateFlow<PermissionSnapshot> = permissionInspector.snapshot
     val pillState: StateFlow<AgentPillState> = activityBus.pillState
     val isOverlayAttached: StateFlow<Boolean> = overlayController.isOverlayAttached
+    val trafficEvents: StateFlow<List<McpTrafficEvent>> = trafficBus.events
 
     val toolPolicies: StateFlow<List<ToolPolicyEntity>> = policyRepository.toolPolicies
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -94,6 +102,9 @@ class DroidMcpViewModel @Inject constructor(
     private val _localLanIp = MutableStateFlow("127.0.0.1")
     val localLanIp: StateFlow<String> = _localLanIp.asStateFlow()
 
+    private val _tailscaleIp = MutableStateFlow<String?>(null)
+    val tailscaleIp: StateFlow<String?> = _tailscaleIp.asStateFlow()
+
     private val _diagnosticResult = MutableStateFlow<SurvivalDiagnosticResult?>(null)
     val diagnosticResult: StateFlow<SurvivalDiagnosticResult?> = _diagnosticResult.asStateFlow()
 
@@ -106,6 +117,9 @@ class DroidMcpViewModel @Inject constructor(
     private val _ngrokBinaryAvailable = MutableStateFlow(false)
     val ngrokBinaryAvailable: StateFlow<Boolean> = _ngrokBinaryAvailable.asStateFlow()
 
+    private val _cloudflareBinaryAvailable = MutableStateFlow(false)
+    val cloudflareBinaryAvailable: StateFlow<Boolean> = _cloudflareBinaryAvailable.asStateFlow()
+
     init {
         viewModelScope.launch {
             policyRepository.ensureSeeded(McpToolCatalog.allTools)
@@ -116,8 +130,11 @@ class DroidMcpViewModel @Inject constructor(
     fun refreshEnvironment() {
         permissionInspector.refresh()
         _ngrokBinaryAvailable.value = tunnelManager.isNgrokBinaryAvailable()
+        _cloudflareBinaryAvailable.value = tunnelManager.isCloudflareBinaryAvailable()
         viewModelScope.launch(Dispatchers.IO) {
-            _localLanIp.value = resolveLanIpv4()
+            val (lanIp, tsIp) = resolveNetworkAddresses()
+            _localLanIp.value = lanIp
+            _tailscaleIp.value = tsIp
         }
     }
 
@@ -133,11 +150,16 @@ class DroidMcpViewModel @Inject constructor(
 
     fun startTunnel() {
         val cfg = config.value
+        val (providerToken, providerDomain) = when (cfg.tunnelProvider) {
+            TunnelProviderType.CLOUDFLARE -> cfg.cloudflareTunnelToken to cfg.cloudflareHostname
+            else -> cfg.ngrokAuthToken to cfg.ngrokCustomDomain
+        }
         tunnelManager.start(
             providerType = cfg.tunnelProvider,
             port = cfg.localPort,
-            authToken = cfg.ngrokAuthToken,
-            customDomain = cfg.ngrokCustomDomain
+            authToken = providerToken,
+            customDomain = providerDomain,
+            mcpBearerToken = cfg.mcpBearerToken
         )
     }
 
@@ -169,6 +191,8 @@ class DroidMcpViewModel @Inject constructor(
         tunnelProvider: TunnelProviderType,
         ngrokAuthToken: String,
         ngrokCustomDomain: String,
+        cloudflareTunnelToken: String,
+        cloudflareHostname: String,
         ngrokAutoStart: Boolean,
         hitlTimeoutSec: Int,
         rateLimitRpm: Int
@@ -182,6 +206,7 @@ class DroidMcpViewModel @Inject constructor(
             configStore.updateNetworkSettings(clampedPort, bindAllInterfaces)
             configStore.updateTunnelProvider(tunnelProvider)
             configStore.updateNgrokSettings(ngrokAuthToken, ngrokCustomDomain, ngrokAutoStart)
+            configStore.updateCloudflareSettings(cloudflareTunnelToken, cloudflareHostname)
             configStore.updateHitlTimeoutSec(hitlTimeoutSec)
             configStore.updateRateLimitRpm(rateLimitRpm)
 
@@ -197,21 +222,31 @@ class DroidMcpViewModel @Inject constructor(
             val tunnelConfigChanged = prevCfg.tunnelProvider != tunnelProvider ||
                 prevCfg.localPort != clampedPort ||
                 prevCfg.ngrokCustomDomain != ngrokCustomDomain.trim() ||
-                prevCfg.ngrokAuthToken != ngrokAuthToken.trim()
+                prevCfg.ngrokAuthToken != ngrokAuthToken.trim() ||
+                prevCfg.cloudflareTunnelToken != cloudflareTunnelToken.trim() ||
+                prevCfg.cloudflareHostname != cloudflareHostname.trim()
 
             if (wasTunnelRunning && tunnelConfigChanged) {
                 tunnelManager.stop()
                 val canRestart = when (tunnelProvider) {
                     TunnelProviderType.NGROK -> ngrokAuthToken.isNotBlank()
-                    TunnelProviderType.SSH_LOCALHOST_RUN, TunnelProviderType.SSH_SERVEO -> true
+                    TunnelProviderType.SSH_PINGGY,
+                    TunnelProviderType.SSH_LOCALHOST_RUN,
+                    TunnelProviderType.SSH_SERVEO,
+                    TunnelProviderType.CLOUDFLARE -> true
                     TunnelProviderType.LOCALHOST_ONLY -> false
                 }
                 if (canRestart) {
+                    val (providerToken, providerDomain) = when (tunnelProvider) {
+                        TunnelProviderType.CLOUDFLARE -> cloudflareTunnelToken to cloudflareHostname
+                        else -> ngrokAuthToken to ngrokCustomDomain
+                    }
                     tunnelManager.start(
                         providerType = tunnelProvider,
                         port = clampedPort,
-                        authToken = ngrokAuthToken,
-                        customDomain = ngrokCustomDomain
+                        authToken = providerToken,
+                        customDomain = providerDomain,
+                        mcpBearerToken = prevCfg.mcpBearerToken
                     )
                 }
             }
@@ -277,6 +312,7 @@ class DroidMcpViewModel @Inject constructor(
 
             outcome.fold(
                 onSuccess = { exec ->
+                    val firstImage = exec.content.firstOrNull { it.type == "image" && !it.data.isNullOrBlank() }
                     val text = exec.content.joinToString("\n\n") { item ->
                         if (item.type == "image") {
                             "[IMAGE ${item.mimeType} • ${(item.data?.length ?: 0) / 1024} KB base64]"
@@ -289,7 +325,9 @@ class DroidMcpViewModel @Inject constructor(
                         lastToolName = toolName,
                         output = text,
                         isError = exec.isError,
-                        durationMs = elapsed
+                        durationMs = elapsed,
+                        imageBase64 = firstImage?.data,
+                        imageMimeType = firstImage?.mimeType
                     )
                 },
                 onFailure = { err ->
@@ -303,6 +341,14 @@ class DroidMcpViewModel @Inject constructor(
                 }
             )
         }
+    }
+
+    fun clearToolTestState() {
+        _toolTestState.value = ToolTestState()
+    }
+
+    fun clearTrafficStream() {
+        trafficBus.clear()
     }
 
     fun runSurvivalDiagnostic() {
@@ -361,40 +407,70 @@ class DroidMcpViewModel @Inject constructor(
         file to content
     }
 
-    fun buildMcpClientConfigJson(): String {
+    fun activeEndpointBase(): String {
         val cfg = config.value
         val onlineTunnel = tunnelState.value as? TunnelState.Online
-        val endpointBase = onlineTunnel?.publicUrl
+        return onlineTunnel?.publicUrl
             ?: if (cfg.bindAllInterfaces) "http://${_localLanIp.value}:${cfg.localPort}"
             else "http://127.0.0.1:${cfg.localPort}"
-
-        val snippet = buildJsonObject {
-            putJsonObject("mcpServers") {
-                putJsonObject("droidmcp-android") {
-                    put("url", "$endpointBase/mcp")
-                    put("transport", "streamable-http")
-                    putJsonObject("headers") {
-                        put("Authorization", "Bearer ${cfg.mcpBearerToken}")
-                    }
-                }
-            }
-        }
-        return prettyJson.encodeToString(JsonObject.serializer(), snippet)
     }
 
-    private fun resolveLanIpv4(): String {
+    fun buildMcpClientConfigJson(preset: McpClientPreset = McpClientPreset.OPENCODE): String {
+        val cfg = config.value
+        return McpClientPresets.buildConfigJson(
+            preset = preset,
+            endpointBase = activeEndpointBase(),
+            bearerToken = cfg.mcpBearerToken
+        )
+    }
+
+    fun buildQrPairingPayload(includeToken: Boolean = false): String {
+        val cfg = config.value
+        return McpClientPresets.buildQrPairingPayload(
+            endpointBase = activeEndpointBase(),
+            bearerToken = cfg.mcpBearerToken,
+            includeToken = includeToken
+        )
+    }
+
+    private fun resolveNetworkAddresses(): Pair<String, String?> {
         return runCatching {
-            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return "127.0.0.1"
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return "127.0.0.1" to null
+            var lanIp: String? = null
+            var tailscaleIp: String? = null
             for (iface in interfaces) {
                 if (!iface.isUp || iface.isLoopback) continue
                 for (addr in iface.inetAddresses) {
                     if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                        val host = addr.hostAddress
-                        if (!host.isNullOrBlank()) return host
+                        val host = addr.hostAddress ?: continue
+                        if (isTailscaleCgnatIp(host)) {
+                            if (tailscaleIp == null) tailscaleIp = host
+                        } else if (lanIp == null) {
+                            lanIp = host
+                        }
                     }
                 }
             }
-            "127.0.0.1"
-        }.getOrDefault("127.0.0.1")
+            (lanIp ?: tailscaleIp ?: "127.0.0.1") to tailscaleIp
+        }.getOrDefault("127.0.0.1" to null)
+    }
+
+    companion object {
+        /**
+         * Detects Tailscale IPv4 addresses in the RFC 6598 CGNAT range (`100.64.0.0/10`,
+         * i.e. `100.64.0.0` through `100.127.255.255`).
+         */
+        fun isTailscaleCgnatIp(ipv4: String): Boolean {
+            val parts = ipv4.trim().split('.')
+            if (parts.size != 4) return false
+            val first = parts[0].toIntOrNull() ?: return false
+            val second = parts[1].toIntOrNull() ?: return false
+            val third = parts[2].toIntOrNull() ?: return false
+            val fourth = parts[3].toIntOrNull() ?: return false
+            return first == 100 &&
+                second in 64..127 &&
+                third in 0..255 &&
+                fourth in 0..255
+        }
     }
 }

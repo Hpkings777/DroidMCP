@@ -340,7 +340,137 @@ class McpProtocolTest {
         assertTrue(com.droidmcp.agent.mcp.McpSecurityValidator.isAllowedOrigin("https://node.localhost.run"))
         assertTrue(com.droidmcp.agent.mcp.McpSecurityValidator.isAllowedOrigin("https://agent.serveo.net"))
         assertTrue(com.droidmcp.agent.mcp.McpSecurityValidator.isAllowedOrigin("https://agent.serveousercontent.com"))
+        assertTrue(com.droidmcp.agent.mcp.McpSecurityValidator.isAllowedOrigin("https://rnxyz.a.free.pinggy.link"))
+        assertTrue(com.droidmcp.agent.mcp.McpSecurityValidator.isAllowedOrigin("https://node.a.pinggy.io"))
+        assertTrue(com.droidmcp.agent.mcp.McpSecurityValidator.isAllowedOrigin("https://gentle-river.trycloudflare.com"))
+        assertTrue(com.droidmcp.agent.mcp.McpSecurityValidator.isAllowedOrigin("https://pixel9.tailnet-abc.ts.net"))
+        assertTrue(
+            com.droidmcp.agent.mcp.McpSecurityValidator.isAllowedOrigin(
+                originHeader = "https://mcp.mycustom.dev",
+                extraAllowedDomains = listOf("mcp.mycustom.dev")
+            )
+        )
         assertFalse(com.droidmcp.agent.mcp.McpSecurityValidator.isAllowedOrigin("https://evil.example.com"))
+    }
+
+    @Test
+    fun publicTunnelAuthGuardrailAndFailedAuthBruteForceLimiterProtectEndpoints() = testApplication {
+        assertNotNull(com.droidmcp.agent.mcp.McpSecurityValidator.validatePublicTunnelAuth(""))
+        assertNotNull(com.droidmcp.agent.mcp.McpSecurityValidator.validatePublicTunnelAuth("short_token"))
+        assertEquals(null, com.droidmcp.agent.mcp.McpSecurityValidator.validatePublicTunnelAuth(testToken))
+
+        val cfg = AgentConfig(
+            mcpBearerToken = testToken,
+            executionTier = ExecutionTier.FULL_AUTONOMOUS,
+            rateLimitRpm = 10
+        )
+        application {
+            configureMcpRoutes(
+                configProvider = { cfg },
+                rpcHandler = buildHandler(cfg),
+                authFailureLimiter = com.droidmcp.agent.mcp.SlidingWindowRateLimiter(maxRequestsPerMinute = 2)
+            )
+        }
+
+        // First two bad tokens -> 401; third -> 429 brute-force throttle
+        val bad1 = client.post("/mcp") {
+            header(HttpHeaders.Authorization, "Bearer wrong_1")
+            contentType(ContentType.Application.Json)
+            setBody("""{"jsonrpc":"2.0","id":1,"method":"ping"}""")
+        }
+        val bad2 = client.post("/mcp") {
+            header(HttpHeaders.Authorization, "Bearer wrong_2")
+            contentType(ContentType.Application.Json)
+            setBody("""{"jsonrpc":"2.0","id":2,"method":"ping"}""")
+        }
+        val bad3 = client.post("/mcp") {
+            header(HttpHeaders.Authorization, "Bearer wrong_3")
+            contentType(ContentType.Application.Json)
+            setBody("""{"jsonrpc":"2.0","id":3,"method":"ping"}""")
+        }
+        assertEquals(HttpStatusCode.Unauthorized, bad1.status)
+        assertEquals(HttpStatusCode.Unauthorized, bad2.status)
+        assertEquals(HttpStatusCode.TooManyRequests, bad3.status)
+
+        // Legitimate Bearer token owner is NOT starved by failed-auth brute-force attempts
+        val good = client.post("/mcp") {
+            header(HttpHeaders.Authorization, "Bearer $testToken")
+            contentType(ContentType.Application.Json)
+            setBody("""{"jsonrpc":"2.0","id":4,"method":"ping"}""")
+        }
+        assertEquals(HttpStatusCode.OK, good.status)
+    }
+
+    @Test
+    fun reverseTunnelLoopbackIsolatesAuthenticatedSessionsWhileRejectingSpoofedSessionIds() = testApplication {
+        val cfg = AgentConfig(
+            mcpBearerToken = testToken,
+            tunnelProvider = com.droidmcp.agent.domain.TunnelProviderType.SSH_PINGGY,
+            executionTier = ExecutionTier.FULL_AUTONOMOUS,
+            rateLimitRpm = 2
+        )
+        application {
+            configureMcpRoutes(configProvider = { cfg }, rpcHandler = buildHandler(cfg))
+        }
+
+        // Create two legitimate server-issued sessions (each consumes 1 peer init call)
+        val initA = client.post("/mcp") {
+            header(HttpHeaders.Authorization, "Bearer $testToken")
+            contentType(ContentType.Application.Json)
+            setBody("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"A","version":"1"}}}""")
+        }
+        val initB = client.post("/mcp") {
+            header(HttpHeaders.Authorization, "Bearer $testToken")
+            contentType(ContentType.Application.Json)
+            setBody("""{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"B","version":"1"}}}""")
+        }
+        assertEquals(HttpStatusCode.OK, initA.status)
+        assertEquals(HttpStatusCode.OK, initB.status)
+        val sessionA = requireNotNull(initA.headers["Mcp-Session-Id"])
+        val sessionB = requireNotNull(initB.headers["Mcp-Session-Id"])
+
+        // Spoofed unknown session IDs must fall back to the exhausted shared peer bucket -> 429
+        val spoofed = client.post("/mcp") {
+            header(HttpHeaders.Authorization, "Bearer $testToken")
+            header("Mcp-Session-Id", "spoofed-unregistered-session")
+            contentType(ContentType.Application.Json)
+            setBody("""{"jsonrpc":"2.0","id":3,"method":"ping"}""")
+        }
+        assertEquals(HttpStatusCode.TooManyRequests, spoofed.status)
+
+        // Authenticated Session A gets its own tunnel-session bucket (2 rpm) and hits 429 on 3rd call
+        val a1 = client.post("/mcp") {
+            header(HttpHeaders.Authorization, "Bearer $testToken")
+            header("Mcp-Session-Id", sessionA)
+            contentType(ContentType.Application.Json)
+            setBody("""{"jsonrpc":"2.0","id":4,"method":"ping"}""")
+        }
+        val a2 = client.post("/mcp") {
+            header(HttpHeaders.Authorization, "Bearer $testToken")
+            header("Mcp-Session-Id", sessionA)
+            contentType(ContentType.Application.Json)
+            setBody("""{"jsonrpc":"2.0","id":5,"method":"ping"}""")
+        }
+        val a3 = client.post("/mcp") {
+            header(HttpHeaders.Authorization, "Bearer $testToken")
+            header("Mcp-Session-Id", sessionA)
+            contentType(ContentType.Application.Json)
+            setBody("""{"jsonrpc":"2.0","id":6,"method":"ping"}""")
+        }
+        assertEquals(HttpStatusCode.OK, a1.status)
+        assertEquals("tunnel-session", a1.headers["X-DroidMCP-RateLimit-Scope"])
+        assertEquals(HttpStatusCode.OK, a2.status)
+        assertEquals(HttpStatusCode.TooManyRequests, a3.status)
+
+        // Meanwhile, authenticated Session B behind the same 127.0.0.1 tunnel is NOT starved by Session A
+        val b1 = client.post("/mcp") {
+            header(HttpHeaders.Authorization, "Bearer $testToken")
+            header("Mcp-Session-Id", sessionB)
+            contentType(ContentType.Application.Json)
+            setBody("""{"jsonrpc":"2.0","id":7,"method":"ping"}""")
+        }
+        assertEquals(HttpStatusCode.OK, b1.status)
+        assertEquals("tunnel-session", b1.headers["X-DroidMCP-RateLimit-Scope"])
     }
 }
 

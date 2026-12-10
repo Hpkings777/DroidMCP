@@ -1,6 +1,9 @@
 package com.droidmcp.agent.ui.screens
 
+import android.graphics.BitmapFactory
+import android.util.Base64
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -35,6 +38,7 @@ import androidx.compose.material.icons.filled.PrivacyTip
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -57,9 +61,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.droidmcp.agent.data.db.BlockedPackageEntity
 import com.droidmcp.agent.data.db.ToolPolicyEntity
 import com.droidmcp.agent.domain.McpToolSpec
@@ -71,17 +79,52 @@ import com.droidmcp.agent.ui.theme.LiquidSectionHeader
 import com.droidmcp.agent.ui.theme.StatusBadgePill
 import com.droidmcp.agent.ui.theme.liquidSwitchColors
 import com.droidmcp.agent.ui.theme.liquidTextFieldColors
+import com.example.ui.theme.DotoDisplayFamily
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.LocalLiquidGlass
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 
 private enum class ToolsFilterTab(val label: String) {
-    ALL("All Tools"),
+    ALL("All"),
     PERCEPTION("Perception"),
     ACTION("Action"),
     SYSTEM("System"),
     PRIVACY_SHIELD("Privacy Shield")
+}
+
+private data class PlaygroundPreset(
+    val id: String,
+    val label: String,
+    val argsJson: String
+)
+
+private fun presetsForTool(spec: McpToolSpec): List<PlaygroundPreset> = when (spec.name) {
+    "take_screenshot" -> listOf(
+        PlaygroundPreset("webp_fast", "WebP Fast", """{"scale":0.5,"quality":75,"format":"webp","max_dimension":900}"""),
+        PlaygroundPreset("crop_top", "Top Crop", """{"scale":0.7,"format":"webp","crop":{"x":0,"y":0,"width":720,"height":480},"redact_status_bar":true}"""),
+        PlaygroundPreset("png_ocr", "PNG Redacted", """{"scale":0.6,"format":"png","redact_status_bar":true}""")
+    )
+    "get_accessibility_tree" -> listOf(
+        PlaygroundPreset("cached", "Cached Tree", """{"interactive_only":true,"max_depth":16}"""),
+        PlaygroundPreset("fresh", "Force Refresh", """{"interactive_only":true,"max_depth":16,"force_refresh":true}""")
+    )
+    "batch_actions" -> listOf(
+        PlaygroundPreset(
+            "inspect_chain",
+            "Idle + State",
+            """{"steps":[{"tool":"wait_for_idle","arguments":{"stable_ms":300,"timeout_ms":2000}},{"tool":"get_device_state","arguments":{}}],"stop_on_error":true}"""
+        ),
+        PlaygroundPreset(
+            "scroll_shot",
+            "Swipe + Shot",
+            """{"steps":[{"tool":"swipe","arguments":{"direction":"up"}},{"tool":"wait_for_idle","arguments":{"stable_ms":350}},{"tool":"take_screenshot","arguments":{"format":"webp","scale":0.5}}],"stop_on_error":true}"""
+        )
+    )
+    else -> listOf(
+        PlaygroundPreset("sample", "Default Sample", spec.sampleArgsJson)
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -146,23 +189,31 @@ fun ToolsAclScreen(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 116.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            item {
+            item(key = "tools_header", contentType = "header") {
                 Column {
                     Text(
-                        text = "MCP Tools & ACLs",
-                        style = MaterialTheme.typography.headlineMedium,
+                        text = "TOOLS & ACLS",
+                        style = MaterialTheme.typography.headlineSmall.copy(
+                            fontFamily = DotoDisplayFamily,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = 1.2.sp
+                        ),
                         color = palette.primaryText
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "${McpToolCatalog.allTools.size} native tools • Per-tool HITL & Sensitive App Privacy Shield",
-                        style = MaterialTheme.typography.bodySmall,
+                        text = "${McpToolCatalog.allTools.size} NATIVE TOOLS // PLAYGROUND & PRIVACY SHIELD",
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 9.5.sp,
+                            letterSpacing = 0.7.sp
+                        ),
                         color = palette.mutedText
                     )
                 }
             }
 
-            item {
+            item(key = "tools_search", contentType = "search") {
                 OutlinedTextField(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
@@ -170,15 +221,15 @@ fun ToolsAclScreen(
                     leadingIcon = { Icon(Icons.Default.Search, contentDescription = "Search") },
                     singleLine = true,
                     colors = liquidTextFieldColors(),
-                    shape = RoundedCornerShape(18.dp),
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("tools_search_input")
                 )
             }
 
-            // Custom Hydrated Liquid Glass Filter Pills
-            item {
+            // Monochrome Tactile Filter Pills
+            item(key = "tools_filters", contentType = "filters") {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -187,31 +238,31 @@ fun ToolsAclScreen(
                 ) {
                     ToolsFilterTab.entries.forEach { tab ->
                         val selected = selectedFilter == tab
-                        val accent = if (tab == ToolsFilterTab.PRIVACY_SHIELD) palette.amber else palette.cyan
+                        val activeBg = if (tab == ToolsFilterTab.PRIVACY_SHIELD) palette.amber else palette.invertedSurface
+                        val activeFg = if (tab == ToolsFilterTab.PRIVACY_SHIELD) Color(0xFF09090B) else palette.invertedText
                         Box(
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
-                                .clip(RoundedCornerShape(50))
-                                .background(
-                                    if (selected) accent.copy(alpha = if (palette.isDark) 0.28f else 0.18f)
-                                    else palette.glassTop
-                                )
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (selected) activeBg else palette.glassTop)
                                 .border(
                                     width = 1.dp,
-                                    color = if (selected) accent.copy(alpha = 0.85f) else palette.divider,
-                                    shape = RoundedCornerShape(50)
+                                    color = if (selected) activeBg else palette.hairline,
+                                    shape = RoundedCornerShape(10.dp)
                                 )
                                 .clickable { selectedFilter = tab }
-                                .padding(horizontal = 16.dp, vertical = 10.dp)
+                                .padding(horizontal = 14.dp, vertical = 9.dp)
                                 .testTag("filter_${tab.name.lowercase()}"),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = tab.label,
-                                style = MaterialTheme.typography.labelLarge.copy(
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                text = tab.label.uppercase(),
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    letterSpacing = 0.7.sp
                                 ),
-                                color = if (selected) accent else palette.primaryText
+                                color = if (selected) activeFg else palette.mutedText
                             )
                         }
                     }
@@ -219,7 +270,7 @@ fun ToolsAclScreen(
             }
 
             if (selectedFilter == ToolsFilterTab.PRIVACY_SHIELD) {
-                item {
+                item(key = "shield_banner", contentType = "banner") {
                     LiquidGlassCard(
                         modifier = Modifier.fillMaxWidth(),
                         accentBorder = palette.amber
@@ -234,10 +285,14 @@ fun ToolsAclScreen(
                     }
                 }
 
-                items(filteredPackages, key = { it.packageName }) { pkg ->
+                items(
+                    items = filteredPackages,
+                    key = { it.packageName },
+                    contentType = { "blocked_pkg" }
+                ) { pkg ->
                     LiquidGlassCard(
                         modifier = Modifier.fillMaxWidth(),
-                        cornerRadius = 18.dp,
+                        cornerRadius = 16.dp,
                         contentPadding = 14.dp
                     ) {
                         Row(
@@ -248,7 +303,7 @@ fun ToolsAclScreen(
                                 imageVector = Icons.Default.PrivacyTip,
                                 contentDescription = null,
                                 tint = if (pkg.enabled) palette.emerald else palette.slate,
-                                modifier = Modifier.size(22.dp)
+                                modifier = Modifier.size(20.dp)
                             )
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
@@ -269,7 +324,7 @@ fun ToolsAclScreen(
                                     Icon(
                                         Icons.Default.Delete,
                                         contentDescription = "Remove blocked package",
-                                        tint = palette.coral,
+                                        tint = palette.signalRed,
                                         modifier = Modifier.size(18.dp)
                                     )
                                 }
@@ -278,7 +333,11 @@ fun ToolsAclScreen(
                     }
                 }
             } else {
-                items(filteredTools, key = { it.name }) { spec ->
+                items(
+                    items = filteredTools,
+                    key = { it.name },
+                    contentType = { "tool_acl" }
+                ) { spec ->
                     val policy = policyByName[spec.name]
                     val isEnabled = policy?.enabled ?: spec.defaultEnabled
                     val requiresHitl = policy?.requiresHitl ?: spec.defaultRequiresHitl
@@ -332,16 +391,16 @@ private fun ToolAclCard(
     var expanded by remember { mutableStateOf(false) }
 
     val categoryColor = when (spec.category) {
-        ToolCategory.PERCEPTION -> palette.cyan
+        ToolCategory.PERCEPTION -> palette.primaryText
         ToolCategory.ACTION -> palette.amber
         ToolCategory.SYSTEM -> palette.emerald
     }
 
     LiquidGlassCard(
         modifier = Modifier.fillMaxWidth().testTag("tool_card_${spec.name}"),
-        cornerRadius = 20.dp,
-        contentPadding = 16.dp,
-        accentBorder = if (enabled) categoryColor.copy(alpha = 0.42f) else null
+        cornerRadius = 16.dp,
+        contentPadding = 15.dp,
+        accentBorder = if (enabled && spec.name == "batch_actions") palette.signalRed else null
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -360,7 +419,7 @@ private fun ToolAclCard(
                 Spacer(modifier = Modifier.height(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     StatusBadgePill(text = spec.category.label, color = categoryColor)
-                    StatusBadgePill(text = spec.requiredPermission, color = palette.indigo)
+                    StatusBadgePill(text = spec.requiredPermission, color = palette.slate)
                 }
             }
             Switch(
@@ -379,7 +438,7 @@ private fun ToolAclCard(
         )
 
         Spacer(modifier = Modifier.height(12.dp))
-        HorizontalDivider(color = palette.divider)
+        HorizontalDivider(color = palette.hairline)
         Spacer(modifier = Modifier.height(8.dp))
 
         Row(
@@ -392,8 +451,8 @@ private fun ToolAclCard(
                 modifier = Modifier.clickable { onToggleHitl(!requiresHitl) }
             ) {
                 Text(
-                    text = "Require HITL",
-                    style = MaterialTheme.typography.labelLarge,
+                    text = "HITL",
+                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFamily),
                     color = if (requiresHitl) palette.amber else palette.mutedText
                 )
                 Spacer(modifier = Modifier.width(8.dp))
@@ -409,12 +468,12 @@ private fun ToolAclCard(
                 OutlinedButton(
                     onClick = onOpenTestSheet,
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.testTag("test_tool_${spec.name}")
                 ) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = null, tint = palette.cyan, modifier = Modifier.size(16.dp))
+                    Icon(Icons.Default.PlayArrow, contentDescription = null, tint = palette.signalRed, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("Test", color = palette.primaryText)
+                    Text("Playground", color = palette.primaryText)
                 }
                 IconButton(onClick = { expanded = !expanded }) {
                     Icon(
@@ -429,9 +488,9 @@ private fun ToolAclCard(
         AnimatedVisibility(visible = expanded) {
             Column(modifier = Modifier.padding(top = 10.dp)) {
                 Text(
-                    text = "JSON Input Schema",
+                    text = "JSON INPUT SCHEMA",
                     style = MaterialTheme.typography.labelMedium,
-                    color = palette.cyan
+                    color = palette.mutedText
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
@@ -440,9 +499,9 @@ private fun ToolAclCard(
                     color = palette.primaryText,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(10.dp))
                         .background(palette.codeSurface)
-                        .border(1.dp, palette.divider, RoundedCornerShape(12.dp))
+                        .border(1.dp, palette.hairline, RoundedCornerShape(10.dp))
                         .padding(12.dp)
                 )
             }
@@ -459,7 +518,25 @@ private fun TestToolRunnerSheet(
     onDismiss: () -> Unit
 ) {
     val palette = LocalLiquidGlass.current
+    val presets = remember(spec.name) { presetsForTool(spec) }
     var argsText by remember(spec.name) { mutableStateOf(spec.sampleArgsJson) }
+
+    val jsonValid = remember(argsText) {
+        val trimmed = argsText.trim()
+        if (trimmed.isBlank()) true
+        else runCatching { Json.parseToJsonElement(trimmed).jsonObject }.isSuccess
+    }
+
+    val decodedPreview = remember(state.lastToolName, state.imageBase64) {
+        if (state.lastToolName == spec.name && !state.imageBase64.isNullOrBlank()) {
+            runCatching {
+                val bytes = Base64.decode(state.imageBase64, Base64.DEFAULT)
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            }.getOrNull()
+        } else {
+            null
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -475,31 +552,80 @@ private fun TestToolRunnerSheet(
                 .padding(horizontal = 20.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text(
-                text = "Test Tool: ${spec.name}",
-                style = MaterialTheme.typography.titleLarge.copy(fontFamily = JetBrainsMonoFamily),
-                color = palette.primaryText
-            )
-            Text(
-                text = "Executes directly through AccessControlEngine & DeviceAutomationBridge (honors ACLs, Privacy Shield & Execution Tier).",
-                style = MaterialTheme.typography.bodySmall,
-                color = palette.mutedText
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "TOOL PLAYGROUND",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.mutedText
+                    )
+                    Text(
+                        text = spec.name,
+                        style = MaterialTheme.typography.titleLarge.copy(fontFamily = JetBrainsMonoFamily),
+                        color = palette.primaryText
+                    )
+                }
+                StatusBadgePill(
+                    text = if (jsonValid) "Valid JSON" else "Syntax Err",
+                    color = if (jsonValid) palette.emerald else palette.signalRed
+                )
+            }
+
+            // Quick argument preset chips
+            if (presets.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    presets.forEach { preset ->
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(palette.surfaceElevated)
+                                .border(1.dp, palette.hairline, RoundedCornerShape(8.dp))
+                                .clickable { argsText = preset.argsJson }
+                                .padding(horizontal = 10.dp, vertical = 7.dp)
+                                .testTag("playground_preset_${preset.id}")
+                        ) {
+                            Text(
+                                text = preset.label.uppercase(),
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 10.sp
+                                ),
+                                color = palette.primaryText
+                            )
+                        }
+                    }
+                }
+            }
+
             OutlinedTextField(
                 value = argsText,
                 onValueChange = { argsText = it },
                 label = { Text("JSON Arguments") },
                 textStyle = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
                 colors = liquidTextFieldColors(),
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(12.dp),
                 minLines = 3,
-                maxLines = 6,
+                maxLines = 7,
                 modifier = Modifier.fillMaxWidth()
             )
+
             Button(
                 onClick = { onRun(argsText) },
-                enabled = !state.running,
-                shape = RoundedCornerShape(14.dp),
+                enabled = !state.running && jsonValid,
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = palette.invertedSurface,
+                    contentColor = palette.invertedText
+                ),
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(50.dp)
@@ -509,14 +635,14 @@ private fun TestToolRunnerSheet(
                     CircularProgressIndicator(
                         modifier = Modifier.size(18.dp),
                         strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.onPrimary
+                        color = palette.invertedText
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Executing...")
+                    Text("EXECUTING...", style = MaterialTheme.typography.labelLarge.copy(fontFamily = JetBrainsMonoFamily))
                 } else {
                     Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Invoke Tool")
+                    Text("INVOKE TOOL", style = MaterialTheme.typography.labelLarge.copy(fontFamily = JetBrainsMonoFamily))
                 }
             }
 
@@ -527,29 +653,44 @@ private fun TestToolRunnerSheet(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     StatusBadgePill(
-                        text = if (state.isError) "Error / Blocked" else "Success",
-                        color = if (state.isError) palette.coral else palette.emerald
+                        text = if (state.isError) "Error / Blocked" else "OK",
+                        color = if (state.isError) palette.signalRed else palette.emerald
                     )
-                    Text(
+                    StatusBadgePill(
                         text = "${state.durationMs}ms",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = palette.mutedText
+                        color = palette.primaryText
                     )
                 }
+
+                if (decodedPreview != null) {
+                    Image(
+                        bitmap = decodedPreview,
+                        contentDescription = "Captured screenshot preview",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 260.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(palette.codeSurface)
+                            .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
+                            .testTag("playground_image_preview")
+                    )
+                }
+
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(max = 220.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(palette.codeSurface)
-                        .border(1.dp, palette.divider, RoundedCornerShape(12.dp))
+                        .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
                         .verticalScroll(rememberScrollState())
                         .padding(12.dp)
                 ) {
                     Text(
                         text = state.output,
                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
-                        color = if (state.isError) palette.coral else palette.primaryText
+                        color = if (state.isError) palette.signalRed else palette.primaryText
                     )
                 }
             }
@@ -560,9 +701,14 @@ private fun TestToolRunnerSheet(
 
 @Composable
 private fun FilledAddPackageButton(onClick: () -> Unit) {
+    val palette = LocalLiquidGlass.current
     Button(
         onClick = onClick,
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(10.dp),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = palette.invertedSurface,
+            contentColor = palette.invertedText
+        ),
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
         modifier = Modifier.testTag("add_blocked_package_button")
     ) {
@@ -596,7 +742,7 @@ private fun AddBlockedPackageDialog(
                     placeholder = { Text("com.example.bank") },
                     singleLine = true,
                     colors = liquidTextFieldColors(),
-                    shape = RoundedCornerShape(12.dp)
+                    shape = RoundedCornerShape(10.dp)
                 )
                 OutlinedTextField(
                     value = label,
@@ -605,7 +751,7 @@ private fun AddBlockedPackageDialog(
                     placeholder = { Text("My Banking App") },
                     singleLine = true,
                     colors = liquidTextFieldColors(),
-                    shape = RoundedCornerShape(12.dp)
+                    shape = RoundedCornerShape(10.dp)
                 )
             }
         },

@@ -39,24 +39,39 @@ enum class TunnelProviderType(
         subtitle = "Official ngrok v3 via bundled libngrok.so (authtoken passed via env)",
         requiresBinary = true
     ),
+    SSH_PINGGY(
+        displayName = "SSH — Pinggy (Port 443)",
+        shortLabel = "Pinggy",
+        subtitle = "Free, zero-binary pure-JVM SSH over port 443 (a.pinggy.io, carrier-friendly)",
+        requiresBinary = false
+    ),
     SSH_LOCALHOST_RUN(
         displayName = "SSH — localhost.run",
         shortLabel = "localhost.run",
-        subtitle = "Free, zero-binary pure-JVM SSH reverse tunnel (no signup required)",
+        subtitle = "Free, zero-binary pure-JVM SSH reverse tunnel with persistent app key",
         requiresBinary = false
     ),
     SSH_SERVEO(
-        displayName = "SSH — serveo.net",
+        displayName = "SSH — serveo.net (Port 443)",
         shortLabel = "serveo.net",
-        subtitle = "Free, zero-binary pure-JVM SSH reverse tunnel via serveo.net",
+        subtitle = "Free, zero-binary pure-JVM SSH over port 443 (port 22 fallback)",
         requiresBinary = false
     ),
+    CLOUDFLARE(
+        displayName = "Cloudflare Tunnel (Native)",
+        shortLabel = "Cloudflare",
+        subtitle = "Zero-account Quick Tunnel or Named Tunnel via bundled libcloudflared.so",
+        requiresBinary = true
+    ),
     LOCALHOST_ONLY(
-        displayName = "Localhost Only",
-        shortLabel = "Local Only",
-        subtitle = "No outbound tunnel — loopback, LAN, or ADB port forwarding only",
+        displayName = "Local / Tailscale Mesh",
+        shortLabel = "Local / Mesh",
+        subtitle = "Zero public exposure — loopback, LAN, ADB, or Tailscale private mesh",
         requiresBinary = false
-    )
+    );
+
+    val isPublicTunnel: Boolean
+        get() = this != LOCALHOST_ONLY
 }
 
 enum class ToolCategory(val label: String) {
@@ -72,6 +87,8 @@ data class AgentConfig(
     val tunnelProvider: TunnelProviderType = TunnelProviderType.NGROK,
     val ngrokAuthToken: String = "",
     val ngrokCustomDomain: String = "",
+    val cloudflareTunnelToken: String = "",
+    val cloudflareHostname: String = "",
     val ngrokAutoStart: Boolean = false,
     val rateLimitRpm: Int = 120,
     val wakeLockMode: WakeLockMode = WakeLockMode.ACTIVE_SESSION,

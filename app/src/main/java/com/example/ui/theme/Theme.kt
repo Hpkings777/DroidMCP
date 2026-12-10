@@ -30,68 +30,86 @@ data class LiquidGlassPalette(
     val amber: Color,
     val coral: Color,
     val indigo: Color,
-    val slate: Color
+    val slate: Color,
+    val signalRed: Color,
+    val hairline: Color,
+    val surfaceElevated: Color,
+    val invertedSurface: Color,
+    val invertedText: Color,
+    val dotGridColor: Color
 )
 
-private val DarkLiquidPalette = LiquidGlassPalette(
+private val DarkTactilePalette = LiquidGlassPalette(
     isDark = true,
-    glassTop = Color(0xDF101B32),
-    glassBottom = Color(0xD40A1122),
-    specularTop = Color(0x28FFFFFF),
-    rimHighlight = Color(0x66FFFFFF),
-    rimSecondary = Color(0x4538BDF8),
-    pillBackground = Color(0xEB0B1325),
-    codeSurface = Color(0xCC050A15),
-    inputSurface = Color(0xD9091020),
+    glassTop = ObsidianCard,
+    glassBottom = ObsidianSurface,
+    specularTop = Color.Transparent,
+    rimHighlight = ObsidianHairline,
+    rimSecondary = ObsidianHairline,
+    pillBackground = Color(0xFF0E0E11),
+    codeSurface = Color(0xFF070709),
+    inputSurface = Color(0xFF0C0C0F),
     primaryText = IceTextPrimary,
     mutedText = IceTextSecondary,
-    divider = Color(0x3394A3B8),
-    cyan = LiquidCyan,
-    blue = LiquidBlue,
-    emerald = LiquidMint,
-    amber = LiquidAmber,
-    coral = LiquidCoral,
-    indigo = LiquidIndigo,
-    slate = LiquidSlate
+    divider = ObsidianHairline,
+    cyan = Color(0xFFFAFAFA),
+    blue = Color(0xFFD4D4D8),
+    emerald = LedGreen,
+    amber = LedAmber,
+    coral = SignalRed,
+    indigo = Color(0xFFA1A1AA),
+    slate = Color(0xFF71717A),
+    signalRed = SignalRed,
+    hairline = ObsidianHairline,
+    surfaceElevated = ObsidianElevated,
+    invertedSurface = Color(0xFFFAFAFA),
+    invertedText = Color(0xFF09090B),
+    dotGridColor = Color(0x16FFFFFF)
 )
 
-private val LightLiquidPalette = LiquidGlassPalette(
+private val LightTactilePalette = LiquidGlassPalette(
     isDark = false,
-    glassTop = Color(0xF0FFFFFF),
-    glassBottom = Color(0xDFF2F7FF),
-    specularTop = Color(0x99FFFFFF),
-    rimHighlight = Color(0xFFFFFFFF),
-    rimSecondary = Color(0x553B82F6),
-    pillBackground = Color(0xF2FFFFFF),
-    codeSurface = Color(0xFFE6EEF9),
-    inputSurface = Color(0xF2FFFFFF),
+    glassTop = FrostCard,
+    glassBottom = FrostCard,
+    specularTop = Color.Transparent,
+    rimHighlight = FrostHairline,
+    rimSecondary = FrostHairline,
+    pillBackground = Color(0xFFFFFFFF),
+    codeSurface = Color(0xFFECECE7),
+    inputSurface = Color(0xFFFFFFFF),
     primaryText = SlateInkPrimary,
     mutedText = SlateInkSecondary,
-    divider = Color(0x2E334155),
-    cyan = Color(0xFF0284C7),
-    blue = Color(0xFF1D4ED8),
-    emerald = Color(0xFF059669),
-    amber = Color(0xFFD97706),
-    coral = Color(0xFFE11D48),
-    indigo = Color(0xFF4F46E5),
-    slate = Color(0xFF475569)
+    divider = FrostHairline,
+    cyan = Color(0xFF0B0B0D),
+    blue = Color(0xFF27272A),
+    emerald = LedGreenLight,
+    amber = LedAmberLight,
+    coral = SignalRedLight,
+    indigo = Color(0xFF52525B),
+    slate = Color(0xFF71717A),
+    signalRed = SignalRedLight,
+    hairline = FrostHairline,
+    surfaceElevated = Color(0xFFEBEBE6),
+    invertedSurface = Color(0xFF0B0B0D),
+    invertedText = Color(0xFFFFFFFF),
+    dotGridColor = Color(0x14000000)
 )
 
-val LocalLiquidGlass = staticCompositionLocalOf { DarkLiquidPalette }
+val LocalLiquidGlass = staticCompositionLocalOf { DarkTactilePalette }
 
 private val DarkColorScheme = darkColorScheme(
-    primary = LiquidCyan,
-    onPrimary = Color(0xFF04101D),
-    primaryContainer = Color(0xFF0E2A47),
-    onPrimaryContainer = Color(0xFFE0F4FF),
-    secondary = LiquidMint,
-    onSecondary = Color(0xFF041A12),
-    secondaryContainer = Color(0xFF0A3327),
-    onSecondaryContainer = Color(0xFFD1FAE5),
-    tertiary = LiquidAmber,
-    onTertiary = Color(0xFF1F1302),
-    error = LiquidCoral,
-    onError = Color(0xFF23050C),
+    primary = Color(0xFFFAFAFA),
+    onPrimary = Color(0xFF09090B),
+    primaryContainer = Color(0xFF1F1F24),
+    onPrimaryContainer = Color(0xFFFAFAFA),
+    secondary = LedGreen,
+    onSecondary = Color(0xFF03140A),
+    secondaryContainer = Color(0xFF0D2818),
+    onSecondaryContainer = Color(0xFFBBF7D0),
+    tertiary = SignalRed,
+    onTertiary = Color(0xFFFFFFFF),
+    error = SignalRed,
+    onError = Color(0xFFFFFFFF),
     background = ObsidianDeep,
     onBackground = IceTextPrimary,
     surface = ObsidianSurface,
@@ -99,40 +117,40 @@ private val DarkColorScheme = darkColorScheme(
     surfaceVariant = ObsidianElevated,
     onSurfaceVariant = IceTextSecondary,
     surfaceContainerLowest = ObsidianDeep,
-    surfaceContainerLow = Color(0xFF0B1222),
-    surfaceContainer = Color(0xFF101A2F),
-    surfaceContainerHigh = Color(0xFF15223C),
-    surfaceContainerHighest = Color(0xFF1B2B4B),
-    outline = Color(0x5994A3B8),
-    outlineVariant = Color(0x3364748B)
+    surfaceContainerLow = ObsidianSurface,
+    surfaceContainer = ObsidianCard,
+    surfaceContainerHigh = ObsidianElevated,
+    surfaceContainerHighest = Color(0xFF222228),
+    outline = ObsidianHairline,
+    outlineVariant = Color(0xFF1D1D23)
 )
 
 private val LightColorScheme = lightColorScheme(
-    primary = Color(0xFF0284C7),
+    primary = Color(0xFF0B0B0D),
     onPrimary = Color.White,
-    primaryContainer = Color(0xFFD8F0FF),
-    onPrimaryContainer = Color(0xFF082F49),
-    secondary = Color(0xFF059669),
+    primaryContainer = Color(0xFFE6E6E0),
+    onPrimaryContainer = Color(0xFF0B0B0D),
+    secondary = LedGreenLight,
     onSecondary = Color.White,
-    secondaryContainer = Color(0xFFD1FAE5),
-    onSecondaryContainer = Color(0xFF064E3B),
-    tertiary = Color(0xFFD97706),
+    secondaryContainer = Color(0xFFDCFCE7),
+    onSecondaryContainer = Color(0xFF052E16),
+    tertiary = SignalRedLight,
     onTertiary = Color.White,
-    error = Color(0xFFE11D48),
+    error = SignalRedLight,
     onError = Color.White,
     background = FrostCanvas,
     onBackground = SlateInkPrimary,
     surface = FrostSurface,
     onSurface = SlateInkPrimary,
-    surfaceVariant = Color(0xFFE5EFFC),
+    surfaceVariant = Color(0xFFEAEAE4),
     onSurfaceVariant = SlateInkSecondary,
     surfaceContainerLowest = Color.White,
-    surfaceContainerLow = Color(0xFFF6FAFF),
-    surfaceContainer = Color(0xFFEEF5FE),
-    surfaceContainerHigh = Color(0xFFE6EFFB),
-    surfaceContainerHighest = Color(0xFFDCE8F8),
-    outline = Color(0x66475569),
-    outlineVariant = Color(0x33475569)
+    surfaceContainerLow = FrostSurface,
+    surfaceContainer = FrostCard,
+    surfaceContainerHigh = Color(0xFFECECE7),
+    surfaceContainerHighest = Color(0xFFE2E2DC),
+    outline = FrostHairline,
+    outlineVariant = Color(0xFFE4E4DD)
 )
 
 @Composable
@@ -141,9 +159,9 @@ fun DroidMcpTheme(
     content: @Composable () -> Unit
 ) {
     val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
-    val liquidPalette = if (darkTheme) DarkLiquidPalette else LightLiquidPalette
+    val tactilePalette = if (darkTheme) DarkTactilePalette else LightTactilePalette
 
-    CompositionLocalProvider(LocalLiquidGlass provides liquidPalette) {
+    CompositionLocalProvider(LocalLiquidGlass provides tactilePalette) {
         MaterialTheme(
             colorScheme = colorScheme,
             typography = Typography,

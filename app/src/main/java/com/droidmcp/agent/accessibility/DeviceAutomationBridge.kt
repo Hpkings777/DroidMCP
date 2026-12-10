@@ -114,24 +114,38 @@ class DeviceAutomationBridge @Inject constructor(
     private fun requireAccessibilityService(): McpAccessibilityService? =
         McpAccessibilityService.instance
 
+    private fun invalidateUiTreeState() {
+        treeSerializer.invalidateTreeCache()
+        McpAccessibilityService.bumpUiEventVersion()
+    }
+
     private suspend fun getAccessibilityTree(args: JsonObject): ToolExecutionResult {
         val svc = requireAccessibilityService()
             ?: return errorResult("ERR_ACCESSIBILITY_DISABLED: Enable DroidMCP Accessibility Service in Android Settings.")
         val interactiveOnly = args.boolArg("interactive_only", true)
         val maxDepth = args.intArg("max_depth", 20).coerceIn(1, 50)
+        val forceRefresh = args.boolArg("force_refresh", false)
 
-        val payload = withContext(Dispatchers.Default) {
-            val rawNodes = treeSerializer.fromAccessibilityNodes(svc.getAllWindowRoots(), maxDepth)
-            treeSerializer.serialize(
+        val (payload, cacheHit) = withContext(Dispatchers.Default) {
+            val (rawNodes, hit) = treeSerializer.getOrCaptureRawRoots(
+                maxDepth = maxDepth,
+                eventVersion = McpAccessibilityService.currentUiEventVersion(),
+                forceRefresh = forceRefresh
+            ) {
+                treeSerializer.fromAccessibilityNodes(svc.getAllWindowRoots(), maxDepth)
+            }
+            val serialized = treeSerializer.serialize(
                 rawRoots = rawNodes,
                 foregroundPackage = getForegroundPackage(),
                 interactiveOnly = interactiveOnly,
                 maxDepth = maxDepth
             )
+            serialized to hit
         }
+        val cacheNote = if (cacheHit) " [cached]" else ""
         return textResult(
             text = json.encodeToString(payload),
-            summary = "Captured ${payload.totalNodes} UI nodes (${payload.foregroundPackage ?: "unknown"})"
+            summary = "Captured ${payload.totalNodes} UI nodes (${payload.foregroundPackage ?: "unknown"})$cacheNote"
         )
     }
 
@@ -141,9 +155,16 @@ class DeviceAutomationBridge @Inject constructor(
         val query = args.stringArg("query").orEmpty()
         if (query.isBlank()) return errorResult("Missing required argument: 'query'.")
         val matchBy = args.stringArg("match_by") ?: "any"
+        val forceRefresh = args.boolArg("force_refresh", false)
 
         val matches = withContext(Dispatchers.Default) {
-            val rawNodes = treeSerializer.fromAccessibilityNodes(svc.getAllWindowRoots(), 25)
+            val (rawNodes, _) = treeSerializer.getOrCaptureRawRoots(
+                maxDepth = 25,
+                eventVersion = McpAccessibilityService.currentUiEventVersion(),
+                forceRefresh = forceRefresh
+            ) {
+                treeSerializer.fromAccessibilityNodes(svc.getAllWindowRoots(), 25)
+            }
             val tree = treeSerializer.serialize(
                 rawRoots = rawNodes,
                 foregroundPackage = getForegroundPackage(),
@@ -255,6 +276,8 @@ class DeviceAutomationBridge @Inject constructor(
         val quality = args.intArg("quality", 75).coerceIn(30, 100)
         val format = args.stringArg("format")?.lowercase() ?: "jpeg"
         val redactStatusBar = args.boolArg("redact_status_bar", false)
+        val crop = parseCropRect(args)
+        val maxDimension = args.intArgOrNull("max_dimension")?.coerceIn(128, 4096)
 
         val captureResult = svc.captureScreenshotBitmap()
         val rawBitmap = captureResult.getOrElse { err ->
@@ -270,7 +293,9 @@ class DeviceAutomationBridge @Inject constructor(
                 quality = quality,
                 format = format,
                 redactStatusBar = redactStatusBar,
-                statusBarHeightPx = statusBarHeightPx
+                statusBarHeightPx = statusBarHeightPx,
+                crop = crop,
+                maxDimension = maxDimension
             )
         }
     }
@@ -299,6 +324,7 @@ class DeviceAutomationBridge @Inject constructor(
         val stroke = GestureDescription.StrokeDescription(path, 0L, 55L)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         val ok = svc.dispatchGestureSuspend(gesture)
+        if (ok) invalidateUiTreeState()
         val res = buildJsonObject {
             put("success", ok)
             put("x", x.roundToInt())
@@ -328,6 +354,7 @@ class DeviceAutomationBridge @Inject constructor(
             .addStroke(stroke2)
             .build()
         val ok = svc.dispatchGestureSuspend(gesture)
+        if (ok) invalidateUiTreeState()
         return if (ok) {
             textResult(
                 buildJsonObject {
@@ -356,6 +383,7 @@ class DeviceAutomationBridge @Inject constructor(
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         val ok = svc.dispatchGestureSuspend(gesture, timeoutMs = durationMs + 3_000L)
+        if (ok) invalidateUiTreeState()
         return if (ok) {
             textResult(
                 buildJsonObject {
@@ -405,6 +433,7 @@ class DeviceAutomationBridge @Inject constructor(
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         val ok = svc.dispatchGestureSuspend(gesture, timeoutMs = durationMs + 3_000L)
+        if (ok) invalidateUiTreeState()
         return if (ok) {
             textResult(
                 buildJsonObject {
@@ -564,6 +593,7 @@ class DeviceAutomationBridge @Inject constructor(
             methodUsed = "CLIPBOARD_PASTE_FALLBACK"
         }
 
+        if (succeeded) invalidateUiTreeState()
         return if (succeeded) {
             textResult(
                 buildJsonObject {
@@ -591,6 +621,7 @@ class DeviceAutomationBridge @Inject constructor(
             } else {
                 false
             }
+            if (ok) invalidateUiTreeState()
             return if (ok) {
                 textResult("""{"success":true,"key":"enter"}""", "Pressed IME Enter")
             } else {
@@ -609,6 +640,7 @@ class DeviceAutomationBridge @Inject constructor(
             else -> return errorResult("Unsupported key '$key'.")
         }
         val ok = svc.performGlobalAction(globalAction)
+        if (ok) invalidateUiTreeState()
         return if (ok) {
             textResult("""{"success":true,"key":"$key"}""", "Dispatched global key '$key'")
         } else {
@@ -624,6 +656,7 @@ class DeviceAutomationBridge @Inject constructor(
         launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
         return runCatching {
             context.startActivity(launchIntent)
+            invalidateUiTreeState()
             textResult("""{"success":true,"package_name":"$pkg"}""", "Launched $pkg")
         }.getOrElse { err ->
             errorResult("Failed launching '$pkg': ${err.message}")
@@ -642,6 +675,7 @@ class DeviceAutomationBridge @Inject constructor(
         }
         return runCatching {
             context.startActivity(intent)
+            invalidateUiTreeState()
             textResult(
                 buildJsonObject {
                     put("success", true)
@@ -910,7 +944,35 @@ class DeviceAutomationBridge @Inject constructor(
         val matchedNode: SerializedUiNode?
     )
 
+    data class ScreenshotCropRect(
+        val x: Int,
+        val y: Int,
+        val width: Int,
+        val height: Int
+    )
+
     companion object {
+        fun parseCropRect(args: JsonObject): ScreenshotCropRect? {
+            val cropObj = args["crop"] as? JsonObject ?: return null
+            val x = cropObj["x"]?.jsonPrimitive?.intOrNull ?: return null
+            val y = cropObj["y"]?.jsonPrimitive?.intOrNull ?: return null
+            val w = cropObj["width"]?.jsonPrimitive?.intOrNull ?: return null
+            val h = cropObj["height"]?.jsonPrimitive?.intOrNull ?: return null
+            if (w <= 0 || h <= 0) return null
+            return ScreenshotCropRect(x = x, y = y, width = w, height = h)
+        }
+
+        fun cropBitmap(source: Bitmap, crop: ScreenshotCropRect): Pair<Bitmap, Int> {
+            val safeX = crop.x.coerceIn(0, (source.width - 1).coerceAtLeast(0))
+            val safeY = crop.y.coerceIn(0, (source.height - 1).coerceAtLeast(0))
+            val safeW = crop.width.coerceIn(1, (source.width - safeX).coerceAtLeast(1))
+            val safeH = crop.height.coerceIn(1, (source.height - safeY).coerceAtLeast(1))
+            if (safeX == 0 && safeY == 0 && safeW == source.width && safeH == source.height) {
+                return source to 0
+            }
+            return Bitmap.createBitmap(source, safeX, safeY, safeW, safeH) to safeY
+        }
+
         fun computeTreeFingerprint(payload: AccessibilityTreePayload): String {
             val sb = StringBuilder(256)
             sb.append(payload.foregroundPackage.orEmpty()).append('|').append(payload.totalNodes).append('|')
@@ -1019,22 +1081,49 @@ class DeviceAutomationBridge @Inject constructor(
             quality: Int,
             format: String,
             redactStatusBar: Boolean,
-            statusBarHeightPx: Int
+            statusBarHeightPx: Int,
+            crop: ScreenshotCropRect? = null,
+            maxDimension: Int? = null
         ): ToolExecutionResult {
+            var croppedBitmap: Bitmap? = null
             var redactedBitmap: Bitmap? = null
             var scaledBitmap: Bitmap? = null
             try {
-                val preparedBitmap = if (redactStatusBar && statusBarHeightPx > 0) {
-                    redactStatusBarOnBitmap(rawBitmap, statusBarHeightPx).also {
-                        if (it !== rawBitmap) redactedBitmap = it
+                val (workingBitmap, effectiveCropTop) = if (crop != null) {
+                    cropBitmap(rawBitmap, crop).also { (bmp, _) ->
+                        if (bmp !== rawBitmap) croppedBitmap = bmp
                     }
                 } else {
-                    rawBitmap
+                    rawBitmap to 0
+                }
+                val wasCropped = crop != null
+
+                val adjustedStatusBarPx = if (redactStatusBar && statusBarHeightPx > 0) {
+                    (statusBarHeightPx - effectiveCropTop).coerceAtLeast(0)
+                } else {
+                    0
+                }
+                val preparedBitmap = if (adjustedStatusBarPx > 0) {
+                    redactStatusBarOnBitmap(workingBitmap, adjustedStatusBarPx).also {
+                        if (it !== workingBitmap) redactedBitmap = it
+                    }
+                } else {
+                    workingBitmap
                 }
 
-                val targetW = (preparedBitmap.width * scale).roundToInt().coerceAtLeast(1)
-                val targetH = (preparedBitmap.height * scale).roundToInt().coerceAtLeast(1)
-                val outputBitmap = if (scale < 0.99f) {
+                var targetW = (preparedBitmap.width * scale).roundToInt().coerceAtLeast(1)
+                var targetH = (preparedBitmap.height * scale).roundToInt().coerceAtLeast(1)
+                if (maxDimension != null && maxDimension > 0) {
+                    val longest = maxOf(targetW, targetH)
+                    if (longest > maxDimension) {
+                        val capFactor = maxDimension.toFloat() / longest.toFloat()
+                        targetW = (targetW * capFactor).roundToInt().coerceAtLeast(1)
+                        targetH = (targetH * capFactor).roundToInt().coerceAtLeast(1)
+                    }
+                }
+
+                val needsScale = targetW != preparedBitmap.width || targetH != preparedBitmap.height
+                val outputBitmap = if (needsScale) {
                     Bitmap.createScaledBitmap(preparedBitmap, targetW, targetH, true).also {
                         scaledBitmap = it
                     }
@@ -1068,6 +1157,13 @@ class DeviceAutomationBridge @Inject constructor(
                     put("mimeType", mimeType)
                     put("bytes", bytes.size)
                     put("redact_status_bar", redactStatusBar)
+                    put("cropped", wasCropped)
+                    if (crop != null) {
+                        put("crop_x", crop.x)
+                        put("crop_y", crop.y)
+                        put("crop_width", workingBitmap.width)
+                        put("crop_height", workingBitmap.height)
+                    }
                 }.toString()
 
                 return ToolExecutionResult(
@@ -1079,13 +1175,16 @@ class DeviceAutomationBridge @Inject constructor(
                     summary = "Captured ${outputBitmap.width}x${outputBitmap.height} $mimeType (${bytes.size / 1024} KB)"
                 )
             } finally {
-                scaledBitmap?.let { bmp ->
-                    if (bmp !== rawBitmap && bmp !== redactedBitmap) bmp.recycle()
+                val recycled = HashSet<Bitmap>()
+                fun safeRecycle(bmp: Bitmap?) {
+                    if (bmp != null && recycled.add(bmp) && !bmp.isRecycled) {
+                        bmp.recycle()
+                    }
                 }
-                redactedBitmap?.let { bmp ->
-                    if (bmp !== rawBitmap) bmp.recycle()
-                }
-                rawBitmap.recycle()
+                safeRecycle(scaledBitmap)
+                safeRecycle(redactedBitmap)
+                safeRecycle(croppedBitmap)
+                safeRecycle(rawBitmap)
             }
         }
     }

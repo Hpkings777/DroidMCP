@@ -8,10 +8,14 @@ import android.util.Log
 import android.view.Gravity
 import android.view.WindowInsets
 import android.view.WindowManager
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.lifecycle.Lifecycle
@@ -81,8 +85,17 @@ class DynamicAgentOverlayController @Inject constructor(
             val owner = OverlayLifecycleOwner().apply { onCreate(); onResume() }
             val safeTopOffsetPx = computeSafeTopOffsetPx(wm)
 
+            val density = context.resources.displayMetrics.density
+            val maxOverlayWidthPx = (OVERLAY_CONTAINER_WIDTH_DP * density).toInt()
+            val screenWidthPx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                wm.currentWindowMetrics.bounds.width()
+            } else {
+                context.resources.displayMetrics.widthPixels
+            }
+            val fixedWidthPx = minOf(maxOverlayWidthPx, screenWidthPx).coerceAtLeast(1)
+
             val params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT,
+                fixedWidthPx,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -102,6 +115,8 @@ class DynamicAgentOverlayController @Inject constructor(
             }
 
             val view = ComposeView(context).apply {
+                clipChildren = false
+                clipToPadding = false
                 setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
                 setViewTreeLifecycleOwner(owner)
                 setViewTreeViewModelStoreOwner(owner)
@@ -111,12 +126,19 @@ class DynamicAgentOverlayController @Inject constructor(
                         val state by activityBus.pillState.collectAsState()
                         val tunnel by tunnelManager.state.collectAsState()
                         val cfg by configStore.config.collectAsState()
-                        AgentPill(
-                            state = state,
-                            tunnelState = tunnel,
-                            tunnelProvider = cfg.tunnelProvider,
-                            isVisible = true
-                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .graphicsLayer { clip = false },
+                            contentAlignment = Alignment.TopCenter
+                        ) {
+                            AgentPill(
+                                state = state,
+                                tunnelState = tunnel,
+                                tunnelProvider = cfg.tunnelProvider,
+                                isVisible = true
+                            )
+                        }
                     }
                 }
             }
@@ -214,6 +236,7 @@ class DynamicAgentOverlayController @Inject constructor(
 
     companion object {
         private const val TAG = "DynamicAgentOverlay"
+        private const val OVERLAY_CONTAINER_WIDTH_DP = 376f
     }
 }
 

@@ -73,19 +73,87 @@ data class AccessibilityTreePayload(
     val roots: List<SerializedUiNode>
 )
 
+class AccessibilityTreeCache(
+    private val ttlMs: Long = DEFAULT_TTL_MS
+) {
+    private data class Snapshot(
+        val capturedAtMs: Long,
+        val eventVersion: Long,
+        val maxDepth: Int,
+        val roots: List<RawUiNode>
+    )
+
+    @Volatile
+    private var cached: Snapshot? = null
+
+    fun getOrCapture(
+        maxDepth: Int,
+        eventVersion: Long,
+        forceRefresh: Boolean = false,
+        nowMs: Long = System.currentTimeMillis(),
+        capture: () -> List<RawUiNode>
+    ): Pair<List<RawUiNode>, Boolean> {
+        val current = cached
+        if (!forceRefresh &&
+            current != null &&
+            current.eventVersion == eventVersion &&
+            current.maxDepth >= maxDepth &&
+            (nowMs - current.capturedAtMs) in 0L..ttlMs
+        ) {
+            return current.roots to true
+        }
+        val fresh = capture()
+        cached = Snapshot(
+            capturedAtMs = nowMs,
+            eventVersion = eventVersion,
+            maxDepth = maxDepth,
+            roots = fresh
+        )
+        return fresh to false
+    }
+
+    fun invalidate() {
+        cached = null
+    }
+
+    companion object {
+        const val DEFAULT_TTL_MS = 250L
+    }
+}
+
 @Singleton
 class AccessibilityTreeSerializer @Inject constructor() {
 
     private val boundsCache = ConcurrentHashMap<String, NodeBounds>()
     private val nodeMetaCache = ConcurrentHashMap<String, SerializedUiNode>()
+    private val rawTreeCache = AccessibilityTreeCache()
 
     fun resolveBounds(nodeId: String): NodeBounds? = boundsCache[nodeId]
 
     fun resolveNodeMeta(nodeId: String): SerializedUiNode? = nodeMetaCache[nodeId]
 
+    fun invalidateTreeCache() {
+        rawTreeCache.invalidate()
+    }
+
+    fun getOrCaptureRawRoots(
+        maxDepth: Int,
+        eventVersion: Long,
+        forceRefresh: Boolean = false,
+        nowMs: Long = System.currentTimeMillis(),
+        capture: () -> List<RawUiNode>
+    ): Pair<List<RawUiNode>, Boolean> = rawTreeCache.getOrCapture(
+        maxDepth = maxDepth,
+        eventVersion = eventVersion,
+        forceRefresh = forceRefresh,
+        nowMs = nowMs,
+        capture = capture
+    )
+
     fun clearSessionCache() {
         boundsCache.clear()
         nodeMetaCache.clear()
+        rawTreeCache.invalidate()
     }
 
     fun fromAccessibilityNodes(

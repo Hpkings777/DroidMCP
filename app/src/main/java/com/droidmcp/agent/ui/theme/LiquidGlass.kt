@@ -1,17 +1,10 @@
 package com.droidmcp.agent.ui.theme
 
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -22,6 +15,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -48,37 +42,30 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.example.R
-import com.example.ui.theme.LiquidAmber
-import com.example.ui.theme.LiquidBlue
-import com.example.ui.theme.LiquidCoral
-import com.example.ui.theme.LiquidCyan
-import com.example.ui.theme.LiquidEmerald
-import com.example.ui.theme.LiquidIndigo
-import com.example.ui.theme.LiquidMint
-import com.example.ui.theme.LiquidTeal
-import com.example.ui.theme.LiquidViolet
+import androidx.compose.ui.unit.sp
+import com.droidmcp.agent.mcp.QrMatrix
+import com.example.ui.theme.DotoDisplayFamily
+import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.LocalLiquidGlass
 import kotlin.math.PI
 import kotlin.math.cos
@@ -91,6 +78,11 @@ enum class OrbMode {
     AGENT_ACTIVE
 }
 
+/**
+ * 120fps Tactile Minimal Backdrop:
+ * Pure OLED black / warm hardware chalk canvas with a static cached micro dot-grid.
+ * Zero wallpaper decoding, zero infinite per-frame Canvas allocations.
+ */
 @Composable
 fun LiquidAmbientBackdrop(
     orbMode: OrbMode,
@@ -98,150 +90,67 @@ fun LiquidAmbientBackdrop(
     content: @Composable () -> Unit
 ) {
     val palette = LocalLiquidGlass.current
-
-    val auraPrimary by animateColorAsState(
-        targetValue = when (orbMode) {
-            OrbMode.IDLE -> LiquidIndigo
-            OrbMode.LOCAL_ACTIVE -> LiquidCyan
-            OrbMode.TUNNEL_LIVE -> LiquidEmerald
-            OrbMode.AGENT_ACTIVE -> LiquidAmber
-        },
-        animationSpec = spring(dampingRatio = 0.75f, stiffness = 300f),
-        label = "auraPrimary"
-    )
-    val auraSecondary by animateColorAsState(
-        targetValue = when (orbMode) {
-            OrbMode.IDLE -> LiquidViolet
-            OrbMode.LOCAL_ACTIVE -> LiquidBlue
-            OrbMode.TUNNEL_LIVE -> LiquidTeal
-            OrbMode.AGENT_ACTIVE -> LiquidCoral
-        },
-        animationSpec = spring(dampingRatio = 0.75f, stiffness = 300f),
-        label = "auraSecondary"
-    )
-
-    val infinite = rememberInfiniteTransition(label = "auroraDrift")
-    val drift by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = (2f * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 14_000, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "driftPhase"
-    )
+    val bgColor = MaterialTheme.colorScheme.background
+    val dotColor = palette.dotGridColor
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-    ) {
-        // Lush Apple-style optical liquid-silk wallpaper layer
-        Image(
-            painter = painterResource(
-                id = if (palette.isDark) {
-                    R.drawable.img_liquid_aurora_dark_1796908117580
-                } else {
-                    R.drawable.img_liquid_aurora_light_1796908121817
+            .background(bgColor)
+            .drawWithCache {
+                val spacingPx = 22.dp.toPx()
+                val radiusPx = 0.85.dp.toPx()
+                val cols = (size.width / spacingPx).toInt() + 1
+                val rows = (size.height / spacingPx).toInt() + 1
+                val points = ArrayList<Offset>(cols * rows)
+                var y = spacingPx * 0.5f
+                while (y < size.height) {
+                    var x = spacingPx * 0.5f
+                    while (x < size.width) {
+                        points.add(Offset(x, y))
+                        x += spacingPx
+                    }
+                    y += spacingPx
                 }
-            ),
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            alpha = if (palette.isDark) 0.72f else 0.88f,
-            modifier = Modifier.fillMaxSize()
-        )
-
-        // Atmospheric readability scrim + live state-reactive radial glow
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val w = size.width
-            val h = size.height
-
-            // Soft top/bottom vignette to guarantee crystal-clear header & pill bar legibility
-            drawRect(
-                brush = Brush.verticalGradient(
-                    colors = if (palette.isDark) {
-                        listOf(
-                            Color(0xA6040711),
-                            Color(0x52040711),
-                            Color(0x78040711),
-                            Color(0xCC040711)
-                        )
-                    } else {
-                        listOf(
-                            Color(0x55EEF5FF),
-                            Color(0x28EEF5FF),
-                            Color(0x45E5EFFC),
-                            Color(0x88DCE9FA)
+                onDrawBehind {
+                    for (i in 0 until points.size) {
+                        drawCircle(
+                            color = dotColor,
+                            radius = radiusPx,
+                            center = points[i]
                         )
                     }
-                )
-            )
-
-            // Reactive breathing status glow behind hero area
-            val cx1 = w * (0.5f + 0.12f * cos(drift))
-            val cy1 = h * (0.18f + 0.04f * sin(drift))
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        auraPrimary.copy(alpha = if (palette.isDark) 0.24f else 0.16f),
-                        Color.Transparent
-                    ),
-                    center = Offset(cx1, cy1),
-                    radius = w * 0.82f
-                ),
-                radius = w * 0.82f,
-                center = Offset(cx1, cy1)
-            )
-
-            val cx2 = w * (0.2f - 0.08f * sin(drift))
-            val cy2 = h * (0.72f + 0.05f * cos(drift))
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        auraSecondary.copy(alpha = if (palette.isDark) 0.18f else 0.12f),
-                        Color.Transparent
-                    ),
-                    center = Offset(cx2, cy2),
-                    radius = w * 0.72f
-                ),
-                radius = w * 0.72f,
-                center = Offset(cx2, cy2)
-            )
-        }
-
+                }
+            }
+    ) {
         CompositionLocalProvider(LocalContentColor provides palette.primaryText) {
             content()
         }
     }
 }
 
+/**
+ * Tactile Minimal Architectural Surface Card:
+ * Matte obsidian/chalk surface, crisp 1dp hairline border, optional razor-thin accent rule.
+ * Uses drawWithCache for zero per-frame allocations at 120fps.
+ */
 @Composable
 fun LiquidGlassCard(
     modifier: Modifier = Modifier,
-    cornerRadius: Dp = 24.dp,
+    cornerRadius: Dp = 18.dp,
     accentBorder: Color? = null,
-    contentPadding: Dp = 18.dp,
+    contentPadding: Dp = 16.dp,
     onClick: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val palette = LocalLiquidGlass.current
-    val shape = RoundedCornerShape(cornerRadius)
-
-    val surfaceBrush = Brush.verticalGradient(
-        colors = listOf(palette.glassTop, palette.glassBottom)
-    )
-    val rimBrush = Brush.linearGradient(
-        colors = listOf(
-            accentBorder?.copy(alpha = 0.80f) ?: palette.rimHighlight,
-            if (palette.isDark) Color(0x24FFFFFF) else Color(0x88FFFFFF),
-            accentBorder?.copy(alpha = 0.35f) ?: palette.rimSecondary
-        )
-    )
+    val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
+    val borderColor = accentBorder?.copy(alpha = if (palette.isDark) 0.55f else 0.45f) ?: palette.hairline
 
     val clickableModifier = if (onClick != null) {
         Modifier.clickable(
             interactionSource = remember { MutableInteractionSource() },
-            indication = ripple(bounded = true, color = accentBorder ?: palette.cyan),
+            indication = ripple(bounded = true, color = accentBorder ?: palette.primaryText),
             onClick = onClick
         )
     } else {
@@ -251,34 +160,21 @@ fun LiquidGlassCard(
     Column(
         modifier = modifier
             .clip(shape)
-            .background(surfaceBrush)
-            .drawBehind {
-                // Hydrated top specular glass reflection sheen (Apple VisionOS refractive edge)
-                val sheenHeight = (size.height * 0.34f).coerceAtMost(72.dp.toPx())
-                drawRoundRect(
-                    brush = Brush.verticalGradient(
-                        colors = listOf(palette.specularTop, Color.Transparent),
-                        startY = 0f,
-                        endY = sheenHeight
-                    ),
-                    size = Size(size.width, sheenHeight),
-                    cornerRadius = CornerRadius(cornerRadius.toPx(), cornerRadius.toPx())
-                )
-                // Optional subtle inner accent tint along the top rim
-                if (accentBorder != null) {
-                    drawRect(
-                        brush = Brush.verticalGradient(
-                            colors = listOf(
-                                accentBorder.copy(alpha = if (palette.isDark) 0.14f else 0.10f),
-                                Color.Transparent
-                            ),
-                            startY = 0f,
-                            endY = sheenHeight * 1.4f
+            .background(palette.glassTop)
+            .drawWithCache {
+                val barHeightPx = 2.dp.toPx()
+                val insetPx = 18.dp.toPx()
+                onDrawBehind {
+                    if (accentBorder != null && size.width > insetPx * 2f) {
+                        drawRect(
+                            color = accentBorder.copy(alpha = if (palette.isDark) 0.85f else 0.78f),
+                            topLeft = Offset(insetPx, 0f),
+                            size = Size(size.width - insetPx * 2f, barHeightPx)
                         )
-                    )
+                    }
                 }
             }
-            .border(width = 1.dp, brush = rimBrush, shape = shape)
+            .border(width = 1.dp, color = borderColor, shape = shape)
             .then(clickableModifier)
             .padding(contentPadding)
     ) {
@@ -288,66 +184,61 @@ fun LiquidGlassCard(
     }
 }
 
+/**
+ * Tactile Minimal Hardware Dial (replaces legacy glossy 2000s sphere):
+ * Precision dot-matrix perimeter ring + matte mechanical power button with crisp status LED.
+ * Zero infinite animations -> zero GPU overhead when resting.
+ */
 @Composable
 fun LiquidStatusOrb(
     mode: OrbMode,
-    size: Dp = 152.dp,
+    size: Dp = 128.dp,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val coreStart by animateColorAsState(
-        targetValue = when (mode) {
-            OrbMode.IDLE -> Color(0xFF6366F1)
-            OrbMode.LOCAL_ACTIVE -> LiquidCyan
-            OrbMode.TUNNEL_LIVE -> LiquidMint
-            OrbMode.AGENT_ACTIVE -> LiquidAmber
-        },
-        animationSpec = spring(dampingRatio = 0.75f, stiffness = 350f),
-        label = "orbCoreStart"
-    )
-    val coreEnd by animateColorAsState(
-        targetValue = when (mode) {
-            OrbMode.IDLE -> Color(0xFF1E293B)
-            OrbMode.LOCAL_ACTIVE -> Color(0xFF1D4ED8)
-            OrbMode.TUNNEL_LIVE -> Color(0xFF047857)
-            OrbMode.AGENT_ACTIVE -> Color(0xFFE11D48)
-        },
-        animationSpec = spring(dampingRatio = 0.75f, stiffness = 350f),
-        label = "orbCoreEnd"
-    )
-    val scaleTarget = when (mode) {
-        OrbMode.IDLE -> 0.95f
-        OrbMode.LOCAL_ACTIVE -> 1.01f
-        OrbMode.TUNNEL_LIVE -> 1.04f
-        OrbMode.AGENT_ACTIVE -> 1.07f
-    }
-    val springScale by animateFloatAsState(
-        targetValue = scaleTarget,
-        animationSpec = spring(dampingRatio = 0.75f, stiffness = 350f),
-        label = "orbSpringScale"
-    )
+    val palette = LocalLiquidGlass.current
+    val haptics = LocalHapticFeedback.current
+    val isLive = mode != OrbMode.IDLE
 
-    val infinite = rememberInfiniteTransition(label = "orbPulse")
-    val breath by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(
-                durationMillis = if (mode == OrbMode.AGENT_ACTIVE) 950 else 2_400,
-                easing = FastOutSlowInEasing
-            ),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "orbBreath"
+    val ringLedColor by animateColorAsState(
+        targetValue = when (mode) {
+            OrbMode.IDLE -> palette.hairline
+            OrbMode.LOCAL_ACTIVE -> palette.emerald
+            OrbMode.TUNNEL_LIVE -> palette.emerald
+            OrbMode.AGENT_ACTIVE -> palette.signalRed
+        },
+        animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
+        label = "dialLed"
     )
-    val orbitAngle by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 7_500, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "orbitAngle"
+    val coreFill by animateColorAsState(
+        targetValue = when (mode) {
+            OrbMode.IDLE -> palette.surfaceElevated
+            OrbMode.LOCAL_ACTIVE -> palette.invertedSurface
+            OrbMode.TUNNEL_LIVE -> palette.invertedSurface
+            OrbMode.AGENT_ACTIVE -> palette.signalRed
+        },
+        animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
+        label = "dialCoreFill"
+    )
+    val iconTint by animateColorAsState(
+        targetValue = when (mode) {
+            OrbMode.IDLE -> palette.mutedText
+            OrbMode.LOCAL_ACTIVE -> palette.invertedText
+            OrbMode.TUNNEL_LIVE -> palette.invertedText
+            OrbMode.AGENT_ACTIVE -> Color.White
+        },
+        animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
+        label = "dialIconTint"
+    )
+    val activeArcFraction by animateFloatAsState(
+        targetValue = when (mode) {
+            OrbMode.IDLE -> 0.18f
+            OrbMode.LOCAL_ACTIVE -> 0.72f
+            OrbMode.TUNNEL_LIVE -> 1.0f
+            OrbMode.AGENT_ACTIVE -> 1.0f
+        },
+        animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessLow),
+        label = "dialDots"
     )
 
     val centerIcon = when (mode) {
@@ -363,129 +254,69 @@ fun LiquidStatusOrb(
             .clip(CircleShape)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
-                indication = ripple(bounded = false, radius = size / 2, color = coreStart),
-                onClick = onClick
+                indication = ripple(bounded = false, radius = size / 2, color = ringLedColor),
+                onClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onClick()
+                }
             )
             .testTag("liquid_status_orb"),
         contentAlignment = Alignment.Center
     ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val center = Offset(this.size.width / 2f, this.size.height / 2f)
-            val baseRadius = (this.size.minDimension / 2f) * 0.66f * springScale
-            val pulseRadius = baseRadius * (1.0f + 0.045f * breath)
+        val inactiveDotColor = palette.hairline
+        val strokeColor = if (isLive) ringLedColor.copy(alpha = 0.65f) else palette.hairline
 
-            // Outer translucent glowing caustic aura
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        coreStart.copy(alpha = 0.45f + 0.16f * breath),
-                        coreEnd.copy(alpha = 0.14f),
-                        Color.Transparent
-                    ),
-                    center = center,
-                    radius = this.size.minDimension / 2f
-                ),
-                radius = this.size.minDimension / 2f,
-                center = center
-            )
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .drawWithCache {
+                    val dotCount = 24
+                    val center = Offset(this.size.width / 2f, this.size.height / 2f)
+                    val outerRadius = this.size.minDimension / 2f - 5.dp.toPx()
+                    val dotRadius = 1.9.dp.toPx()
+                    val innerDiscRadius = this.size.minDimension * 0.34f
+                    val ringRadius = innerDiscRadius + 5.dp.toPx()
+                    val dotOffsets = Array(dotCount) { i ->
+                        val angleRad = (-90.0 + (360.0 / dotCount) * i) * (PI / 180.0)
+                        Offset(
+                            x = center.x + (outerRadius * cos(angleRad)).toFloat(),
+                            y = center.y + (outerRadius * sin(angleRad)).toFloat()
+                        )
+                    }
+                    onDrawBehind {
+                        val litDots = (dotCount * activeArcFraction).toInt().coerceIn(0, dotCount)
+                        for (i in 0 until dotCount) {
+                            drawCircle(
+                                color = if (i < litDots && isLive) ringLedColor else inactiveDotColor,
+                                radius = dotRadius,
+                                center = dotOffsets[i]
+                            )
+                        }
+                        drawCircle(
+                            color = strokeColor,
+                            radius = ringRadius,
+                            center = center,
+                            style = Stroke(width = 1.dp.toPx())
+                        )
+                        drawCircle(
+                            color = coreFill,
+                            radius = innerDiscRadius,
+                            center = center
+                        )
+                    }
+                }
+        )
 
-            // Outer frosted orbital ring track
-            val ringRadius = pulseRadius * 1.18f
-            drawCircle(
-                color = Color.White.copy(alpha = 0.16f),
-                radius = ringRadius,
-                center = center,
-                style = Stroke(width = 1.dp.toPx())
-            )
-
-            // Rotating luminous orbital arc
-            drawArc(
-                brush = Brush.sweepGradient(
-                    colors = listOf(
-                        Color.Transparent,
-                        coreStart.copy(alpha = 0.85f),
-                        Color.White.copy(alpha = 0.95f),
-                        coreStart.copy(alpha = 0.50f),
-                        Color.Transparent
-                    ),
-                    center = center
-                ),
-                startAngle = orbitAngle,
-                sweepAngle = 210f,
-                useCenter = false,
-                topLeft = Offset(center.x - ringRadius, center.y - ringRadius),
-                size = Size(ringRadius * 2, ringRadius * 2),
-                style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round)
-            )
-
-            // Deep jewel crystal sphere body
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        Color.White.copy(alpha = 0.70f),
-                        coreStart,
-                        coreEnd
-                    ),
-                    center = Offset(center.x - pulseRadius * 0.28f, center.y - pulseRadius * 0.30f),
-                    radius = pulseRadius * 1.38f
-                ),
-                radius = pulseRadius,
-                center = center
-            )
-
-            // Bottom internal caustic bounce glow
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        coreStart.copy(alpha = 0.72f),
-                        Color.Transparent
-                    ),
-                    center = Offset(center.x + pulseRadius * 0.22f, center.y + pulseRadius * 0.36f),
-                    radius = pulseRadius * 0.55f
-                ),
-                radius = pulseRadius * 0.55f,
-                center = Offset(center.x + pulseRadius * 0.22f, center.y + pulseRadius * 0.36f)
-            )
-
-            // Glossy top-left specular crescent highlight
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        Color.White.copy(alpha = 0.78f),
-                        Color.White.copy(alpha = 0.0f)
-                    ),
-                    center = Offset(center.x - pulseRadius * 0.30f, center.y - pulseRadius * 0.34f),
-                    radius = pulseRadius * 0.44f
-                ),
-                radius = pulseRadius * 0.44f,
-                center = Offset(center.x - pulseRadius * 0.30f, center.y - pulseRadius * 0.34f)
-            )
-
-            // Crisp specular glass rim
-            drawCircle(
-                brush = Brush.linearGradient(
-                    colors = listOf(
-                        Color.White.copy(alpha = 0.90f),
-                        Color.White.copy(alpha = 0.16f),
-                        coreStart.copy(alpha = 0.70f)
-                    )
-                ),
-                radius = pulseRadius,
-                center = center,
-                style = Stroke(width = 1.8.dp.toPx())
-            )
-        }
-
-        // Crisp luminous icon centered inside the glass orb
         Icon(
             imageVector = centerIcon,
             contentDescription = "Toggle MCP Server",
-            tint = Color.White,
-            modifier = Modifier.size(34.dp)
+            tint = iconTint,
+            modifier = Modifier.size(30.dp)
         )
     }
 }
 
+@Immutable
 data class NavTabItem(
     val route: String,
     val label: String,
@@ -493,6 +324,10 @@ data class NavTabItem(
     val badgeCount: Int = 0
 )
 
+/**
+ * Tactile Minimal Floating Hardware Dock:
+ * High-contrast monochrome inverted active pill, 1dp hairline border, JetBrains Mono labels.
+ */
 @Composable
 fun LiquidGlassBottomPillBar(
     tabs: List<NavTabItem>,
@@ -501,52 +336,36 @@ fun LiquidGlassBottomPillBar(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLiquidGlass.current
-    val shape = RoundedCornerShape(28.dp)
+    val outerShape = remember { RoundedCornerShape(24.dp) }
+    val tabShape = remember { RoundedCornerShape(18.dp) }
 
     Box(
         modifier = modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(shape)
+                .clip(outerShape)
                 .background(palette.pillBackground)
-                .border(
-                    width = 1.dp,
-                    brush = Brush.linearGradient(
-                        listOf(palette.rimHighlight, palette.rimSecondary)
-                    ),
-                    shape = shape
-                )
-                .padding(horizontal = 6.dp, vertical = 6.dp),
+                .border(width = 1.dp, color = palette.hairline, shape = outerShape)
+                .padding(horizontal = 5.dp, vertical = 5.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             tabs.forEach { tab ->
                 val selected = tab.route == selectedRoute
                 val activeBg by animateColorAsState(
-                    targetValue = if (selected) {
-                        palette.cyan.copy(alpha = if (palette.isDark) 0.24f else 0.16f)
-                    } else {
-                        Color.Transparent
-                    },
-                    animationSpec = spring(dampingRatio = 0.75f, stiffness = Spring.StiffnessMedium),
+                    targetValue = if (selected) palette.invertedSurface else Color.Transparent,
+                    animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMedium),
                     label = "tabBg"
                 )
-                val activeBorder by animateColorAsState(
-                    targetValue = if (selected) {
-                        palette.cyan.copy(alpha = if (palette.isDark) 0.65f else 0.45f)
-                    } else {
-                        Color.Transparent
-                    },
-                    label = "tabBorder"
-                )
                 val tintColor by animateColorAsState(
-                    targetValue = if (selected) palette.cyan else palette.mutedText,
+                    targetValue = if (selected) palette.invertedText else palette.mutedText,
+                    animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMedium),
                     label = "tabTint"
                 )
 
@@ -554,12 +373,11 @@ fun LiquidGlassBottomPillBar(
                     modifier = Modifier
                         .weight(1f)
                         .minimumInteractiveComponentSize()
-                        .clip(RoundedCornerShape(22.dp))
+                        .clip(tabShape)
                         .background(activeBg)
-                        .border(1.dp, activeBorder, RoundedCornerShape(22.dp))
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
-                            indication = ripple(bounded = true, color = palette.cyan),
+                            indication = ripple(bounded = true, color = palette.primaryText),
                             onClick = { onSelect(tab.route) }
                         )
                         .padding(vertical = 8.dp, horizontal = 4.dp)
@@ -571,12 +389,15 @@ fun LiquidGlassBottomPillBar(
                         imageVector = tab.icon,
                         contentDescription = tab.label,
                         tint = tintColor,
-                        modifier = Modifier.size(21.dp)
+                        modifier = Modifier.size(19.dp)
                     )
                     Spacer(modifier = Modifier.height(3.dp))
                     Text(
-                        text = tab.label,
+                        text = tab.label.uppercase(),
                         style = MaterialTheme.typography.labelMedium.copy(
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 9.5.sp,
+                            letterSpacing = 0.6.sp,
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
                         ),
                         color = tintColor,
@@ -596,25 +417,31 @@ fun StatusBadgePill(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLiquidGlass.current
+    val shape = remember { RoundedCornerShape(8.dp) }
     Row(
         modifier = modifier
-            .clip(RoundedCornerShape(50))
-            .background(color.copy(alpha = if (palette.isDark) 0.22f else 0.14f))
-            .border(1.dp, color.copy(alpha = if (palette.isDark) 0.58f else 0.45f), RoundedCornerShape(50))
-            .padding(horizontal = 10.dp, vertical = 5.dp),
+            .clip(shape)
+            .background(palette.surfaceElevated)
+            .border(1.dp, color.copy(alpha = if (palette.isDark) 0.45f else 0.40f), shape)
+            .padding(horizontal = 9.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
             modifier = Modifier
-                .size(7.dp)
+                .size(6.dp)
                 .clip(CircleShape)
                 .background(color)
         )
         Spacer(modifier = Modifier.width(6.dp))
         Text(
-            text = text,
-            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-            color = color,
+            text = text.uppercase(),
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 10.sp,
+                letterSpacing = 0.7.sp,
+                fontWeight = FontWeight.Bold
+            ),
+            color = palette.primaryText,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
@@ -637,12 +464,17 @@ fun LiquidSectionHeader(
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = title,
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                text = title.uppercase(),
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 11.sp,
+                    letterSpacing = 1.2.sp,
+                    fontWeight = FontWeight.Bold
+                ),
                 color = palette.primaryText
             )
             if (!subtitle.isNullOrBlank()) {
-                Spacer(modifier = Modifier.height(2.dp))
+                Spacer(modifier = Modifier.height(3.dp))
                 Text(
                     text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
@@ -655,15 +487,101 @@ fun LiquidSectionHeader(
 }
 
 @Composable
-fun liquidSwitchColors(accent: Color = LocalLiquidGlass.current.cyan): SwitchColors {
+fun TactileMetricCell(
+    value: String,
+    label: String,
+    valueColor: Color = LocalLiquidGlass.current.primaryText,
+    modifier: Modifier = Modifier
+) {
     val palette = LocalLiquidGlass.current
+    val shape = remember { RoundedCornerShape(14.dp) }
+    Column(
+        modifier = modifier
+            .clip(shape)
+            .background(palette.surfaceElevated)
+            .border(1.dp, palette.hairline, shape)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        horizontalAlignment = Alignment.Start
+    ) {
+        Text(
+            text = value,
+            style = MaterialTheme.typography.titleLarge.copy(
+                fontFamily = DotoDisplayFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 22.sp,
+                lineHeight = 24.sp
+            ),
+            color = valueColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Spacer(modifier = Modifier.height(3.dp))
+        Text(
+            text = label.uppercase(),
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 9.5.sp,
+                letterSpacing = 0.8.sp
+            ),
+            color = palette.mutedText,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+/**
+ * Razor-sharp QR code renderer using a pure white quiet-zone container and single-pass Canvas drawing.
+ */
+@Composable
+fun QrCodeCanvas(
+    matrix: QrMatrix,
+    modifier: Modifier = Modifier
+) {
+    val shape = remember { RoundedCornerShape(16.dp) }
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(Color.White)
+            .border(1.dp, LocalLiquidGlass.current.hairline, shape)
+            .padding(14.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f)
+        ) {
+            if (matrix.size <= 0) return@Canvas
+            val cellSize = size.minDimension / matrix.size.toFloat()
+            val offsetX = (size.width - cellSize * matrix.size) / 2f
+            val offsetY = (size.height - cellSize * matrix.size) / 2f
+            for (y in 0 until matrix.size) {
+                for (x in 0 until matrix.size) {
+                    if (matrix[x, y]) {
+                        drawRect(
+                            color = Color.Black,
+                            topLeft = Offset(offsetX + x * cellSize, offsetY + y * cellSize),
+                            size = Size(cellSize + 0.4f, cellSize + 0.4f)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun liquidSwitchColors(accent: Color = LocalLiquidGlass.current.signalRed): SwitchColors {
+    val palette = LocalLiquidGlass.current
+    val checkedThumb = if (accent.luminance() > 0.55f) Color(0xFF09090B) else Color.White
     return SwitchDefaults.colors(
-        checkedThumbColor = Color.White,
+        checkedThumbColor = checkedThumb,
         checkedTrackColor = accent,
         checkedBorderColor = accent,
-        uncheckedThumbColor = if (palette.isDark) Color(0xFFCBD5E1) else Color(0xFF64748B),
-        uncheckedTrackColor = if (palette.isDark) Color(0xFF1E293B) else Color(0xFFE2E8F0),
-        uncheckedBorderColor = if (palette.isDark) Color(0xFF475569) else Color(0xFF94A3B8)
+        uncheckedThumbColor = if (palette.isDark) Color(0xFF8E8E98) else Color(0xFF71717A),
+        uncheckedTrackColor = if (palette.isDark) Color(0xFF18181D) else Color(0xFFE4E4DD),
+        uncheckedBorderColor = palette.hairline
     )
 }
 
@@ -675,14 +593,14 @@ fun liquidTextFieldColors(): TextFieldColors {
         unfocusedTextColor = palette.primaryText,
         focusedContainerColor = palette.inputSurface,
         unfocusedContainerColor = palette.inputSurface,
-        focusedBorderColor = palette.cyan,
-        unfocusedBorderColor = palette.divider,
-        focusedLabelColor = palette.cyan,
+        focusedBorderColor = palette.primaryText,
+        unfocusedBorderColor = palette.hairline,
+        focusedLabelColor = palette.primaryText,
         unfocusedLabelColor = palette.mutedText,
-        focusedPlaceholderColor = palette.mutedText.copy(alpha = 0.7f),
-        unfocusedPlaceholderColor = palette.mutedText.copy(alpha = 0.7f),
-        focusedLeadingIconColor = palette.cyan,
+        focusedPlaceholderColor = palette.mutedText.copy(alpha = 0.65f),
+        unfocusedPlaceholderColor = palette.mutedText.copy(alpha = 0.65f),
+        focusedLeadingIconColor = palette.primaryText,
         unfocusedLeadingIconColor = palette.mutedText,
-        cursorColor = palette.cyan
+        cursorColor = palette.signalRed
     )
 }

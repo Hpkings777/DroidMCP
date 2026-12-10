@@ -8,6 +8,7 @@ import android.net.NetworkRequest
 import android.util.Log
 import com.droidmcp.agent.domain.TunnelProviderType
 import com.droidmcp.agent.domain.TunnelState
+import com.droidmcp.agent.mcp.McpSecurityValidator
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -18,35 +19,52 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
+import java.io.File
 import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
  * Coordinates all outbound [TunnelProvider] implementations behind a single [TunnelState] flow,
- * managing provider switching and Android network reconnect events cleanly.
+ * managing provider switching, Android network reconnect events, persistent app-scoped SSH keys,
+ * and public-tunnel Bearer authentication guardrails.
  */
 @Singleton
 class TunnelManager @Inject constructor(
     @ApplicationContext private val context: Context,
     private val ngrokProvider: NgrokTunnelManager,
+    private val cloudflareProvider: CloudflareTunnelProvider,
     private val localhostOnlyProvider: LocalhostOnlyTunnelProvider,
     okHttpClient: OkHttpClient
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    private val sshIdentityStore = SshIdentityStore {
+        File(context.noBackupFilesDir, "droidmcp_ssh")
+    }
+    private val sshTransport = JschSshTransport(identityStore = sshIdentityStore)
+
+    private val pinggyProvider = SshTunnelProvider(
+        spec = SshTunnelProvider.PINGGY_SPEC,
+        okHttpClient = okHttpClient,
+        transport = sshTransport
+    )
     private val localhostRunProvider = SshTunnelProvider(
         spec = SshTunnelProvider.LOCALHOST_RUN_SPEC,
-        okHttpClient = okHttpClient
+        okHttpClient = okHttpClient,
+        transport = sshTransport
     )
     private val serveoProvider = SshTunnelProvider(
         spec = SshTunnelProvider.SERVEO_SPEC,
-        okHttpClient = okHttpClient
+        okHttpClient = okHttpClient,
+        transport = sshTransport
     )
 
     private val providers: Map<TunnelProviderType, TunnelProvider> = mapOf(
         TunnelProviderType.NGROK to ngrokProvider,
+        TunnelProviderType.SSH_PINGGY to pinggyProvider,
         TunnelProviderType.SSH_LOCALHOST_RUN to localhostRunProvider,
         TunnelProviderType.SSH_SERVEO to serveoProvider,
+        TunnelProviderType.CLOUDFLARE to cloudflareProvider,
         TunnelProviderType.LOCALHOST_ONLY to localhostOnlyProvider
     )
 
@@ -72,6 +90,7 @@ class TunnelManager @Inject constructor(
             Log.i(TAG, "Network available; nudging active tunnel provider ${_activeProviderType.value}")
             when (val current = providers[_activeProviderType.value]) {
                 is NgrokTunnelManager -> current.reconnectIfNeeded()
+                is CloudflareTunnelProvider -> current.reconnectIfNeeded()
                 is SshTunnelProvider -> current.reconnectIfNeeded()
                 else -> Unit
             }
@@ -84,6 +103,8 @@ class TunnelManager @Inject constructor(
 
     fun isNgrokBinaryAvailable(): Boolean = ngrokProvider.isBinaryAvailable()
 
+    fun isCloudflareBinaryAvailable(): Boolean = cloudflareProvider.isBinaryAvailable()
+
     fun isProviderAvailable(type: TunnelProviderType): Boolean =
         providers[type]?.isAvailable() ?: false
 
@@ -91,7 +112,8 @@ class TunnelManager @Inject constructor(
         providerType: TunnelProviderType,
         port: Int,
         authToken: String = "",
-        customDomain: String = ""
+        customDomain: String = "",
+        mcpBearerToken: String = ""
     ) {
         if (_activeProviderType.value != providerType) {
             providers[_activeProviderType.value]?.stop()
@@ -106,13 +128,23 @@ class TunnelManager @Inject constructor(
             return
         }
 
+        // Public Tunnel Security Guardrail: refuse to expose MCP publicly without strong Bearer auth
+        val authError = McpSecurityValidator.validatePublicTunnelAuth(mcpBearerToken)
+        if (authError != null) {
+            desiredRunning = false
+            providers[providerType]?.stop()
+            _state.value = TunnelState.Error(authError)
+            return
+        }
+
         desiredRunning = true
         registerNetworkCallbackIfNeeded()
         providers[providerType]?.start(
             TunnelLaunchConfig(
                 localPort = port,
                 authToken = authToken,
-                customDomain = customDomain
+                customDomain = customDomain,
+                mcpBearerToken = mcpBearerToken
             )
         )
     }

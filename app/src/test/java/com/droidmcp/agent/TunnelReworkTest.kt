@@ -329,4 +329,416 @@ class TunnelReworkTest {
         local.stop()
         assertEquals(TunnelState.Disconnected, local.state.value)
     }
+
+    @Test
+    fun jschSshTransportOpensAndConnectsChannelBeforePortForwardingWithKeepAliveStdin() {
+        val events = mutableListOf<String>()
+        val attemptedPorts = mutableListOf<Int>()
+        val keepAliveAttached = AtomicBoolean(false)
+
+        val transport = com.droidmcp.agent.tunnel.JschSshTransport(
+            connectTimeoutMs = 5_000,
+            serverAliveIntervalMs = 10_000,
+            identityStore = null,
+            sessionConnector = { _, port, _ ->
+                attemptedPorts.add(port)
+                events.add("session.connect:$port")
+                object : com.droidmcp.agent.tunnel.SshSessionAdapter {
+                    override val isConnected: Boolean = true
+                    override fun openChannel(type: String): com.droidmcp.agent.tunnel.SshChannelAdapter {
+                        events.add("channel.open:$type")
+                        return object : com.droidmcp.agent.tunnel.SshChannelAdapter {
+                            override val inputStream: InputStream = ByteArrayInputStream(ByteArray(0))
+                            override val extInputStream: InputStream = ByteArrayInputStream(ByteArray(0))
+                            override val isConnected: Boolean = true
+                            override val isClosed: Boolean = false
+                            override fun setCommand(command: String) {
+                                events.add("channel.cmd:$command")
+                            }
+                            override fun setPty(enable: Boolean) {
+                                events.add("channel.pty:$enable")
+                            }
+                            override fun setKeepAliveInputStream(inputStream: InputStream) {
+                                keepAliveAttached.set(true)
+                                events.add("channel.keepAliveStdin")
+                            }
+                            override fun connect(timeoutMs: Int) {
+                                events.add("channel.connect")
+                            }
+                            override fun disconnect() {
+                                events.add("channel.disconnect")
+                            }
+                        }
+                    }
+
+                    override fun setPortForwardingR(bindAddress: String, rport: Int, host: String, lport: Int) {
+                        events.add("session.forwardR:$rport->$lport")
+                    }
+
+                    override fun setPortForwardingR(rport: Int, host: String, lport: Int) {
+                        events.add("session.forwardR:$rport->$lport")
+                    }
+
+                    override fun disconnect() {
+                        events.add("session.disconnect")
+                    }
+                }
+            }
+        )
+
+        // SERVEO_SPEC defaults to port 443 with port 22 fallback
+        assertEquals(443, SshTunnelProvider.SERVEO_SPEC.port)
+        assertEquals(listOf(443, 22), SshTunnelProvider.SERVEO_SPEC.candidatePorts())
+
+        val handle = transport.openSession(SshTunnelProvider.SERVEO_SPEC, 8765)
+        try {
+            assertEquals(listOf(443), attemptedPorts)
+            assertTrue("ChannelShell must attach non-closing keep-alive stdin", keepAliveAttached.get())
+            val channelConnectIdx = events.indexOf("channel.connect")
+            val forwardIdx = events.indexOf("session.forwardR:80->8765")
+            assertTrue("channel.connect must occur BEFORE setPortForwardingR", channelConnectIdx in 0 until forwardIdx)
+        } finally {
+            handle.close()
+        }
+    }
+
+    @Test
+    fun jschSshTransportFallsBackToPort22AndExecToShellAndPty() {
+        val attemptedPorts = mutableListOf<Int>()
+        val channelAttempts = mutableListOf<String>()
+
+        val transport = com.droidmcp.agent.tunnel.JschSshTransport(
+            connectTimeoutMs = 5_000,
+            serverAliveIntervalMs = 10_000,
+            identityStore = null,
+            sessionConnector = { _, port, _ ->
+                attemptedPorts.add(port)
+                if (port == 443) {
+                    throw java.io.IOException("Simulated carrier block on 443")
+                }
+                object : com.droidmcp.agent.tunnel.SshSessionAdapter {
+                    override val isConnected: Boolean = true
+                    override fun openChannel(type: String): com.droidmcp.agent.tunnel.SshChannelAdapter {
+                        var ptyFlag = false
+                        return object : com.droidmcp.agent.tunnel.SshChannelAdapter {
+                            override val inputStream: InputStream = ByteArrayInputStream(ByteArray(0))
+                            override val extInputStream: InputStream = ByteArrayInputStream(ByteArray(0))
+                            override val isConnected: Boolean = true
+                            override val isClosed: Boolean = false
+                            override fun setCommand(command: String) = Unit
+                            override fun setPty(enable: Boolean) {
+                                ptyFlag = enable
+                            }
+                            override fun setKeepAliveInputStream(inputStream: InputStream) = Unit
+                            override fun connect(timeoutMs: Int) {
+                                channelAttempts.add("$type:pty=$ptyFlag")
+                                if (type == "exec" || !ptyFlag) {
+                                    throw IllegalStateException("Reject $type pty=$ptyFlag")
+                                }
+                            }
+                            override fun disconnect() = Unit
+                        }
+                    }
+
+                    override fun setPortForwardingR(bindAddress: String, rport: Int, host: String, lport: Int) = Unit
+                    override fun setPortForwardingR(rport: Int, host: String, lport: Int) = Unit
+                    override fun disconnect() = Unit
+                }
+            }
+        )
+
+        val fallbackSpec = SshTunnelProvider.LOCALHOST_RUN_SPEC.copy(
+            port = 443,
+            fallbackPorts = listOf(22)
+        )
+        val handle = transport.openSession(fallbackSpec, 8765)
+        try {
+            assertEquals(listOf(443, 22), attemptedPorts)
+            assertEquals(
+                listOf("exec:pty=false", "exec:pty=true", "shell:pty=false", "shell:pty=true"),
+                channelAttempts
+            )
+        } finally {
+            handle.close()
+        }
+    }
+
+    @Test
+    fun sshTunnelProviderCapturesStderrUrlsAndSurfacesStderrErrors() = runBlocking {
+        val attempts = AtomicInteger(0)
+        var stderrWriter: PipedOutputStream? = null
+
+        val provider = SshTunnelProvider(
+            spec = SshTunnelProvider.PINGGY_SPEC,
+            okHttpClient = OkHttpClient(),
+            transport = { _, _ ->
+                val n = attempts.incrementAndGet()
+                if (n == 1) {
+                    // Attempt 1: stderr emits rate-limit error and closes without URL -> surfaced in TunnelState.Error
+                    object : SshTunnelSessionHandle {
+                        override val stdout: InputStream = ByteArrayInputStream(ByteArray(0))
+                        override val stderr: InputStream = ByteArrayInputStream(
+                            "Rate limit exceeded for anonymous session\n".toByteArray()
+                        )
+                        override fun isConnected(): Boolean = false
+                        override fun close() = Unit
+                    }
+                } else {
+                    // Attempt 2: URL arrives on stderr -> transitions cleanly to Online
+                    val stdoutPipeIn = PipedInputStream()
+                    val stdoutPipeOut = PipedOutputStream(stdoutPipeIn)
+                    val errPipeIn = PipedInputStream()
+                    val errPipeOut = PipedOutputStream(errPipeIn)
+                    stderrWriter = errPipeOut
+                    errPipeOut.write("https://rnxyz-1-2.a.free.pinggy.link\n".toByteArray())
+                    errPipeOut.flush()
+                    object : SshTunnelSessionHandle {
+                        override val stdout: InputStream = stdoutPipeIn
+                        override val stderr: InputStream = errPipeIn
+                        override fun isConnected(): Boolean = true
+                        override fun close() {
+                            runCatching { stdoutPipeOut.close() }
+                            runCatching { stdoutPipeIn.close() }
+                            runCatching { errPipeOut.close() }
+                            runCatching { errPipeIn.close() }
+                        }
+                    }
+                }
+            },
+            ioDispatcher = Dispatchers.IO,
+            initialBackoffMs = 40L,
+            maxBackoffMs = 160L,
+            latencyProbeIntervalMs = 60_000L
+        )
+
+        try {
+            provider.start(TunnelLaunchConfig(localPort = 8765))
+            val error = withTimeout(5_000L) {
+                provider.state.first { it is TunnelState.Error } as TunnelState.Error
+            }
+            assertTrue(
+                "Expected stderr diagnostic in error state, got: ${error.reason}",
+                error.reason.contains("Rate limit exceeded")
+            )
+
+            val online = withTimeout(5_000L) {
+                provider.state.first { it is TunnelState.Online } as TunnelState.Online
+            }
+            assertEquals("https://rnxyz-1-2.a.free.pinggy.link", online.publicUrl)
+        } finally {
+            runCatching { stderrWriter?.close() }
+            provider.stop()
+        }
+    }
+
+    @Test
+    fun sshIdentityStoreGeneratesAndPersistsAppScopedKeypair() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val keyDir = File(context.cacheDir, "ssh_key_test_${UUID.randomUUID()}")
+        try {
+            val store = com.droidmcp.agent.tunnel.SshIdentityStore { keyDir }
+            val key1 = store.getOrCreateKeyPair()
+            assertTrue("Expected SSH keypair to be generated", key1 != null)
+            assertEquals("ssh-ed25519", key1!!.algorithm)
+            assertTrue(key1.privateKeyBytes.isNotEmpty())
+            assertTrue(key1.publicKeyBytes.isNotEmpty())
+
+            // Verify JSch parses and loads the persisted OpenSSH Ed25519 private key cleanly
+            val verifyJsch = com.jcraft.jsch.JSch()
+            verifyJsch.addIdentity(key1.name, key1.privateKeyBytes, key1.publicKeyBytes, null)
+            assertEquals(1, verifyJsch.identityNames.size)
+
+            // Reloading returns the exact same persisted keypair
+            val key2 = store.getOrCreateKeyPair()
+            assertTrue(key2 != null)
+            assertEquals("ssh-ed25519", key2!!.algorithm)
+            assertTrue(key1.privateKeyBytes.contentEquals(key2.privateKeyBytes))
+            assertTrue(key1.publicKeyBytes.contentEquals(key2.publicKeyBytes))
+        } finally {
+            keyDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun pinggySpecAndParserSupportPort443AndPinggyUrls() {
+        assertEquals("a.pinggy.io", SshTunnelProvider.PINGGY_SPEC.host)
+        assertEquals(443, SshTunnelProvider.PINGGY_SPEC.port)
+        assertEquals(
+            "https://abcde-12-34.a.free.pinggy.link",
+            SshTunnelProvider.parseTunnelUrlFromLine("https://abcde-12-34.a.free.pinggy.link")
+        )
+        assertEquals(
+            "https://droid.a.pinggy.io",
+            SshTunnelProvider.parseTunnelUrlFromLine("Tunnel active: https://droid.a.pinggy.io/")
+        )
+        assertNull(SshTunnelProvider.parseTunnelUrlFromLine("Manage at https://dashboard.pinggy.io"))
+    }
+
+    @Test
+    fun cloudflareQuickAndNamedTunnelArgsEnvAndStateMachineWorkSecurely() = runBlocking {
+        val secretCfToken = "eyJhIjoiY2xvdWRmbGFyZV9zZWNyZXRfdG9rZW5fMTIzNDU2In0="
+
+        // 1. Quick Tunnel argv/env
+        val quickArgs = com.droidmcp.agent.tunnel.CloudflareTunnelProvider.buildCommandArgs(
+            binaryPath = "/data/app/lib/arm64/libcloudflared.so",
+            port = 8765,
+            namedTunnel = false
+        )
+        assertEquals(
+            listOf("/data/app/lib/arm64/libcloudflared.so", "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:8765"),
+            quickArgs
+        )
+
+        // 2. Named Tunnel argv/env — secret NEVER in argv, strictly in TUNNEL_TOKEN env
+        val namedArgs = com.droidmcp.agent.tunnel.CloudflareTunnelProvider.buildCommandArgs(
+            binaryPath = "/data/app/lib/arm64/libcloudflared.so",
+            port = 8765,
+            namedTunnel = true
+        )
+        assertFalse("Argv must never include --token flag", namedArgs.any { it.contains("token", ignoreCase = true) })
+        assertFalse("Argv must never leak secret token", namedArgs.any { it.contains(secretCfToken) })
+        val namedEnv = com.droidmcp.agent.tunnel.CloudflareTunnelProvider.buildEnvironment(
+            cacheDirPath = "/data/user/0/com.droidmcp.zfzckr/cache",
+            tunnelToken = secretCfToken
+        )
+        assertEquals(secretCfToken, namedEnv[com.droidmcp.agent.tunnel.CloudflareTunnelProvider.ENV_TUNNEL_TOKEN])
+
+        // 3. URL parsing for Quick Tunnel and Named Tunnel
+        assertEquals(
+            "https://gentle-river-42.trycloudflare.com",
+            com.droidmcp.agent.tunnel.CloudflareTunnelProvider.parseTunnelUrlFromLine(
+                "2026-12-10 INF |  https://gentle-river-42.trycloudflare.com  |"
+            )
+        )
+        assertEquals(
+            "https://mcp.example.com",
+            com.droidmcp.agent.tunnel.CloudflareTunnelProvider.parseTunnelUrlFromLine(
+                line = "2026-12-10 INF Registered tunnel connection connIndex=0",
+                configuredHostname = "https://mcp.example.com/",
+                isNamedTunnel = true
+            )
+        )
+
+        // 4. Full state machine smoke (Connecting -> Online Quick Tunnel -> Stop)
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val fakeBin = File(context.cacheDir, "fake_libcloudflared_${UUID.randomUUID()}.so").apply {
+            writeText("#!/bin/sh\n")
+            setExecutable(true)
+        }
+        val exitLatch = CountDownLatch(1)
+        val provider = com.droidmcp.agent.tunnel.CloudflareTunnelProvider(
+            binaryFileProvider = { fakeBin },
+            cacheDirProvider = { context.cacheDir },
+            processLauncher = { _, _ ->
+                val alive = AtomicBoolean(true)
+                val pipeIn = PipedInputStream()
+                val pipeOut = PipedOutputStream(pipeIn)
+                pipeOut.write("INF |  https://fast-droid-99.trycloudflare.com  |\n".toByteArray())
+                pipeOut.flush()
+                object : ManagedProcess {
+                    override val inputStream: InputStream = pipeIn
+                    override val isAlive: Boolean get() = alive.get()
+                    override fun waitFor(): Int {
+                        exitLatch.await(5, TimeUnit.SECONDS)
+                        alive.set(false)
+                        return 0
+                    }
+                    override fun destroy() {
+                        alive.set(false)
+                        runCatching { pipeOut.close() }
+                        runCatching { pipeIn.close() }
+                        exitLatch.countDown()
+                    }
+                }
+            },
+            okHttpClient = OkHttpClient(),
+            ioDispatcher = Dispatchers.IO,
+            initialBackoffMs = 40L,
+            maxBackoffMs = 160L,
+            latencyProbeIntervalMs = 60_000L
+        )
+        try {
+            provider.start(TunnelLaunchConfig(localPort = 8765))
+            val online = withTimeout(5_000L) {
+                provider.state.first { it is TunnelState.Online } as TunnelState.Online
+            }
+            assertEquals("https://fast-droid-99.trycloudflare.com", online.publicUrl)
+            provider.stop()
+            assertEquals(TunnelState.Disconnected, provider.state.value)
+        } finally {
+            provider.stop()
+            fakeBin.delete()
+        }
+    }
+
+    @Test
+    fun secureConfigStorePersistsPinggyAndCloudflareSettings() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefsFile = File(context.cacheDir, "test_cf_prefs_${UUID.randomUUID()}.preferences_pb")
+        try {
+            val job1 = SupervisorJob()
+            val ds1 = PreferenceDataStoreFactory.create(scope = CoroutineScope(job1 + Dispatchers.IO)) { prefsFile }
+            val store1 = SecureConfigStore(context, ds1)
+            store1.updateTunnelProvider(TunnelProviderType.CLOUDFLARE)
+            store1.updateCloudflareSettings("cf_secret_token_999", "https://mcp.myhost.dev/")
+            val saved = store1.awaitLoadedConfig()
+            assertEquals(TunnelProviderType.CLOUDFLARE, saved.tunnelProvider)
+            assertEquals("cf_secret_token_999", saved.cloudflareTunnelToken)
+            assertEquals("mcp.myhost.dev", saved.cloudflareHostname)
+            store1.close()
+            job1.cancel()
+            job1.join()
+
+            val job2 = SupervisorJob()
+            val ds2 = PreferenceDataStoreFactory.create(scope = CoroutineScope(job2 + Dispatchers.IO)) { prefsFile }
+            val store2 = SecureConfigStore(context, ds2)
+            val reloaded = store2.awaitLoadedConfig()
+            assertEquals(TunnelProviderType.CLOUDFLARE, reloaded.tunnelProvider)
+            assertEquals("cf_secret_token_999", reloaded.cloudflareTunnelToken)
+            assertEquals("mcp.myhost.dev", reloaded.cloudflareHostname)
+
+            store2.updateTunnelProvider(TunnelProviderType.SSH_PINGGY)
+            assertEquals(TunnelProviderType.SSH_PINGGY, store2.awaitLoadedConfig().tunnelProvider)
+            store2.close()
+            job2.cancel()
+            job2.join()
+        } finally {
+            prefsFile.delete()
+        }
+    }
+
+    @Test
+    fun tailscaleCgnatIpDetectionAndPublicTunnelGuardrailWorkCorrectly() {
+        // RFC 6598 Tailscale CGNAT range: 100.64.0.0/10
+        assertTrue(com.droidmcp.agent.ui.DroidMcpViewModel.isTailscaleCgnatIp("100.64.0.1"))
+        assertTrue(com.droidmcp.agent.ui.DroidMcpViewModel.isTailscaleCgnatIp("100.100.42.7"))
+        assertTrue(com.droidmcp.agent.ui.DroidMcpViewModel.isTailscaleCgnatIp("100.127.255.254"))
+        assertFalse(com.droidmcp.agent.ui.DroidMcpViewModel.isTailscaleCgnatIp("100.63.255.254"))
+        assertFalse(com.droidmcp.agent.ui.DroidMcpViewModel.isTailscaleCgnatIp("100.128.0.1"))
+        assertFalse(com.droidmcp.agent.ui.DroidMcpViewModel.isTailscaleCgnatIp("192.168.1.42"))
+
+        // TunnelManager blocks starting any public tunnel when MCP Bearer token is missing/weak
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val okHttp = OkHttpClient()
+        val manager = com.droidmcp.agent.tunnel.TunnelManager(
+            context = context,
+            ngrokProvider = NgrokTunnelManager(context, okHttp),
+            cloudflareProvider = com.droidmcp.agent.tunnel.CloudflareTunnelProvider(context, okHttp),
+            localhostOnlyProvider = LocalhostOnlyTunnelProvider(),
+            okHttpClient = okHttp
+        )
+        manager.start(
+            providerType = TunnelProviderType.SSH_PINGGY,
+            port = 8765,
+            mcpBearerToken = ""
+        )
+        val blocked = manager.state.value as? TunnelState.Error
+        assertTrue("Public tunnel must be blocked when Bearer token is blank", blocked != null)
+        assertTrue(blocked!!.reason.contains("guardrail", ignoreCase = true))
+
+        // LOCALHOST_ONLY remains permitted even with empty token parameter
+        manager.start(providerType = TunnelProviderType.LOCALHOST_ONLY, port = 8765, mcpBearerToken = "")
+        assertEquals(TunnelState.Disconnected, manager.state.value)
+        manager.stop()
+    }
 }

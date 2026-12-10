@@ -183,4 +183,50 @@ class AgentPillUiTest {
 
         composeRule.onAllNodesWithTag("agent_pill_root").assertCountEquals(1)
     }
+
+    @Test
+    fun executingTickerReservesSlotImmediatelyAndFullLifecycleTransitionsCleanly() {
+        var pillState by mutableStateOf<AgentPillState>(AgentPillState.Idle)
+
+        composeRule.setContent {
+            DroidMcpTheme(darkTheme = true) {
+                AgentPill(
+                    state = pillState,
+                    tunnelState = TunnelState.Online("https://rnxyz.a.free.pinggy.link", 14L),
+                    tunnelProvider = TunnelProviderType.SSH_PINGGY,
+                    reducedMotionOverride = true
+                )
+            }
+        }
+
+        // Idle -> Executing (started just now, < 1s: elapsed ticker slot must already be reserved)
+        composeRule.runOnIdle {
+            pillState = AgentPillState.Executing(
+                toolName = "tap",
+                summary = "Agent tapping (300, 400)",
+                argsOneLiner = "x:300, y:400",
+                startedAtMs = System.currentTimeMillis()
+            )
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("agent_pill_executing").assertIsDisplayed()
+        composeRule.onAllNodesWithTag("agent_pill_elapsed_ticker").assertCountEquals(1)
+
+        // Executing -> AwaitingHitl -> Idle
+        composeRule.runOnIdle {
+            pillState = AgentPillState.AwaitingHitl(
+                request = HitlRequest("life-1", "tap", "Approve tap", """{"x":300,"y":400}""", 15),
+                onDecision = {}
+            )
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("agent_pill_hitl").assertIsDisplayed()
+        composeRule.onNodeWithTag("hitl_countdown_ring").assertIsDisplayed()
+
+        composeRule.runOnIdle {
+            pillState = AgentPillState.Idle
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("agent_pill_idle").assertIsDisplayed()
+    }
 }

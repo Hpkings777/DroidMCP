@@ -85,6 +85,7 @@ class SecureConfigStore internal constructor(
     private fun mapPreferences(prefs: Preferences, bearerOverride: String? = null): AgentConfig {
         val bearer = bearerOverride ?: decryptOrNull(prefs[KEY_BEARER_TOKEN_ENC], AAD_BEARER).orEmpty()
         val ngrokToken = decryptOrNull(prefs[KEY_NGROK_TOKEN_ENC], AAD_NGROK).orEmpty()
+        val cloudflareToken = decryptOrNull(prefs[KEY_CLOUDFLARE_TOKEN_ENC], AAD_CLOUDFLARE).orEmpty()
         val provider = prefs[KEY_TUNNEL_PROVIDER]
             ?.let { runCatching { TunnelProviderType.valueOf(it) }.getOrNull() }
             ?: TunnelProviderType.NGROK
@@ -95,6 +96,8 @@ class SecureConfigStore internal constructor(
             tunnelProvider = provider,
             ngrokAuthToken = ngrokToken,
             ngrokCustomDomain = prefs[KEY_NGROK_CUSTOM_DOMAIN].orEmpty(),
+            cloudflareTunnelToken = cloudflareToken,
+            cloudflareHostname = prefs[KEY_CLOUDFLARE_HOSTNAME].orEmpty(),
             ngrokAutoStart = prefs[KEY_NGROK_AUTO_START] ?: false,
             rateLimitRpm = sanitizeRateLimitRpm(prefs[KEY_RATE_LIMIT_RPM] ?: DEFAULT_RATE_LIMIT_RPM),
             wakeLockMode = prefs[KEY_WAKE_LOCK_MODE]
@@ -190,6 +193,25 @@ class SecureConfigStore internal constructor(
         }
     }
 
+    suspend fun updateCloudflareSettings(
+        tunnelToken: String,
+        hostname: String
+    ) {
+        val cleanToken = tunnelToken.trim()
+        val cleanHost = hostname.trim()
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .trimEnd('/')
+        dataStore.edit { prefs ->
+            if (cleanToken.isBlank()) {
+                prefs.remove(KEY_CLOUDFLARE_TOKEN_ENC)
+            } else {
+                prefs[KEY_CLOUDFLARE_TOKEN_ENC] = encrypt(cleanToken, AAD_CLOUDFLARE)
+            }
+            prefs[KEY_CLOUDFLARE_HOSTNAME] = cleanHost
+        }
+    }
+
     suspend fun updateWakeLockMode(mode: WakeLockMode) {
         dataStore.edit { prefs ->
             prefs[KEY_WAKE_LOCK_MODE] = mode.name
@@ -236,6 +258,7 @@ class SecureConfigStore internal constructor(
 
         private val AAD_BEARER = "droidmcp.bearer.v1".toByteArray(Charsets.UTF_8)
         private val AAD_NGROK = "droidmcp.ngrok.v1".toByteArray(Charsets.UTF_8)
+        private val AAD_CLOUDFLARE = "droidmcp.cloudflare.v1".toByteArray(Charsets.UTF_8)
 
         const val DEFAULT_PORT = 8765
         const val DEFAULT_HITL_TIMEOUT_SEC = 15
@@ -253,6 +276,8 @@ class SecureConfigStore internal constructor(
         private val KEY_TUNNEL_PROVIDER = stringPreferencesKey("tunnel_provider")
         private val KEY_NGROK_TOKEN_ENC = stringPreferencesKey("ngrok_auth_token_enc")
         private val KEY_NGROK_CUSTOM_DOMAIN = stringPreferencesKey("ngrok_custom_domain")
+        private val KEY_CLOUDFLARE_TOKEN_ENC = stringPreferencesKey("cloudflare_tunnel_token_enc")
+        private val KEY_CLOUDFLARE_HOSTNAME = stringPreferencesKey("cloudflare_hostname")
         private val KEY_NGROK_AUTO_START = booleanPreferencesKey("ngrok_auto_start")
         private val KEY_RATE_LIMIT_RPM = intPreferencesKey("rate_limit_rpm")
         private val KEY_WAKE_LOCK_MODE = stringPreferencesKey("wake_lock_mode")

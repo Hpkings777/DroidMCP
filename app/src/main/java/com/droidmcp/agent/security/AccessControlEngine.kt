@@ -10,15 +10,23 @@ import com.droidmcp.agent.domain.AgentPillState
 import com.droidmcp.agent.domain.ExecutionTier
 import com.droidmcp.agent.domain.HitlDecision
 import com.droidmcp.agent.domain.HitlRequest
+import com.droidmcp.agent.accessibility.McpContentItem
+import com.droidmcp.agent.domain.McpToolSpec
 import com.droidmcp.agent.mcp.McpToolCatalog
+import com.droidmcp.agent.mcp.McpTrafficBus
+import com.droidmcp.agent.mcp.TrafficStatus
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
@@ -83,9 +91,18 @@ class AccessControlEngine(
     private val hitlPrompter: HitlPrompter,
     private val toolExecutor: DeviceToolExecutor,
     private val activityBus: AgentActivityBus = AgentActivityBus(),
+    private val trafficBus: McpTrafficBus = McpTrafficBus(),
     private val clockMs: () -> Long = { System.currentTimeMillis() }
 ) {
     private val temporaryApprovals = ConcurrentHashMap<String, Long>()
+
+    private data class ParsedBatchStep(
+        val tool: String,
+        val spec: McpToolSpec,
+        val args: JsonObject,
+        val policy: ToolPolicyEntity?,
+        val effectiveMutating: Boolean
+    )
 
     suspend fun evaluateAndExecute(
         toolName: String,
@@ -95,6 +112,13 @@ class AccessControlEngine(
     ): Result<ToolExecutionResult> {
         val startMs = clockMs()
         val sanitizedArgs = sanitizeArgs(args)
+        val trafficId = trafficBus.onCallStarted(
+            toolName = toolName,
+            method = method,
+            clientIp = clientIp,
+            sanitizedArgs = sanitizedArgs,
+            summary = buildHumanSummary(toolName, args)
+        )
         val spec = McpToolCatalog.find(toolName)
             ?: return failAndLog(
                 code = ERR_METHOD_NOT_FOUND,
@@ -104,7 +128,9 @@ class AccessControlEngine(
                 sanitizedArgs = sanitizedArgs,
                 status = "UNKNOWN_TOOL",
                 startMs = startMs,
-                clientIp = clientIp
+                clientIp = clientIp,
+                trafficId = trafficId,
+                trafficStatus = TrafficStatus.ERROR
             )
 
         // 1. Verify tool is enabled in ToolPolicyEntity
@@ -119,7 +145,23 @@ class AccessControlEngine(
                 sanitizedArgs = sanitizedArgs,
                 status = "ACL_DISABLED",
                 startMs = startMs,
-                clientIp = clientIp
+                clientIp = clientIp,
+                trafficId = trafficId,
+                trafficStatus = TrafficStatus.BLOCKED
+            )
+        }
+
+        // Composite batch execution path with full per-step policy & mid-batch Privacy Shield checks
+        if (toolName == "batch_actions") {
+            return executeBatchActions(
+                batchPolicy = policy,
+                batchSpec = spec,
+                args = args,
+                sanitizedArgs = sanitizedArgs,
+                clientIp = clientIp,
+                method = method,
+                startMs = startMs,
+                trafficId = trafficId
             )
         }
 
@@ -134,14 +176,15 @@ class AccessControlEngine(
                 sanitizedArgs = sanitizedArgs,
                 status = "PRIVACY_SHIELD",
                 startMs = startMs,
-                clientIp = clientIp
+                clientIp = clientIp,
+                trafficId = trafficId,
+                trafficStatus = TrafficStatus.BLOCKED
             )
         }
 
         // 3. Execution Tier & HITL Policy enforcement
         val config = configProvider()
-        val effectiveMutating = spec.isMutating ||
-            (toolName == "clipboard_io" && args["action"]?.jsonPrimitive?.content?.equals("write", ignoreCase = true) == true)
+        val effectiveMutating = isEffectivelyMutating(toolName, spec, args)
 
         if (config.executionTier == ExecutionTier.OBSERVE_ONLY && effectiveMutating) {
             return failAndLog(
@@ -152,7 +195,9 @@ class AccessControlEngine(
                 sanitizedArgs = sanitizedArgs,
                 status = "TIER_BLOCKED",
                 startMs = startMs,
-                clientIp = clientIp
+                clientIp = clientIp,
+                trafficId = trafficId,
+                trafficStatus = TrafficStatus.BLOCKED
             )
         }
 
@@ -199,7 +244,9 @@ class AccessControlEngine(
                         sanitizedArgs = sanitizedArgs,
                         status = status,
                         startMs = startMs,
-                        clientIp = clientIp
+                        clientIp = clientIp,
+                        trafficId = trafficId,
+                        trafficStatus = TrafficStatus.BLOCKED
                     )
                 }
             }
@@ -223,6 +270,12 @@ class AccessControlEngine(
                 durationMs = duration,
                 clientIp = clientIp
             )
+            trafficBus.onCallFinished(
+                eventId = trafficId,
+                status = if (result.isError) TrafficStatus.ERROR else TrafficStatus.OK,
+                summary = result.summary,
+                durationMs = duration
+            )
             Result.success(result)
         } catch (e: Exception) {
             failAndLog(
@@ -233,11 +286,352 @@ class AccessControlEngine(
                 sanitizedArgs = sanitizedArgs,
                 status = "EXCEPTION",
                 startMs = startMs,
-                clientIp = clientIp
+                clientIp = clientIp,
+                trafficId = trafficId,
+                trafficStatus = TrafficStatus.ERROR
             )
         } finally {
             activityBus.setIdle()
         }
+    }
+
+    private suspend fun executeBatchActions(
+        batchPolicy: ToolPolicyEntity?,
+        batchSpec: McpToolSpec,
+        args: JsonObject,
+        sanitizedArgs: String,
+        clientIp: String,
+        method: String,
+        startMs: Long,
+        trafficId: String
+    ): Result<ToolExecutionResult> {
+        val rawSteps = args["steps"] as? JsonArray
+            ?: return failAndLog(
+                code = ERR_INVALID_PARAMS,
+                message = "Missing or invalid 'steps' array for batch_actions.",
+                toolName = "batch_actions",
+                method = method,
+                sanitizedArgs = sanitizedArgs,
+                status = "INVALID_PARAMS",
+                startMs = startMs,
+                clientIp = clientIp,
+                trafficId = trafficId,
+                trafficStatus = TrafficStatus.ERROR
+            )
+
+        if (rawSteps.isEmpty() || rawSteps.size > MAX_BATCH_STEPS) {
+            return failAndLog(
+                code = ERR_INVALID_PARAMS,
+                message = "batch_actions requires between 1 and $MAX_BATCH_STEPS steps (received ${rawSteps.size}).",
+                toolName = "batch_actions",
+                method = method,
+                sanitizedArgs = sanitizedArgs,
+                status = "INVALID_PARAMS",
+                startMs = startMs,
+                clientIp = clientIp,
+                trafficId = trafficId,
+                trafficStatus = TrafficStatus.ERROR
+            )
+        }
+
+        val stopOnError = args["stop_on_error"]?.jsonPrimitive?.booleanOrNull ?: true
+        val config = configProvider()
+        val parsedSteps = mutableListOf<ParsedBatchStep>()
+
+        // Pre-validate every step against catalog, ACL, Tier, and initial Privacy Shield
+        val initialForeground = toolExecutor.getForegroundPackage()
+        val initialBlocked = policyProvider.isPackageBlocked(initialForeground)
+
+        for ((index, element) in rawSteps.withIndex()) {
+            val stepObj = element as? JsonObject
+                ?: return failAndLog(
+                    code = ERR_INVALID_PARAMS,
+                    message = "Batch step #${index + 1} must be a JSON object.",
+                    toolName = "batch_actions",
+                    method = method,
+                    sanitizedArgs = sanitizedArgs,
+                    status = "INVALID_PARAMS",
+                    startMs = startMs,
+                    clientIp = clientIp,
+                    trafficId = trafficId,
+                    trafficStatus = TrafficStatus.ERROR
+                )
+            val stepTool = stepObj["tool"]?.jsonPrimitive?.content?.trim().orEmpty()
+            if (stepTool.isBlank()) {
+                return failAndLog(
+                    code = ERR_INVALID_PARAMS,
+                    message = "Batch step #${index + 1} is missing 'tool'.",
+                    toolName = "batch_actions",
+                    method = method,
+                    sanitizedArgs = sanitizedArgs,
+                    status = "INVALID_PARAMS",
+                    startMs = startMs,
+                    clientIp = clientIp,
+                    trafficId = trafficId,
+                    trafficStatus = TrafficStatus.ERROR
+                )
+            }
+            if (stepTool == "batch_actions") {
+                return failAndLog(
+                    code = ERR_INVALID_PARAMS,
+                    message = "Nested batch_actions calls are not permitted (step #${index + 1}).",
+                    toolName = "batch_actions",
+                    method = method,
+                    sanitizedArgs = sanitizedArgs,
+                    status = "INVALID_PARAMS",
+                    startMs = startMs,
+                    clientIp = clientIp,
+                    trafficId = trafficId,
+                    trafficStatus = TrafficStatus.ERROR
+                )
+            }
+            val stepSpec = McpToolCatalog.find(stepTool)
+                ?: return failAndLog(
+                    code = ERR_METHOD_NOT_FOUND,
+                    message = "Unknown MCP tool in batch step #${index + 1}: $stepTool",
+                    toolName = "batch_actions",
+                    method = method,
+                    sanitizedArgs = sanitizedArgs,
+                    status = "UNKNOWN_TOOL",
+                    startMs = startMs,
+                    clientIp = clientIp,
+                    trafficId = trafficId,
+                    trafficStatus = TrafficStatus.ERROR
+                )
+
+            val stepArgs = (stepObj["arguments"] as? JsonObject) ?: JsonObject(emptyMap())
+            val stepPolicy = policyProvider.getToolPolicy(stepTool)
+            val stepEnabled = stepPolicy?.enabled ?: stepSpec.defaultEnabled
+            if (!stepEnabled) {
+                return failAndLog(
+                    code = ERR_TOOL_DISABLED,
+                    message = "Batch blocked: tool '$stepTool' (step #${index + 1}) is disabled by user ACL.",
+                    toolName = "batch_actions",
+                    method = method,
+                    sanitizedArgs = sanitizedArgs,
+                    status = "ACL_DISABLED",
+                    startMs = startMs,
+                    clientIp = clientIp,
+                    trafficId = trafficId,
+                    trafficStatus = TrafficStatus.BLOCKED
+                )
+            }
+
+            if (stepSpec.isPrivacySensitive && initialBlocked) {
+                return failAndLog(
+                    code = ERR_PRIVACY_SHIELD,
+                    message = "Blocked by Sensitive App Privacy Shield (${initialForeground ?: "protected"}) before step #${index + 1} ($stepTool)",
+                    toolName = "batch_actions",
+                    method = method,
+                    sanitizedArgs = sanitizedArgs,
+                    status = "PRIVACY_SHIELD",
+                    startMs = startMs,
+                    clientIp = clientIp,
+                    trafficId = trafficId,
+                    trafficStatus = TrafficStatus.BLOCKED
+                )
+            }
+
+            val stepMutating = isEffectivelyMutating(stepTool, stepSpec, stepArgs)
+            if (config.executionTier == ExecutionTier.OBSERVE_ONLY && stepMutating) {
+                return failAndLog(
+                    code = ERR_OBSERVE_ONLY,
+                    message = "Blocked by OBSERVE_ONLY execution tier: batch step #${index + 1} ('$stepTool') is mutating.",
+                    toolName = "batch_actions",
+                    method = method,
+                    sanitizedArgs = sanitizedArgs,
+                    status = "TIER_BLOCKED",
+                    startMs = startMs,
+                    clientIp = clientIp,
+                    trafficId = trafficId,
+                    trafficStatus = TrafficStatus.BLOCKED
+                )
+            }
+
+            parsedSteps += ParsedBatchStep(
+                tool = stepTool,
+                spec = stepSpec,
+                args = stepArgs,
+                policy = stepPolicy,
+                effectiveMutating = stepMutating
+            )
+        }
+
+        // Consolidated single HITL prompt for the entire batch
+        val batchRequiresHitl = batchPolicy?.requiresHitl ?: batchSpec.defaultRequiresHitl
+        val anyStepRequiresHitl = parsedSteps.any { step ->
+            val perToolHitl = step.policy?.requiresHitl ?: step.spec.defaultRequiresHitl
+            val sensitive = hasSensitiveKeyword(step.args)
+            when (config.executionTier) {
+                ExecutionTier.OBSERVE_ONLY -> perToolHitl
+                ExecutionTier.GUARDED_CONTROL -> step.effectiveMutating || perToolHitl || sensitive
+                ExecutionTier.FULL_AUTONOMOUS -> perToolHitl
+            }
+        }
+        val needsBatchHitl = batchRequiresHitl || anyStepRequiresHitl
+
+        if (needsBatchHitl && !hasActiveTempApproval("batch_actions")) {
+            val timeoutSec = config.hitlTimeoutSec.coerceIn(5, 120)
+            val chainPreview = parsedSteps.joinToString(" → ") { it.tool }
+            val request = HitlRequest(
+                requestId = UUID.randomUUID().toString(),
+                toolName = "batch_actions",
+                summary = "Batch (${parsedSteps.size} steps): $chainPreview",
+                argsPreview = parsedSteps.mapIndexed { i, step ->
+                    "${i + 1}. ${step.tool}(${formatArgsOneLiner(sanitizeArgs(step.args))})"
+                }.joinToString(" | ").take(240),
+                timeoutSec = timeoutSec,
+                createdAtMs = clockMs()
+            )
+            val decision = withTimeoutOrNull(timeoutSec * 1_000L) {
+                hitlPrompter.requestApproval(request)
+            } ?: HitlDecision.TIMEOUT
+
+            when (decision) {
+                HitlDecision.ALLOW_ONCE -> Unit
+                HitlDecision.ALLOW_5_MIN -> {
+                    temporaryApprovals["batch_actions"] = clockMs() + FIVE_MINUTES_MS
+                }
+                HitlDecision.DENY, HitlDecision.TIMEOUT -> {
+                    val status = if (decision == HitlDecision.TIMEOUT) "HITL_TIMEOUT" else "HITL_DENIED"
+                    val msg = if (decision == HitlDecision.TIMEOUT) {
+                        "Safe denial: HITL approval timed out after ${timeoutSec}s for batch_actions"
+                    } else {
+                        "Batch (${parsedSteps.size} steps) denied by user"
+                    }
+                    activityBus.setIdle()
+                    return failAndLog(
+                        code = ERR_HITL_DENIED,
+                        message = msg,
+                        toolName = "batch_actions",
+                        method = method,
+                        sanitizedArgs = sanitizedArgs,
+                        status = status,
+                        startMs = startMs,
+                        clientIp = clientIp,
+                        trafficId = trafficId,
+                        trafficStatus = TrafficStatus.BLOCKED
+                    )
+                }
+            }
+        }
+
+        // Execute steps sequentially with live mid-batch Privacy Shield re-checks
+        val stepSummaries = mutableListOf<JsonObject>()
+        val forwardedImages = mutableListOf<McpContentItem>()
+        var hadError = false
+        var completedCount = 0
+
+        return try {
+            for ((idx, step) in parsedSteps.withIndex()) {
+                // Re-check Privacy Shield before every privacy-sensitive step in case foreground changed mid-batch
+                if (step.spec.isPrivacySensitive) {
+                    val liveFg = toolExecutor.getForegroundPackage()
+                    if (policyProvider.isPackageBlocked(liveFg)) {
+                        return failAndLog(
+                            code = ERR_PRIVACY_SHIELD,
+                            message = "Batch halted at step #${idx + 1} (${step.tool}): Blocked by Privacy Shield (${liveFg ?: "protected"})",
+                            toolName = "batch_actions",
+                            method = method,
+                            sanitizedArgs = sanitizedArgs,
+                            status = "PRIVACY_SHIELD",
+                            startMs = startMs,
+                            clientIp = clientIp,
+                            trafficId = trafficId,
+                            trafficStatus = TrafficStatus.BLOCKED
+                        )
+                    }
+                }
+
+                activityBus.setExecuting(
+                    toolName = "batch_actions",
+                    summary = "Batch ${idx + 1}/${parsedSteps.size}: ${step.tool}",
+                    argsOneLiner = formatArgsOneLiner(sanitizeArgs(step.args))
+                )
+
+                val stepStart = clockMs()
+                val stepRes = toolExecutor.executeTool(step.tool, step.args)
+                val stepDuration = (clockMs() - stepStart).coerceAtLeast(0L)
+                completedCount++
+
+                val firstText = stepRes.content.firstOrNull { it.type == "text" }?.text.orEmpty()
+                stepRes.content.filter { it.type == "image" }.forEach { forwardedImages += it }
+
+                stepSummaries += buildJsonObject {
+                    put("index", idx)
+                    put("tool", step.tool)
+                    put("ok", !stepRes.isError)
+                    put("duration_ms", stepDuration)
+                    put("summary", stepRes.summary)
+                    if (firstText.isNotBlank()) {
+                        put("output", firstText.take(2_000))
+                    }
+                }
+
+                if (stepRes.isError) {
+                    hadError = true
+                    if (stopOnError) break
+                }
+            }
+
+            val totalDuration = (clockMs() - startMs).coerceAtLeast(0L)
+            val aggregatePayload = buildJsonObject {
+                put("completed", completedCount)
+                put("total_steps", parsedSteps.size)
+                put("all_succeeded", !hadError && completedCount == parsedSteps.size)
+                put("stop_on_error", stopOnError)
+                put("total_duration_ms", totalDuration)
+                put("steps", buildJsonArray { stepSummaries.forEach { add(it) } })
+            }.toString()
+
+            val summary = "Batch $completedCount/${parsedSteps.size} steps (${if (hadError) "partial error" else "ok"}, ${totalDuration}ms)"
+            val contentItems = buildList {
+                addAll(forwardedImages)
+                add(McpContentItem(type = "text", text = aggregatePayload))
+            }
+            val result = ToolExecutionResult(
+                isError = hadError,
+                content = contentItems,
+                summary = summary
+            )
+
+            auditSink.record(
+                toolName = "batch_actions",
+                method = method,
+                sanitizedArgs = sanitizedArgs,
+                responsePreview = summary,
+                status = if (hadError) "TOOL_ERROR" else "OK",
+                durationMs = totalDuration,
+                clientIp = clientIp
+            )
+            trafficBus.onCallFinished(
+                eventId = trafficId,
+                status = if (hadError) TrafficStatus.ERROR else TrafficStatus.OK,
+                summary = summary,
+                durationMs = totalDuration
+            )
+            Result.success(result)
+        } catch (e: Exception) {
+            failAndLog(
+                code = ERR_INTERNAL,
+                message = "Batch execution failed: ${e.message ?: "unknown error"}",
+                toolName = "batch_actions",
+                method = method,
+                sanitizedArgs = sanitizedArgs,
+                status = "EXCEPTION",
+                startMs = startMs,
+                clientIp = clientIp,
+                trafficId = trafficId,
+                trafficStatus = TrafficStatus.ERROR
+            )
+        } finally {
+            activityBus.setIdle()
+        }
+    }
+
+    private fun isEffectivelyMutating(toolName: String, spec: McpToolSpec, args: JsonObject): Boolean {
+        return spec.isMutating ||
+            (toolName == "clipboard_io" && args["action"]?.jsonPrimitive?.content?.equals("write", ignoreCase = true) == true)
     }
 
     fun clearTemporaryApprovals() {
@@ -259,7 +653,9 @@ class AccessControlEngine(
         sanitizedArgs: String,
         status: String,
         startMs: Long,
-        clientIp: String
+        clientIp: String,
+        trafficId: String? = null,
+        trafficStatus: TrafficStatus = TrafficStatus.ERROR
     ): Result<ToolExecutionResult> {
         val duration = (clockMs() - startMs).coerceAtLeast(0L)
         auditSink.record(
@@ -271,17 +667,27 @@ class AccessControlEngine(
             durationMs = duration,
             clientIp = clientIp
         )
+        if (trafficId != null) {
+            trafficBus.onCallFinished(
+                eventId = trafficId,
+                status = trafficStatus,
+                summary = message,
+                durationMs = duration
+            )
+        }
         return Result.failure(JsonRpcErrorException(code, message))
     }
 
     companion object {
         const val ERR_METHOD_NOT_FOUND = -32601
+        const val ERR_INVALID_PARAMS = -32602
         const val ERR_INTERNAL = -32603
         const val ERR_TOOL_DISABLED = -32003
         const val ERR_PRIVACY_SHIELD = -32004
         const val ERR_OBSERVE_ONLY = -32005
         const val ERR_HITL_DENIED = -32006
 
+        const val MAX_BATCH_STEPS = 10
         private const val FIVE_MINUTES_MS = 5 * 60 * 1_000L
 
         private val SENSITIVE_KEYWORDS = listOf(
@@ -365,6 +771,10 @@ class AccessControlEngine(
                 "wait_for_idle" -> "Agent waiting for UI to settle"
                 "launch_app" -> "Agent launching ${args["package_name"]?.jsonPrimitive?.content ?: "app"}"
                 "open_url" -> "Agent opening URL"
+                "batch_actions" -> {
+                    val count = (args["steps"] as? JsonArray)?.size ?: 0
+                    "Agent running $count-step batch"
+                }
                 else -> "Agent executing $toolName"
             }
         }

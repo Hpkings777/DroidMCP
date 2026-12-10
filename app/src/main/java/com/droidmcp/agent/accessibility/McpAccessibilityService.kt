@@ -26,13 +26,20 @@ class McpAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
-            event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
-        ) {
-            val activePkg = runCatching { rootInActiveWindow?.packageName?.toString() }.getOrNull()
-                ?: event.packageName?.toString()
-            if (!activePkg.isNullOrBlank() && activePkg != "com.android.systemui") {
-                _currentForegroundPackage.value = activePkg
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
+                bumpUiEventVersion()
+                val activePkg = runCatching { rootInActiveWindow?.packageName?.toString() }.getOrNull()
+                    ?: event.packageName?.toString()
+                if (!activePkg.isNullOrBlank() && activePkg != "com.android.systemui") {
+                    _currentForegroundPackage.value = activePkg
+                }
+            }
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+            AccessibilityEvent.TYPE_VIEW_SCROLLED,
+            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
+                bumpUiEventVersion()
             }
         }
     }
@@ -159,5 +166,11 @@ class McpAccessibilityService : AccessibilityService() {
 
         private val _currentForegroundPackage = MutableStateFlow<String?>(null)
         val currentForegroundPackage: StateFlow<String?> = _currentForegroundPackage.asStateFlow()
+
+        private val uiEventVersionCounter = java.util.concurrent.atomic.AtomicLong(0L)
+
+        fun currentUiEventVersion(): Long = uiEventVersionCounter.get()
+
+        fun bumpUiEventVersion(): Long = uiEventVersionCounter.incrementAndGet()
     }
 }

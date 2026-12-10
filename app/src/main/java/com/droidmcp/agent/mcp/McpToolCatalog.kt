@@ -33,6 +33,10 @@ object McpToolCatalog {
                         put("type", "integer")
                         put("description", "Maximum tree traversal depth (1-50, default: 20).")
                     }
+                    putJsonObject("force_refresh") {
+                        put("type", "boolean")
+                        put("description", "Bypass the 250ms event-invalidated tree cache and force a fresh window walk (default: false).")
+                    }
                 }
             )
         ),
@@ -63,6 +67,10 @@ object McpToolCatalog {
                             add(JsonPrimitive("class"))
                         })
                         put("description", "Field to match against (default: any).")
+                    }
+                    putJsonObject("force_refresh") {
+                        put("type", "boolean")
+                        put("description", "Bypass the 250ms event-invalidated tree cache (default: false).")
                     }
                 }
             )
@@ -158,6 +166,20 @@ object McpToolCatalog {
                     putJsonObject("redact_status_bar") {
                         put("type", "boolean")
                         put("description", "When true, paints a solid black bar over the Android status bar before encoding so notification previews do not leak (default: false).")
+                    }
+                    putJsonObject("crop") {
+                        put("type", "object")
+                        put("description", "Optional region crop in original screen pixels applied before scaling/compression to cut latency and payload size.")
+                        putJsonObject("properties") {
+                            putJsonObject("x") { put("type", "integer") }
+                            putJsonObject("y") { put("type", "integer") }
+                            putJsonObject("width") { put("type", "integer") }
+                            putJsonObject("height") { put("type", "integer") }
+                        }
+                    }
+                    putJsonObject("max_dimension") {
+                        put("type", "integer")
+                        put("description", "Optional maximum width/height cap in pixels (128-4096) applied after cropping.")
                     }
                 }
             )
@@ -383,6 +405,30 @@ object McpToolCatalog {
                             add(JsonPrimitive("enter"))
                         })
                         put("description", "Global Android key or action to invoke.")
+                    }
+                }
+            )
+        ),
+        McpToolSpec(
+            name = "batch_actions",
+            category = ToolCategory.ACTION,
+            description = "Executes an ordered sequence of 1-10 MCP tool calls (e.g. tap, wait_for_idle, input_text, press_key) in a single round-trip with unified HITL approval and per-step Privacy Shield checks.",
+            requiredPermission = "Accessibility",
+            defaultEnabled = true,
+            defaultRequiresHitl = false,
+            isMutating = true,
+            isPrivacySensitive = false,
+            sampleArgsJson = """{"stop_on_error": true, "steps": [{"tool": "get_device_state", "arguments": {}}, {"tool": "wait_for_idle", "arguments": {"stable_ms": 300}}]}""",
+            inputSchema = schema(
+                required = listOf("steps"),
+                properties = buildJsonObject {
+                    putJsonObject("steps") {
+                        put("type", "array")
+                        put("description", "Ordered list of 1-10 tool invocations: [{\"tool\": \"tap\", \"arguments\": {\"x\": 540, \"y\": 1000}}]. Nested batch_actions is disallowed.")
+                    }
+                    putJsonObject("stop_on_error") {
+                        put("type", "boolean")
+                        put("description", "Halt remaining steps if a step returns an error (default: true).")
                     }
                 }
             )

@@ -156,6 +156,7 @@ dependencies {
   implementation(libs.tink.android)
   implementation(libs.okhttp)
   implementation(libs.mwiede.jsch)
+  implementation(libs.zxing.core)
 
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)

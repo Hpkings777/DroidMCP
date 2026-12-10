@@ -126,6 +126,13 @@ class McpSessionRegistry {
         streamableSessions.remove(sessionId)
     }
 
+    fun hasActiveStreamableSession(sessionId: String?): Boolean {
+        if (sessionId.isNullOrBlank()) return false
+        val touchedAt = streamableSessions[sessionId] ?: return false
+        val cutoff = System.currentTimeMillis() - 15 * 60 * 1_000L
+        return touchedAt >= cutoff
+    }
+
     fun activeSessionCount(): Int {
         val cutoff = System.currentTimeMillis() - 15 * 60 * 1_000L
         streamableSessions.entries.removeIf { it.value < cutoff }
@@ -140,6 +147,9 @@ class McpSessionRegistry {
 }
 
 object McpSecurityValidator {
+    const val MIN_PUBLIC_TUNNEL_TOKEN_LENGTH = 16
+    const val DEFAULT_AUTH_FAILURE_LIMIT_RPM = 20
+
     fun verifyBearerToken(authHeader: String?, expectedToken: String): Boolean {
         if (expectedToken.isBlank() || authHeader.isNullOrBlank()) return false
         if (!authHeader.startsWith("Bearer ", ignoreCase = false)) return false
@@ -147,6 +157,22 @@ object McpSecurityValidator {
         val expectedBytes = expectedToken.toByteArray(Charsets.UTF_8)
         val providedBytes = provided.toByteArray(Charsets.UTF_8)
         return MessageDigest.isEqual(expectedBytes, providedBytes)
+    }
+
+    /**
+     * Public tunnel guardrail: blocks exposing MCP over any public internet tunnel unless a
+     * non-blank, high-entropy Bearer token is configured. Returns `null` when valid, or an
+     * actionable error message explaining why launch was blocked.
+     */
+    fun validatePublicTunnelAuth(bearerToken: String?): String? {
+        val clean = bearerToken?.trim().orEmpty()
+        return when {
+            clean.isBlank() ->
+                "Security guardrail: MCP Bearer token is missing. Generate or rotate a Bearer token before starting a public tunnel."
+            clean.length < MIN_PUBLIC_TUNNEL_TOKEN_LENGTH ->
+                "Security guardrail: MCP Bearer token must be at least $MIN_PUBLIC_TUNNEL_TOKEN_LENGTH characters before starting a public tunnel."
+            else -> null
+        }
     }
 
     /**
@@ -159,7 +185,34 @@ object McpSecurityValidator {
         return normalized.ifBlank { "unknown" }
     }
 
-    fun isAllowedOrigin(originHeader: String?, customDomain: String = ""): Boolean {
+    fun isLoopbackAddress(remoteAddress: String?): Boolean {
+        val normalized = remoteAddress?.trim()?.lowercase().orEmpty()
+        return normalized == "127.0.0.1" ||
+            normalized == "::1" ||
+            normalized == "[::1]" ||
+            normalized == "0:0:0:0:0:0:0:1" ||
+            normalized == "localhost"
+    }
+
+    /**
+     * Formats an audit-display client IP. For loopback reverse-tunnel traffic (`127.0.0.1`),
+     * appends a sanitized, non-authoritative forwarded hint (`CF-Connecting-IP` / `X-Forwarded-For`)
+     * for operator visibility while keeping the real TCP peer address intact.
+     */
+    fun formatAuditClientIp(remoteAddress: String?, forwardedHeader: String?): String {
+        val peer = resolvePeerAddress(remoteAddress)
+        if (!isLoopbackAddress(peer) || forwardedHeader.isNullOrBlank()) return peer
+        val firstHop = forwardedHeader.substringBefore(',').trim()
+            .filter { it.isLetterOrDigit() || it == '.' || it == ':' }
+            .take(45)
+        return if (firstHop.isNotBlank()) "$peer [via $firstHop]" else peer
+    }
+
+    fun isAllowedOrigin(
+        originHeader: String?,
+        customDomain: String = "",
+        extraAllowedDomains: Collection<String> = emptyList()
+    ): Boolean {
         if (originHeader.isNullOrBlank()) return true
         val uri = runCatching { URI(originHeader) }.getOrNull() ?: return false
         val host = uri.host?.lowercase() ?: return false
@@ -173,12 +226,25 @@ object McpSecurityValidator {
             host.endsWith(".lhr.life") ||
             host.endsWith(".localhost.run") ||
             host.endsWith(".serveo.net") ||
-            host.endsWith(".serveousercontent.com")
+            host.endsWith(".serveousercontent.com") ||
+            host.endsWith(".pinggy.link") ||
+            host.endsWith(".a.pinggy.io") ||
+            host.endsWith(".pinggy.io") ||
+            host.endsWith(".pinggy.online") ||
+            host.endsWith(".trycloudflare.com") ||
+            host.endsWith(".ts.net")
         ) {
             return true
         }
         val cleanCustom = customDomain.trim().lowercase()
         if (cleanCustom.isNotBlank() && host == cleanCustom) {
+            return true
+        }
+        if (extraAllowedDomains.any { domain ->
+                val clean = domain.trim().lowercase()
+                clean.isNotBlank() && host == clean
+            }
+        ) {
             return true
         }
         return false
@@ -192,7 +258,10 @@ fun Application.configureMcpRoutes(
     sessionRegistry: McpSessionRegistry = McpSessionRegistry(),
     startedAtMs: Long = System.currentTimeMillis(),
     onRequestMetric: (rpm: Int, activeSessions: Int, toolName: String?) -> Unit = { _, _, _ -> },
-    onActiveCallChanged: (Boolean) -> Unit = {}
+    onActiveCallChanged: (Boolean) -> Unit = {},
+    authFailureLimiter: SlidingWindowRateLimiter = SlidingWindowRateLimiter(
+        McpSecurityValidator.DEFAULT_AUTH_FAILURE_LIMIT_RPM
+    )
 ) {
     install(ContentNegotiation) {
         json(Json {
@@ -202,12 +271,18 @@ fun Application.configureMcpRoutes(
     }
     install(SSE)
 
+    // Shared ceiling for concurrent authenticated sessions arriving over a 127.0.0.1 reverse tunnel.
+    val tunnelLoopbackCeilingLimiter = SlidingWindowRateLimiter(
+        maxRequestsPerMinute = rateLimiter.currentLimit().let { if (it > 0) it * 2 else 0 }
+    )
+
     suspend fun enforceSecurity(call: ApplicationCall): String? {
         val cfg = configProvider()
         val peerAddress = McpSecurityValidator.resolvePeerAddress(call.request.local.remoteAddress)
 
         val origin = call.request.header(HttpHeaders.Origin)
-        if (!McpSecurityValidator.isAllowedOrigin(origin, cfg.ngrokCustomDomain)) {
+        val extraDomains = listOfNotNull(cfg.cloudflareHostname.takeIf { it.isNotBlank() })
+        if (!McpSecurityValidator.isAllowedOrigin(origin, cfg.ngrokCustomDomain, extraDomains)) {
             call.respondText(
                 text = """{"error":"Forbidden: Origin rejected by DNS rebinding protection"}""",
                 contentType = ContentType.Application.Json,
@@ -218,6 +293,15 @@ fun Application.configureMcpRoutes(
 
         val authHeader = call.request.header(HttpHeaders.Authorization)
         if (!McpSecurityValidator.verifyBearerToken(authHeader, cfg.mcpBearerToken)) {
+            if (!authFailureLimiter.allow("authfail:$peerAddress")) {
+                call.response.header(HttpHeaders.RetryAfter, "60")
+                call.respondText(
+                    text = """{"error":"Too Many Requests: Failed authentication limit exceeded"}""",
+                    contentType = ContentType.Application.Json,
+                    status = HttpStatusCode.TooManyRequests
+                )
+                return null
+            }
             call.response.header(HttpHeaders.WWWAuthenticate, """Bearer realm="DroidMCP"""")
             call.respondText(
                 text = """{"error":"Unauthorized: Invalid or missing Bearer token"}""",
@@ -227,8 +311,26 @@ fun Application.configureMcpRoutes(
             return null
         }
 
-        if (!rateLimiter.allow(peerAddress)) {
-            val activeLimit = rateLimiter.currentLimit()
+        val activeLimit = rateLimiter.currentLimit()
+        tunnelLoopbackCeilingLimiter.updateLimit(if (activeLimit > 0) activeLimit * 2 else 0)
+
+        val incomingSessionId = call.request.header("Mcp-Session-Id")
+        val isTunnelLoopback = McpSecurityValidator.isLoopbackAddress(peerAddress) && cfg.tunnelProvider.isPublicTunnel
+        val useSessionScope = isTunnelLoopback && sessionRegistry.hasActiveStreamableSession(incomingSessionId)
+        val rateLimitKey = if (useSessionScope) {
+            "tunnel:$peerAddress:$incomingSessionId"
+        } else {
+            peerAddress
+        }
+        call.response.header("X-DroidMCP-RateLimit-Scope", if (useSessionScope) "tunnel-session" else "peer")
+
+        val allowed = if (useSessionScope) {
+            rateLimiter.allow(rateLimitKey) && tunnelLoopbackCeilingLimiter.allow("tunnel-global:$peerAddress")
+        } else {
+            rateLimiter.allow(rateLimitKey)
+        }
+
+        if (!allowed) {
             call.response.header(HttpHeaders.RetryAfter, "60")
             call.respondText(
                 text = """{"error":"Too Many Requests: Rate limit $activeLimit req/min exceeded"}""",
@@ -266,7 +368,8 @@ fun Application.configureMcpRoutes(
         // 2. MCP Streamable HTTP Transport (2025-03-26 / 2026-07-28)
         route("/mcp") {
             post {
-                val clientIp = McpSecurityValidator.resolvePeerAddress(call.request.local.remoteAddress)
+                val forwarded = call.request.header("CF-Connecting-IP") ?: call.request.header("X-Forwarded-For")
+                val clientIp = McpSecurityValidator.formatAuditClientIp(call.request.local.remoteAddress, forwarded)
                 val sessionId = sessionRegistry.touchStreamableSession(call.request.header("Mcp-Session-Id"))
                 call.response.header("Mcp-Session-Id", sessionId)
 
@@ -328,7 +431,8 @@ fun Application.configureMcpRoutes(
         }
 
         post("/messages") {
-            val clientIp = McpSecurityValidator.resolvePeerAddress(call.request.local.remoteAddress)
+            val forwarded = call.request.header("CF-Connecting-IP") ?: call.request.header("X-Forwarded-For")
+            val clientIp = McpSecurityValidator.formatAuditClientIp(call.request.local.remoteAddress, forwarded)
             val sessionId = call.request.queryParameters["sessionId"].orEmpty()
             val channel = sessionRegistry.getSseChannel(sessionId)
             val rawBody = call.receiveText()

@@ -11,6 +11,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
@@ -44,7 +49,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.droidmcp.agent.domain.AgentPillState
-import com.droidmcp.agent.domain.TunnelState
 import com.droidmcp.agent.mcp.McpToolCatalog
 import com.droidmcp.agent.ui.DroidMcpViewModel
 import com.droidmcp.agent.ui.screens.AuditInspectorScreen
@@ -73,7 +77,7 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
         )
         setContent {
-            // Default to lush Obsidian Liquid Glass Dark Theme; user can toggle to Daylight Crystal anytime
+            // Default to Tactile Minimal OLED Obsidian Dark Theme; user can toggle to Hardware Chalk Light anytime
             var darkTheme by rememberSaveable { mutableStateOf(true) }
 
             SideEffect {
@@ -100,27 +104,17 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/**
+ * 120fps Scoped State Root:
+ * Only navigation chrome and fallback overlay visibility live here. Each screen route collects
+ * strictly its own StateFlows so updates in Audit/Tools/Uptime never trigger root recompositions.
+ */
 @Composable
 fun DroidMcpRootApp(
     darkTheme: Boolean,
     onToggleTheme: () -> Unit,
     viewModel: DroidMcpViewModel = hiltViewModel()
 ) {
-    val config by viewModel.config.collectAsStateWithLifecycle()
-    val metrics by viewModel.serverMetrics.collectAsStateWithLifecycle()
-    val tunnelState by viewModel.tunnelState.collectAsStateWithLifecycle()
-    val permissions by viewModel.permissions.collectAsStateWithLifecycle()
-    val toolPolicies by viewModel.toolPolicies.collectAsStateWithLifecycle()
-    val blockedPackages by viewModel.blockedPackages.collectAsStateWithLifecycle()
-    val auditLogs by viewModel.auditLogs.collectAsStateWithLifecycle()
-    val pillState by viewModel.pillState.collectAsStateWithLifecycle()
-    val isOverlayAttached by viewModel.isOverlayAttached.collectAsStateWithLifecycle()
-    val localLanIp by viewModel.localLanIp.collectAsStateWithLifecycle()
-    val diagnosticResult by viewModel.diagnosticResult.collectAsStateWithLifecycle()
-    val runningDiagnostic by viewModel.runningDiagnostic.collectAsStateWithLifecycle()
-    val toolTestState by viewModel.toolTestState.collectAsStateWithLifecycle()
-    val ngrokBinaryAvailable by viewModel.ngrokBinaryAvailable.collectAsStateWithLifecycle()
-
     var currentRoute by rememberSaveable { mutableStateOf(ROUTE_DASHBOARD) }
 
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -153,18 +147,7 @@ fun DroidMcpRootApp(
         )
     }
 
-    val orbMode = when {
-        pillState is AgentPillState.Executing || pillState is AgentPillState.AwaitingHitl -> OrbMode.AGENT_ACTIVE
-        tunnelState is TunnelState.Online && metrics.isRunning -> OrbMode.TUNNEL_LIVE
-        metrics.isRunning -> OrbMode.LOCAL_ACTIVE
-        else -> OrbMode.IDLE
-    }
-
-    val enabledToolsCount = remember(toolPolicies) {
-        if (toolPolicies.isEmpty()) McpToolCatalog.allTools.size else toolPolicies.count { it.enabled }
-    }
-
-    LiquidAmbientBackdrop(orbMode = orbMode) {
+    LiquidAmbientBackdrop(orbMode = OrbMode.IDLE) {
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val useRail = maxWidth >= 840.dp
 
@@ -191,84 +174,48 @@ fun DroidMcpRootApp(
                         .fillMaxSize()
                         .statusBarsPadding()
                 ) {
-                    when (currentRoute) {
-                        ROUTE_DASHBOARD -> DashboardScreen(
-                            config = config,
-                            metrics = metrics,
-                            tunnelState = tunnelState,
-                            pillState = pillState,
-                            localLanIp = localLanIp,
-                            ngrokBinaryAvailable = ngrokBinaryAvailable,
-                            enabledToolsCount = enabledToolsCount,
-                            darkTheme = darkTheme,
-                            onToggleTheme = onToggleTheme,
-                            onToggleServer = {
-                                if (!metrics.isRunning &&
-                                    !permissions.postNotificationsGranted &&
-                                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-                                ) {
-                                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    AnimatedContent(
+                        targetState = currentRoute,
+                        transitionSpec = {
+                            fadeIn(animationSpec = tween(durationMillis = 150)) togetherWith
+                                fadeOut(animationSpec = tween(durationMillis = 110))
+                        },
+                        label = "routeCrossfade"
+                    ) { route ->
+                        when (route) {
+                            ROUTE_DASHBOARD -> DashboardRoute(
+                                viewModel = viewModel,
+                                darkTheme = darkTheme,
+                                onToggleTheme = onToggleTheme,
+                                onRequestPostNotifications = {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    }
                                 }
-                                viewModel.toggleServer()
-                            },
-                            onStartTunnel = viewModel::startTunnel,
-                            onStopTunnel = viewModel::stopTunnel,
-                            onRotateToken = viewModel::rotateBearerToken,
-                            onSelectTier = viewModel::updateExecutionTier,
-                            onBuildMcpConfig = viewModel::buildMcpClientConfigJson,
-                            onSaveSettings = viewModel::saveServerAndTunnelSettings
-                        )
-
-                        ROUTE_SURVIVAL -> SurvivalScreen(
-                            permissions = permissions,
-                            wakeLockMode = config.wakeLockMode,
-                            diagnosticResult = diagnosticResult,
-                            runningDiagnostic = runningDiagnostic,
-                            permissionInspector = viewModel.getPermissionInspector(),
-                            onRequestPostNotifications = {
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                }
-                            },
-                            onSelectWakeLockMode = viewModel::updateWakeLockMode,
-                            onRunDiagnostic = viewModel::runSurvivalDiagnostic
-                        )
-
-                        ROUTE_TOOLS -> ToolsAclScreen(
-                            policies = toolPolicies,
-                            blockedPackages = blockedPackages,
-                            toolTestState = toolTestState,
-                            onSetToolEnabled = viewModel::setToolEnabled,
-                            onSetToolRequiresHitl = viewModel::setToolRequiresHitl,
-                            onRunToolTest = viewModel::runToolTest,
-                            onAddBlockedPackage = viewModel::addBlockedPackage,
-                            onSetBlockedPackageEnabled = viewModel::setBlockedPackageEnabled,
-                            onRemoveBlockedPackage = viewModel::removeBlockedPackage
-                        )
-
-                        ROUTE_AUDIT -> AuditInspectorScreen(
-                            logs = auditLogs,
-                            onClearLogs = viewModel::clearAuditLogs,
-                            onExportFile = viewModel::exportAuditLogsToFile
-                        )
-                    }
-
-                    // Single-source-of-truth in-app fallback: renders only when the system overlay
-                    // is not attached so there is never more than one pill visible on screen.
-                    if (!isOverlayAttached && pillState !is AgentPillState.Idle) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopCenter)
-                                .padding(top = 6.dp)
-                        ) {
-                            AgentPill(
-                                state = pillState,
-                                tunnelState = tunnelState,
-                                tunnelProvider = config.tunnelProvider,
-                                isVisible = true
                             )
+
+                            ROUTE_SURVIVAL -> SurvivalRoute(
+                                viewModel = viewModel,
+                                onRequestPostNotifications = {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    }
+                                }
+                            )
+
+                            ROUTE_TOOLS -> ToolsRoute(viewModel = viewModel)
+
+                            ROUTE_AUDIT -> AuditRoute(viewModel = viewModel)
                         }
                     }
+
+                    // Isolated fallback pill host so pill changes never recompose the active route
+                    FallbackAgentPillHost(
+                        viewModel = viewModel,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 6.dp)
+                    )
 
                     if (!useRail) {
                         LiquidGlassBottomPillBar(
@@ -282,4 +229,130 @@ fun DroidMcpRootApp(
             }
         }
     }
+}
+
+@Composable
+private fun FallbackAgentPillHost(
+    viewModel: DroidMcpViewModel,
+    modifier: Modifier = Modifier
+) {
+    val pillState by viewModel.pillState.collectAsStateWithLifecycle()
+    val isOverlayAttached by viewModel.isOverlayAttached.collectAsStateWithLifecycle()
+    if (!isOverlayAttached && pillState !is AgentPillState.Idle) {
+        val tunnelState by viewModel.tunnelState.collectAsStateWithLifecycle()
+        val config by viewModel.config.collectAsStateWithLifecycle()
+        Box(modifier = modifier) {
+            AgentPill(
+                state = pillState,
+                tunnelState = tunnelState,
+                tunnelProvider = config.tunnelProvider,
+                isVisible = true
+            )
+        }
+    }
+}
+
+@Composable
+private fun DashboardRoute(
+    viewModel: DroidMcpViewModel,
+    darkTheme: Boolean,
+    onToggleTheme: () -> Unit,
+    onRequestPostNotifications: () -> Unit
+) {
+    val config by viewModel.config.collectAsStateWithLifecycle()
+    val metrics by viewModel.serverMetrics.collectAsStateWithLifecycle()
+    val tunnelState by viewModel.tunnelState.collectAsStateWithLifecycle()
+    val pillState by viewModel.pillState.collectAsStateWithLifecycle()
+    val permissions by viewModel.permissions.collectAsStateWithLifecycle()
+    val localLanIp by viewModel.localLanIp.collectAsStateWithLifecycle()
+    val tailscaleIp by viewModel.tailscaleIp.collectAsStateWithLifecycle()
+    val ngrokBinaryAvailable by viewModel.ngrokBinaryAvailable.collectAsStateWithLifecycle()
+    val cloudflareBinaryAvailable by viewModel.cloudflareBinaryAvailable.collectAsStateWithLifecycle()
+    val toolPolicies by viewModel.toolPolicies.collectAsStateWithLifecycle()
+
+    val enabledToolsCount = remember(toolPolicies) {
+        if (toolPolicies.isEmpty()) McpToolCatalog.allTools.size else toolPolicies.count { it.enabled }
+    }
+
+    DashboardScreen(
+        config = config,
+        metrics = metrics,
+        tunnelState = tunnelState,
+        pillState = pillState,
+        localLanIp = localLanIp,
+        tailscaleIp = tailscaleIp,
+        ngrokBinaryAvailable = ngrokBinaryAvailable,
+        cloudflareBinaryAvailable = cloudflareBinaryAvailable,
+        enabledToolsCount = enabledToolsCount,
+        darkTheme = darkTheme,
+        onToggleTheme = onToggleTheme,
+        onToggleServer = {
+            if (!metrics.isRunning && !permissions.postNotificationsGranted) {
+                onRequestPostNotifications()
+            }
+            viewModel.toggleServer()
+        },
+        onStartTunnel = viewModel::startTunnel,
+        onStopTunnel = viewModel::stopTunnel,
+        onRotateToken = viewModel::rotateBearerToken,
+        onSelectTier = viewModel::updateExecutionTier,
+        onBuildMcpConfig = viewModel::buildMcpClientConfigJson,
+        onBuildQrPayload = viewModel::buildQrPairingPayload,
+        onSaveSettings = viewModel::saveServerAndTunnelSettings
+    )
+}
+
+@Composable
+private fun SurvivalRoute(
+    viewModel: DroidMcpViewModel,
+    onRequestPostNotifications: () -> Unit
+) {
+    val permissions by viewModel.permissions.collectAsStateWithLifecycle()
+    val config by viewModel.config.collectAsStateWithLifecycle()
+    val diagnosticResult by viewModel.diagnosticResult.collectAsStateWithLifecycle()
+    val runningDiagnostic by viewModel.runningDiagnostic.collectAsStateWithLifecycle()
+
+    SurvivalScreen(
+        permissions = permissions,
+        wakeLockMode = config.wakeLockMode,
+        diagnosticResult = diagnosticResult,
+        runningDiagnostic = runningDiagnostic,
+        permissionInspector = viewModel.getPermissionInspector(),
+        onRequestPostNotifications = onRequestPostNotifications,
+        onSelectWakeLockMode = viewModel::updateWakeLockMode,
+        onRunDiagnostic = viewModel::runSurvivalDiagnostic
+    )
+}
+
+@Composable
+private fun ToolsRoute(viewModel: DroidMcpViewModel) {
+    val toolPolicies by viewModel.toolPolicies.collectAsStateWithLifecycle()
+    val blockedPackages by viewModel.blockedPackages.collectAsStateWithLifecycle()
+    val toolTestState by viewModel.toolTestState.collectAsStateWithLifecycle()
+
+    ToolsAclScreen(
+        policies = toolPolicies,
+        blockedPackages = blockedPackages,
+        toolTestState = toolTestState,
+        onSetToolEnabled = viewModel::setToolEnabled,
+        onSetToolRequiresHitl = viewModel::setToolRequiresHitl,
+        onRunToolTest = viewModel::runToolTest,
+        onAddBlockedPackage = viewModel::addBlockedPackage,
+        onSetBlockedPackageEnabled = viewModel::setBlockedPackageEnabled,
+        onRemoveBlockedPackage = viewModel::removeBlockedPackage
+    )
+}
+
+@Composable
+private fun AuditRoute(viewModel: DroidMcpViewModel) {
+    val auditLogs by viewModel.auditLogs.collectAsStateWithLifecycle()
+    val trafficEvents by viewModel.trafficEvents.collectAsStateWithLifecycle()
+
+    AuditInspectorScreen(
+        logs = auditLogs,
+        liveTraffic = trafficEvents,
+        onClearLogs = viewModel::clearAuditLogs,
+        onClearLiveTraffic = viewModel::clearTrafficStream,
+        onExportFile = viewModel::exportAuditLogsToFile
+    )
 }

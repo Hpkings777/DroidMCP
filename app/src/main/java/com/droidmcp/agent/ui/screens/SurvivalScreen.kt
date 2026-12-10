@@ -1,15 +1,18 @@
 package com.droidmcp.agent.ui.screens
 
+import android.app.StatusBarManager
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.drawable.Icon as AndroidIcon
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -35,23 +38,25 @@ import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DashboardCustomize
 import androidx.compose.material.icons.filled.HealthAndSafety
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -59,13 +64,18 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import com.droidmcp.agent.domain.PermissionSnapshot
 import com.droidmcp.agent.domain.SurvivalDiagnosticResult
 import com.droidmcp.agent.domain.WakeLockMode
+import com.droidmcp.agent.service.DroidMcpTileService
 import com.droidmcp.agent.service.PermissionInspector
 import com.droidmcp.agent.ui.theme.LiquidGlassCard
 import com.droidmcp.agent.ui.theme.LiquidSectionHeader
 import com.droidmcp.agent.ui.theme.StatusBadgePill
+import com.example.R
+import com.example.ui.theme.DotoDisplayFamily
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.LocalLiquidGlass
 
@@ -95,33 +105,42 @@ fun SurvivalScreen(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 116.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            item {
+            item(key = "survival_header", contentType = "header") {
                 Column {
                     Text(
-                        text = "Permissions & Survival",
-                        style = MaterialTheme.typography.headlineMedium,
+                        text = "SURVIVAL & HEALTH",
+                        style = MaterialTheme.typography.headlineSmall.copy(
+                            fontFamily = DotoDisplayFamily,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = 1.2.sp
+                        ),
                         color = palette.primaryText
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "Kill-proof Doze immunity, Accessibility bridge & overlay readiness",
-                        style = MaterialTheme.typography.bodySmall,
+                        text = "DOZE IMMUNITY // ACCESSIBILITY BRIDGE // QUICK TILE",
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 9.5.sp,
+                            letterSpacing = 0.7.sp
+                        ),
                         color = palette.mutedText
                     )
                 }
             }
 
-            // Health Score Ring Card
-            item {
+            // Tactile Minimal Health Ring Card (drawWithCache, dot-matrix %)
+            item(key = "health_ring", contentType = "health") {
                 val score = permissions.healthScore
                 val ringColor = when {
                     score >= 85 -> palette.emerald
                     score >= 55 -> palette.amber
-                    else -> palette.coral
+                    else -> palette.signalRed
                 }
+                val trackColor = palette.hairline
                 val animatedSweep by animateFloatAsState(
                     targetValue = (score / 100f) * 360f,
-                    animationSpec = spring(dampingRatio = 0.78f, stiffness = 260f),
+                    animationSpec = spring(dampingRatio = 0.82f, stiffness = 260f),
                     label = "healthRingSweep"
                 )
 
@@ -135,37 +154,46 @@ fun SurvivalScreen(
                         horizontalArrangement = Arrangement.spacedBy(18.dp)
                     ) {
                         Box(
-                            modifier = Modifier.size(102.dp),
+                            modifier = Modifier
+                                .size(98.dp)
+                                .drawWithCache {
+                                    val strokeWidth = 8.dp.toPx()
+                                    val stroke = Stroke(width = strokeWidth, cap = StrokeCap.Round)
+                                    onDrawBehind {
+                                        drawArc(
+                                            color = trackColor,
+                                            startAngle = -90f,
+                                            sweepAngle = 360f,
+                                            useCenter = false,
+                                            style = stroke
+                                        )
+                                        drawArc(
+                                            color = ringColor,
+                                            startAngle = -90f,
+                                            sweepAngle = animatedSweep.coerceAtLeast(8f),
+                                            useCenter = false,
+                                            style = stroke
+                                        )
+                                    }
+                                },
                             contentAlignment = Alignment.Center
                         ) {
-                            Canvas(modifier = Modifier.fillMaxSize()) {
-                                val stroke = 11.dp.toPx()
-                                drawArc(
-                                    color = ringColor.copy(alpha = 0.22f),
-                                    startAngle = -90f,
-                                    sweepAngle = 360f,
-                                    useCenter = false,
-                                    style = Stroke(width = stroke, cap = StrokeCap.Round)
-                                )
-                                drawArc(
-                                    brush = Brush.sweepGradient(
-                                        listOf(ringColor, palette.cyan, ringColor)
-                                    ),
-                                    startAngle = -90f,
-                                    sweepAngle = animatedSweep.coerceAtLeast(8f),
-                                    useCenter = false,
-                                    style = Stroke(width = stroke, cap = StrokeCap.Round)
-                                )
-                            }
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Text(
                                     text = "$score%",
-                                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.ExtraBold),
-                                    color = ringColor
+                                    style = MaterialTheme.typography.titleLarge.copy(
+                                        fontFamily = DotoDisplayFamily,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 23.sp
+                                    ),
+                                    color = palette.primaryText
                                 )
                                 Text(
-                                    text = "Health",
-                                    style = MaterialTheme.typography.labelMedium,
+                                    text = "READY",
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontFamily = JetBrainsMonoFamily,
+                                        fontSize = 9.sp
+                                    ),
                                     color = palette.mutedText
                                 )
                             }
@@ -192,15 +220,79 @@ fun SurvivalScreen(
                 }
             }
 
+            // Quick Settings Tile One-Tap Card
+            item(key = "quick_settings_tile", contentType = "tile") {
+                LiquidGlassCard(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(42.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(palette.surfaceElevated)
+                                .border(1.dp, palette.hairline, RoundedCornerShape(12.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.DashboardCustomize,
+                                contentDescription = null,
+                                tint = palette.signalRed,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Quick Settings Tile",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = palette.primaryText
+                            )
+                            Text(
+                                text = "Toggle the MCP server from Android's shade with one tap — even when DroidMCP is closed.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.mutedText
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+                    OutlinedButton(
+                        onClick = { requestAddQuickSettingsTile(context) },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("add_qs_tile_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DashboardCustomize,
+                            contentDescription = null,
+                            tint = palette.primaryText,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                "Add DroidMCP Tile to Quick Settings"
+                            } else {
+                                "How to Pin DroidMCP Tile"
+                            },
+                            color = palette.primaryText
+                        )
+                    }
+                }
+            }
+
             // 1-Tap Permission Cards
-            item {
+            item(key = "perm_section", contentType = "section") {
                 LiquidSectionHeader(
                     title = "Android System Capabilities",
                     subtitle = "Tap any card to jump directly to its Android system settings screen"
                 )
             }
 
-            item {
+            item(key = "perm_a11y", contentType = "perm") {
                 PermissionActionCard(
                     title = "Accessibility Service",
                     subtitle = "Enables UI tree inspection, gestures, text input & zero-prompt screenshots",
@@ -211,10 +303,10 @@ fun SurvivalScreen(
                 )
             }
 
-            item {
+            item(key = "perm_battery", contentType = "perm") {
                 PermissionActionCard(
                     title = "Battery Optimization Exemption",
-                    subtitle = "Prevents Android Doze and OEM killers from terminating Ktor & Ngrok",
+                    subtitle = "Prevents Android Doze and OEM killers from terminating Ktor & tunnels",
                     granted = permissions.batteryOptimizationIgnored,
                     icon = Icons.Default.BatteryChargingFull,
                     testTag = "perm_battery",
@@ -222,7 +314,7 @@ fun SurvivalScreen(
                 )
             }
 
-            item {
+            item(key = "perm_overlay", contentType = "perm") {
                 PermissionActionCard(
                     title = "Display Over Other Apps (Overlay)",
                     subtitle = "Powers the Dynamic Agent Pill & floating HITL approval cards",
@@ -233,7 +325,7 @@ fun SurvivalScreen(
                 )
             }
 
-            item {
+            item(key = "perm_notif_listener", contentType = "perm") {
                 PermissionActionCard(
                     title = "Notification Listener Bridge",
                     subtitle = "Allows MCP clients to inspect active notifications via read_notifications",
@@ -244,7 +336,7 @@ fun SurvivalScreen(
                 )
             }
 
-            item {
+            item(key = "perm_post_notif", contentType = "perm") {
                 PermissionActionCard(
                     title = "Post Notifications",
                     subtitle = "Displays persistent live status notification with Stop & Rotate Token actions",
@@ -261,7 +353,7 @@ fun SurvivalScreen(
                 )
             }
 
-            item {
+            item(key = "perm_adb", contentType = "adb") {
                 val adbCmd = permissionInspector.adbWriteSecureSettingsCommand()
                 LiquidGlassCard(
                     modifier = Modifier.fillMaxWidth().testTag("perm_write_secure_settings"),
@@ -283,8 +375,8 @@ fun SurvivalScreen(
                             Icon(
                                 imageVector = Icons.Default.Terminal,
                                 contentDescription = null,
-                                tint = if (permissions.writeSecureSettingsGranted) palette.emerald else palette.cyan,
-                                modifier = Modifier.size(22.dp)
+                                tint = if (permissions.writeSecureSettingsGranted) palette.emerald else palette.primaryText,
+                                modifier = Modifier.size(20.dp)
                             )
                             Spacer(modifier = Modifier.width(12.dp))
                             Column {
@@ -302,7 +394,7 @@ fun SurvivalScreen(
                         }
                         StatusBadgePill(
                             text = if (permissions.writeSecureSettingsGranted) "Granted" else "Copy ADB",
-                            color = if (permissions.writeSecureSettingsGranted) palette.emerald else palette.cyan
+                            color = if (permissions.writeSecureSettingsGranted) palette.emerald else palette.primaryText
                         )
                     }
                     Spacer(modifier = Modifier.height(10.dp))
@@ -311,14 +403,14 @@ fun SurvivalScreen(
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp))
                             .background(palette.codeSurface)
-                            .border(1.dp, palette.divider, RoundedCornerShape(10.dp))
+                            .border(1.dp, palette.hairline, RoundedCornerShape(10.dp))
                             .padding(horizontal = 10.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
                             text = adbCmd,
                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
-                            color = palette.cyan,
+                            color = palette.primaryText,
                             modifier = Modifier.weight(1f)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
@@ -333,19 +425,23 @@ fun SurvivalScreen(
             }
 
             // WakeLock Mode Selector
-            item {
+            item(key = "wakelock_selector", contentType = "wakelock") {
                 LiquidGlassCard(modifier = Modifier.fillMaxWidth()) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
                             imageVector = Icons.Default.Bolt,
                             contentDescription = null,
                             tint = palette.amber,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            "WakeLock & Wi-Fi Low-Latency Policy",
-                            style = MaterialTheme.typography.titleMedium,
+                            "WAKELOCK & WI-FI POLICY",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontFamily = JetBrainsMonoFamily,
+                                letterSpacing = 1.1.sp,
+                                fontWeight = FontWeight.Bold
+                            ),
                             color = palette.primaryText
                         )
                     }
@@ -353,19 +449,15 @@ fun SurvivalScreen(
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         WakeLockMode.entries.forEach { mode ->
                             val selected = wakeLockMode == mode
-                            val accent = if (selected) palette.cyan else palette.divider
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(
-                                        if (selected) palette.cyan.copy(alpha = if (palette.isDark) 0.20f else 0.14f)
-                                        else palette.codeSurface
-                                    )
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (selected) palette.invertedSurface else palette.codeSurface)
                                     .border(
                                         width = 1.dp,
-                                        color = if (selected) palette.cyan.copy(alpha = 0.75f) else accent,
-                                        shape = RoundedCornerShape(14.dp)
+                                        color = if (selected) palette.invertedSurface else palette.hairline,
+                                        shape = RoundedCornerShape(12.dp)
                                     )
                                     .clickable { onSelectWakeLockMode(mode) }
                                     .padding(14.dp)
@@ -376,13 +468,13 @@ fun SurvivalScreen(
                                     Text(
                                         text = mode.displayName,
                                         style = MaterialTheme.typography.titleSmall,
-                                        color = if (selected) palette.cyan else palette.primaryText
+                                        color = if (selected) palette.invertedText else palette.primaryText
                                     )
                                     Spacer(modifier = Modifier.height(2.dp))
                                     Text(
                                         text = mode.subtitle,
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = palette.mutedText
+                                        color = if (selected) palette.invertedText.copy(alpha = 0.78f) else palette.mutedText
                                     )
                                 }
                                 if (selected) {
@@ -390,8 +482,8 @@ fun SurvivalScreen(
                                     Icon(
                                         imageVector = Icons.Default.CheckCircle,
                                         contentDescription = "Selected",
-                                        tint = palette.cyan,
-                                        modifier = Modifier.size(22.dp)
+                                        tint = palette.invertedText,
+                                        modifier = Modifier.size(20.dp)
                                     )
                                 }
                             }
@@ -401,19 +493,23 @@ fun SurvivalScreen(
             }
 
             // Background Survival Diagnostic Card
-            item {
+            item(key = "diagnostic", contentType = "diagnostic") {
                 LiquidGlassCard(modifier = Modifier.fillMaxWidth()) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
                             imageVector = Icons.Default.HealthAndSafety,
                             contentDescription = null,
                             tint = palette.emerald,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            "Background Survival Diagnostic",
-                            style = MaterialTheme.typography.titleMedium,
+                            "SURVIVAL DIAGNOSTIC",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontFamily = JetBrainsMonoFamily,
+                                letterSpacing = 1.1.sp,
+                                fontWeight = FontWeight.Bold
+                            ),
                             color = palette.primaryText
                         )
                     }
@@ -427,22 +523,26 @@ fun SurvivalScreen(
                     Button(
                         onClick = onRunDiagnostic,
                         enabled = !runningDiagnostic,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = palette.invertedSurface,
+                            contentColor = palette.invertedText
+                        ),
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(50.dp)
                             .testTag("test_survival_button"),
-                        shape = RoundedCornerShape(14.dp)
+                        shape = RoundedCornerShape(12.dp)
                     ) {
                         if (runningDiagnostic) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(18.dp),
                                 strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.onPrimary
+                                color = palette.invertedText
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Running Survival Checks...")
+                            Text("RUNNING CHECKS...", style = MaterialTheme.typography.labelLarge.copy(fontFamily = JetBrainsMonoFamily))
                         } else {
-                            Text("Test Background Survival")
+                            Text("TEST BACKGROUND SURVIVAL", style = MaterialTheme.typography.labelLarge.copy(fontFamily = JetBrainsMonoFamily))
                         }
                     }
 
@@ -451,9 +551,9 @@ fun SurvivalScreen(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
+                                .clip(RoundedCornerShape(12.dp))
                                 .background(palette.codeSurface)
-                                .border(1.dp, palette.divider, RoundedCornerShape(14.dp))
+                                .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
                                 .padding(12.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
@@ -465,11 +565,11 @@ fun SurvivalScreen(
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 StatusBadgePill(
                                     text = if (diagnosticResult.healthEndpointOk) "/health ${diagnosticResult.healthLatencyMs}ms" else "/health down",
-                                    color = if (diagnosticResult.healthEndpointOk) palette.emerald else palette.coral
+                                    color = if (diagnosticResult.healthEndpointOk) palette.emerald else palette.signalRed
                                 )
                                 StatusBadgePill(
                                     text = if (diagnosticResult.watchdogScheduled) "Watchdog Armed" else "Watchdog Idle",
-                                    color = if (diagnosticResult.watchdogScheduled) palette.cyan else palette.amber
+                                    color = if (diagnosticResult.watchdogScheduled) palette.emerald else palette.amber
                                 )
                             }
                         }
@@ -494,9 +594,8 @@ private fun PermissionActionCard(
 
     LiquidGlassCard(
         modifier = Modifier.fillMaxWidth().testTag(testTag),
-        cornerRadius = 20.dp,
-        contentPadding = 16.dp,
-        accentBorder = badgeColor.copy(alpha = 0.55f),
+        cornerRadius = 16.dp,
+        contentPadding = 15.dp,
         onClick = onClick
     ) {
         Row(
@@ -505,17 +604,17 @@ private fun PermissionActionCard(
         ) {
             Box(
                 modifier = Modifier
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(badgeColor.copy(alpha = 0.18f))
-                    .border(1.dp, badgeColor.copy(alpha = 0.45f), RoundedCornerShape(14.dp)),
+                    .size(42.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.surfaceElevated)
+                    .border(1.dp, badgeColor.copy(alpha = 0.45f), RoundedCornerShape(12.dp)),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = icon,
                     contentDescription = title,
                     tint = badgeColor,
-                    modifier = Modifier.size(22.dp)
+                    modifier = Modifier.size(20.dp)
                 )
             }
             Spacer(modifier = Modifier.width(12.dp))
@@ -540,6 +639,44 @@ private fun PermissionActionCard(
             }
         }
     }
+}
+
+private fun requestAddQuickSettingsTile(context: Context) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val statusBarManager = context.getSystemService(StatusBarManager::class.java)
+        if (statusBarManager != null) {
+            runCatching {
+                statusBarManager.requestAddTileService(
+                    ComponentName(context, DroidMcpTileService::class.java),
+                    "DroidMCP",
+                    AndroidIcon.createWithResource(context, R.drawable.ic_stat_droidmcp),
+                    ContextCompat.getMainExecutor(context)
+                ) { resultCode ->
+                    val message = when (resultCode) {
+                        StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ->
+                            "DroidMCP Quick Settings tile added"
+                        StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED ->
+                            "DroidMCP tile is already in Quick Settings"
+                        else ->
+                            "You can pin DroidMCP anytime from the Quick Settings edit panel"
+                    }
+                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                }
+            }.onFailure {
+                Toast.makeText(
+                    context,
+                    "Swipe down Quick Settings, tap Edit, and drag DroidMCP into your active tiles.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            return
+        }
+    }
+    Toast.makeText(
+        context,
+        "Swipe down Quick Settings, tap Edit, and drag DroidMCP into your active tiles.",
+        Toast.LENGTH_LONG
+    ).show()
 }
 
 private fun launchSettingsSafely(context: Context, intent: Intent) {

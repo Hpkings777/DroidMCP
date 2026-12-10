@@ -2,31 +2,41 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Deep Space Obsidian Liquid Glass Palette
-val ObsidianDeep = Color(0xFF040711)
-val ObsidianSurface = Color(0xFF0B1222)
-val ObsidianCard = Color(0xFF101A2F)
-val ObsidianElevated = Color(0xFF16223D)
-val IceTextPrimary = Color(0xFFF8FAFF)
-val IceTextSecondary = Color(0xFFC0D0EA)
+// Tactile Minimal — Obsidian OLED Dark Palette (Nothing OS inspired)
+val ObsidianDeep = Color(0xFF000000)
+val ObsidianSurface = Color(0xFF0A0A0C)
+val ObsidianCard = Color(0xFF111114)
+val ObsidianElevated = Color(0xFF18181D)
+val ObsidianHairline = Color(0xFF26262D)
+val IceTextPrimary = Color(0xFFFAFAFA)
+val IceTextSecondary = Color(0xFF9A9AA6)
 
-// Luminous Daylight Crystal Palette
-val FrostCanvas = Color(0xFFE7F0FC)
-val FrostSurface = Color(0xFFF8FBFF)
+// Tactile Minimal — Warm Hardware Chalk Light Palette
+val FrostCanvas = Color(0xFFF3F3F0)
+val FrostSurface = Color(0xFFFAF9F6)
 val FrostCard = Color(0xFFFFFFFF)
-val SlateInkPrimary = Color(0xFF091122)
-val SlateInkSecondary = Color(0xFF3A4B66)
+val FrostHairline = Color(0xFFD8D8D1)
+val SlateInkPrimary = Color(0xFF0B0B0D)
+val SlateInkSecondary = Color(0xFF595962)
 
-// Vibrant Saturated Spectral Accents (Hydrated Glass Jewel Tones)
-val LiquidCyan = Color(0xFF38BDF8)
-val LiquidElectricBlue = Color(0xFF2563EB)
-val LiquidBlue = Color(0xFF3B82F6)
-val LiquidEmerald = Color(0xFF10B981)
-val LiquidMint = Color(0xFF34D399)
-val LiquidTeal = Color(0xFF2DD4BF)
-val LiquidAmber = Color(0xFFFBBF24)
-val LiquidOrange = Color(0xFFF97316)
-val LiquidCoral = Color(0xFFFB7185)
-val LiquidIndigo = Color(0xFF818CF8)
-val LiquidViolet = Color(0xFFA78BFA)
-val LiquidSlate = Color(0xFF94A3B8)
+// Signature Signal Red & Restrained Hardware Status LEDs
+val SignalRed = Color(0xFFFF2D20)
+val SignalRedLight = Color(0xFFE11D1D)
+val LedGreen = Color(0xFF22C55E)
+val LedGreenLight = Color(0xFF15803D)
+val LedAmber = Color(0xFFF59E0B)
+val LedAmberLight = Color(0xFFB45309)
+
+// Semantic aliases preserved for clean cross-module references
+val LiquidCyan = Color(0xFFFAFAFA)
+val LiquidElectricBlue = Color(0xFFE4E4E7)
+val LiquidBlue = Color(0xFFD4D4D8)
+val LiquidEmerald = LedGreen
+val LiquidMint = LedGreen
+val LiquidTeal = Color(0xFF22C55E)
+val LiquidAmber = LedAmber
+val LiquidOrange = SignalRed
+val LiquidCoral = SignalRed
+val LiquidIndigo = Color(0xFFA1A1AA)
+val LiquidViolet = Color(0xFFD4D4D8)
+val LiquidSlate = Color(0xFF71717A)

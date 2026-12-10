@@ -101,20 +101,31 @@ class McpHostForegroundService : Service() {
                     overlayController.attachIfPermitted()
                     WatchdogWorker.schedulePeriodic(applicationContext)
 
-                    val canAutoStartTunnel = cfg.ngrokAutoStart && when (cfg.tunnelProvider) {
-                        TunnelProviderType.NGROK -> cfg.ngrokAuthToken.isNotBlank()
-                        TunnelProviderType.SSH_LOCALHOST_RUN, TunnelProviderType.SSH_SERVEO -> true
-                        TunnelProviderType.LOCALHOST_ONLY -> false
-                    }
+                    val canAutoStartTunnel = cfg.ngrokAutoStart &&
+                        cfg.mcpBearerToken.trim().length >= 16 &&
+                        when (cfg.tunnelProvider) {
+                            TunnelProviderType.NGROK -> cfg.ngrokAuthToken.isNotBlank()
+                            TunnelProviderType.SSH_PINGGY,
+                            TunnelProviderType.SSH_LOCALHOST_RUN,
+                            TunnelProviderType.SSH_SERVEO,
+                            TunnelProviderType.CLOUDFLARE -> true
+                            TunnelProviderType.LOCALHOST_ONLY -> false
+                        }
                     if (canAutoStartTunnel) {
+                        val (providerToken, providerDomain) = when (cfg.tunnelProvider) {
+                            TunnelProviderType.CLOUDFLARE -> cfg.cloudflareTunnelToken to cfg.cloudflareHostname
+                            else -> cfg.ngrokAuthToken to cfg.ngrokCustomDomain
+                        }
                         tunnelManager.start(
                             providerType = cfg.tunnelProvider,
                             port = cfg.localPort,
-                            authToken = cfg.ngrokAuthToken,
-                            customDomain = cfg.ngrokCustomDomain
+                            authToken = providerToken,
+                            customDomain = providerDomain,
+                            mcpBearerToken = cfg.mcpBearerToken
                         )
                     }
                     updateOngoingNotification()
+                    DroidMcpTileService.requestTileSync(applicationContext)
                 }
                 return START_STICKY
             }
@@ -144,6 +155,7 @@ class McpHostForegroundService : Service() {
         tunnelManager.stop()
         overlayController.detach()
         releaseLocks()
+        DroidMcpTileService.requestTileSync(applicationContext)
     }
 
     private fun observeNotificationUpdates() {

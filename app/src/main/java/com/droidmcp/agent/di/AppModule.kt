@@ -11,6 +11,7 @@ import com.droidmcp.agent.data.db.DroidMcpDatabase
 import com.droidmcp.agent.data.db.ToolPolicyDao
 import com.droidmcp.agent.mcp.McpHttpServer
 import com.droidmcp.agent.mcp.McpJsonRpcHandler
+import com.droidmcp.agent.mcp.McpTrafficBus
 import com.droidmcp.agent.security.AccessControlEngine
 import com.droidmcp.agent.security.AgentActivityBus
 import com.droidmcp.agent.security.AuditSink
@@ -82,14 +83,16 @@ object AppModule {
         auditSink: AuditSink,
         hitlPrompter: HitlPrompter,
         toolExecutor: DeviceToolExecutor,
-        activityBus: AgentActivityBus
+        activityBus: AgentActivityBus,
+        trafficBus: McpTrafficBus
     ): AccessControlEngine = AccessControlEngine(
         configProvider = { configStore.config.value },
         policyProvider = policyProvider,
         auditSink = auditSink,
         hitlPrompter = hitlPrompter,
         toolExecutor = toolExecutor,
-        activityBus = activityBus
+        activityBus = activityBus,
+        trafficBus = trafficBus
     )
 
     @Provides
