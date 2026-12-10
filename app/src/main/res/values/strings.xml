@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">DroidMCP</string>
+    <string name="accessibility_service_description">DroidMCP uses Accessibility services to read the on-screen UI tree, perform user-approved gestures (taps, swipes, text entry), and capture zero-prompt screenshots for connected Model Context Protocol (MCP) clients.</string>
+    <string name="notification_channel_name">DroidMCP Host Engine</string>
+    <string name="notification_channel_desc">Persistent status and quick controls for the local and Ngrok-tunneled MCP server.</string>
+    <string name="notification_listener_label">DroidMCP Notification Bridge</string>
+    <string name="tab_dashboard">Dashboard</string>
+    <string name="tab_survival">Survival</string>
+    <string name="tab_tools">Tools</string>
+    <string name="tab_audit">Audit</string>
+</resources>

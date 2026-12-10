@@ -1,0 +1,457 @@
+package com.droidmcp.agent.mcp
+
+import com.droidmcp.agent.domain.McpToolSpec
+import com.droidmcp.agent.domain.ToolCategory
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
+
+object McpToolCatalog {
+
+    val allTools: List<McpToolSpec> = listOf(
+        // ==================== PERCEPTION ====================
+        McpToolSpec(
+            name = "get_accessibility_tree",
+            category = ToolCategory.PERCEPTION,
+            description = "Captures the live Android UI accessibility hierarchy across active windows with deterministic node_ids (n_0, n_1, ...) and screen bounds.",
+            requiredPermission = "Accessibility",
+            defaultEnabled = true,
+            defaultRequiresHitl = false,
+            isMutating = false,
+            isPrivacySensitive = true,
+            sampleArgsJson = """{"interactive_only": true, "max_depth": 18}""",
+            inputSchema = schema(
+                properties = buildJsonObject {
+                    putJsonObject("interactive_only") {
+                        put("type", "boolean")
+                        put("description", "Prune non-interactive layout containers to minimize LLM tokens (default: true).")
+                    }
+                    putJsonObject("max_depth") {
+                        put("type", "integer")
+                        put("description", "Maximum tree traversal depth (1-50, default: 20).")
+                    }
+                }
+            )
+        ),
+        McpToolSpec(
+            name = "find_nodes",
+            category = ToolCategory.PERCEPTION,
+            description = "Searches the active UI hierarchy for nodes matching text, contentDescription, resource ID, or class name.",
+            requiredPermission = "Accessibility",
+            defaultEnabled = true,
+            defaultRequiresHitl = false,
+            isMutating = false,
+            isPrivacySensitive = true,
+            sampleArgsJson = """{"query": "Search", "match_by": "any"}""",
+            inputSchema = schema(
+                required = listOf("query"),
+                properties = buildJsonObject {
+                    putJsonObject("query") {
+                        put("type", "string")
+                        put("description", "Case-insensitive substring to search for.")
+                    }
+                    putJsonObject("match_by") {
+                        put("type", "string")
+                        put("enum", buildJsonArray {
+                            add(JsonPrimitive("any"))
+                            add(JsonPrimitive("text"))
+                            add(JsonPrimitive("id"))
+                            add(JsonPrimitive("desc"))
+                            add(JsonPrimitive("class"))
+                        })
+                        put("description", "Field to match against (default: any).")
+                    }
+                }
+            )
+        ),
+        McpToolSpec(
+            name = "wait_for_element",
+            category = ToolCategory.PERCEPTION,
+            description = "Polls the UI tree until a node matching query appears or timeout_ms elapses.",
+            requiredPermission = "Accessibility",
+            defaultEnabled = true,
+            defaultRequiresHitl = false,
+            isMutating = false,
+            isPrivacySensitive = true,
+            sampleArgsJson = """{"query": "Continue", "timeout_ms": 4000, "poll_interval_ms": 250}""",
+            inputSchema = schema(
+                required = listOf("query"),
+                properties = buildJsonObject {
+                    putJsonObject("query") {
+                        put("type", "string")
+                        put("description", "Text, contentDescription, or resource ID substring to await.")
+                    }
+                    putJsonObject("match_by") {
+                        put("type", "string")
+                        put("description", "any | text | id | desc | class (default: any).")
+                    }
+                    putJsonObject("timeout_ms") {
+                        put("type", "integer")
+                        put("description", "Timeout in milliseconds (default: 5000, max: 30000).")
+                    }
+                    putJsonObject("poll_interval_ms") {
+                        put("type", "integer")
+                        put("description", "Polling interval in milliseconds (default: 250).")
+                    }
+                }
+            )
+        ),
+        McpToolSpec(
+            name = "take_screenshot",
+            category = ToolCategory.PERCEPTION,
+            description = "Captures a zero-prompt screenshot via AccessibilityService (Android 11+) and returns Base64 image data plus scaled dimensions.",
+            requiredPermission = "Accessibility",
+            defaultEnabled = true,
+            defaultRequiresHitl = false,
+            isMutating = false,
+            isPrivacySensitive = true,
+            sampleArgsJson = """{"scale": 0.5, "quality": 75, "format": "jpeg"}""",
+            inputSchema = schema(
+                properties = buildJsonObject {
+                    putJsonObject("scale") {
+                        put("type", "number")
+                        put("description", "Proportional downscale factor between 0.2 and 1.0 (default: 0.5).")
+                    }
+                    putJsonObject("quality") {
+                        put("type", "integer")
+                        put("description", "Compression quality 30-100 (default: 75).")
+                    }
+                    putJsonObject("format") {
+                        put("type", "string")
+                        put("enum", buildJsonArray {
+                            add(JsonPrimitive("jpeg"))
+                            add(JsonPrimitive("webp"))
+                        })
+                        put("description", "Image output format (default: jpeg).")
+                    }
+                }
+            )
+        ),
+
+        // ==================== ACTION ====================
+        McpToolSpec(
+            name = "tap",
+            category = ToolCategory.ACTION,
+            description = "Dispatches a natural human-timed tap gesture at a cached node_id center or explicit (x, y) coordinates.",
+            requiredPermission = "Accessibility",
+            defaultEnabled = true,
+            defaultRequiresHitl = false,
+            isMutating = true,
+            isPrivacySensitive = false,
+            sampleArgsJson = """{"x": 540, "y": 1100}""",
+            inputSchema = schema(
+                properties = buildJsonObject {
+                    putJsonObject("node_id") {
+                        put("type", "string")
+                        put("description", "Deterministic node_id from get_accessibility_tree / find_nodes.")
+                    }
+                    putJsonObject("x") {
+                        put("type", "integer")
+                        put("description", "Explicit screen X coordinate in pixels.")
+                    }
+                    putJsonObject("y") {
+                        put("type", "integer")
+                        put("description", "Explicit screen Y coordinate in pixels.")
+                    }
+                }
+            )
+        ),
+        McpToolSpec(
+            name = "double_tap",
+            category = ToolCategory.ACTION,
+            description = "Performs a natural double-tap gesture on a target node_id or screen coordinate.",
+            requiredPermission = "Accessibility",
+            defaultEnabled = true,
+            defaultRequiresHitl = false,
+            isMutating = true,
+            isPrivacySensitive = false,
+            sampleArgsJson = """{"x": 540, "y": 1100, "interval_ms": 110}""",
+            inputSchema = schema(
+                properties = buildJsonObject {
+                    putJsonObject("node_id") {
+                        put("type", "string")
+                        put("description", "Target node_id from latest accessibility tree.")
+                    }
+                    putJsonObject("x") {
+                        put("type", "integer")
+                        put("description", "Screen X coordinate.")
+                    }
+                    putJsonObject("y") {
+                        put("type", "integer")
+                        put("description", "Screen Y coordinate.")
+                    }
+                    putJsonObject("interval_ms") {
+                        put("type", "integer")
+                        put("description", "Delay between taps in ms (default: 110).")
+                    }
+                }
+            )
+        ),
+        McpToolSpec(
+            name = "long_press",
+            category = ToolCategory.ACTION,
+            description = "Presses and holds a target node_id or screen coordinate to trigger context menus or drag handles.",
+            requiredPermission = "Accessibility",
+            defaultEnabled = true,
+            defaultRequiresHitl = false,
+            isMutating = true,
+            isPrivacySensitive = false,
+            sampleArgsJson = """{"x": 540, "y": 1100, "duration_ms": 650}""",
+            inputSchema = schema(
+                properties = buildJsonObject {
+                    putJsonObject("node_id") {
+                        put("type", "string")
+                        put("description", "Target node_id.")
+                    }
+                    putJsonObject("x") {
+                        put("type", "integer")
+                        put("description", "Screen X coordinate.")
+                    }
+                    putJsonObject("y") {
+                        put("type", "integer")
+                        put("description", "Screen Y coordinate.")
+                    }
+                    putJsonObject("duration_ms") {
+                        put("type", "integer")
+                        put("description", "Hold duration in ms (300-3000, default: 650).")
+                    }
+                }
+            )
+        ),
+        McpToolSpec(
+            name = "swipe",
+            category = ToolCategory.ACTION,
+            description = "Performs a smooth curved swipe gesture by direction (up, down, left, right) or explicit start/end coordinates.",
+            requiredPermission = "Accessibility",
+            defaultEnabled = true,
+            defaultRequiresHitl = false,
+            isMutating = true,
+            isPrivacySensitive = false,
+            sampleArgsJson = """{"direction": "up", "duration_ms": 320}""",
+            inputSchema = schema(
+                properties = buildJsonObject {
+                    putJsonObject("direction") {
+                        put("type", "string")
+                        put("enum", buildJsonArray {
+                            add(JsonPrimitive("up"))
+                            add(JsonPrimitive("down"))
+                            add(JsonPrimitive("left"))
+                            add(JsonPrimitive("right"))
+                        })
+                        put("description", "Directional swipe computed dynamically from display dimensions.")
+                    }
+                    putJsonObject("start_x") { put("type", "integer") }
+                    putJsonObject("start_y") { put("type", "integer") }
+                    putJsonObject("end_x") { put("type", "integer") }
+                    putJsonObject("end_y") { put("type", "integer") }
+                    putJsonObject("duration_ms") {
+                        put("type", "integer")
+                        put("description", "Swipe duration in milliseconds (120-2000, default: 320).")
+                    }
+                }
+            )
+        ),
+        McpToolSpec(
+            name = "input_text",
+            category = ToolCategory.ACTION,
+            description = "Enters text into a focused or target node_id via ACTION_SET_TEXT, automatically falling back to clipboard paste for WebViews/custom editors.",
+            requiredPermission = "Accessibility",
+            defaultEnabled = true,
+            defaultRequiresHitl = true,
+            isMutating = true,
+            isPrivacySensitive = true,
+            sampleArgsJson = """{"text": "Hello from DroidMCP", "clear_existing": false}""",
+            inputSchema = schema(
+                required = listOf("text"),
+                properties = buildJsonObject {
+                    putJsonObject("text") {
+                        put("type", "string")
+                        put("description", "Text string to type into the target field.")
+                    }
+                    putJsonObject("node_id") {
+                        put("type", "string")
+                        put("description", "Optional node_id to focus before entering text.")
+                    }
+                    putJsonObject("clear_existing") {
+                        put("type", "boolean")
+                        put("description", "Whether to clear existing text first (default: false).")
+                    }
+                }
+            )
+        ),
+        McpToolSpec(
+            name = "press_key",
+            category = ToolCategory.ACTION,
+            description = "Triggers global Android navigation or system actions (back, home, recents, notifications, quick_settings, power_dialog, lock_screen, enter).",
+            requiredPermission = "Accessibility",
+            defaultEnabled = true,
+            defaultRequiresHitl = false,
+            isMutating = true,
+            isPrivacySensitive = false,
+            sampleArgsJson = """{"key": "home"}""",
+            inputSchema = schema(
+                required = listOf("key"),
+                properties = buildJsonObject {
+                    putJsonObject("key") {
+                        put("type", "string")
+                        put("enum", buildJsonArray {
+                            add(JsonPrimitive("back"))
+                            add(JsonPrimitive("home"))
+                            add(JsonPrimitive("recents"))
+                            add(JsonPrimitive("notifications"))
+                            add(JsonPrimitive("quick_settings"))
+                            add(JsonPrimitive("power_dialog"))
+                            add(JsonPrimitive("lock_screen"))
+                            add(JsonPrimitive("enter"))
+                        })
+                        put("description", "Global Android key or action to invoke.")
+                    }
+                }
+            )
+        ),
+
+        // ==================== SYSTEM ====================
+        McpToolSpec(
+            name = "launch_app",
+            category = ToolCategory.SYSTEM,
+            description = "Launches an installed Android application by its package name.",
+            requiredPermission = "Query Packages",
+            defaultEnabled = true,
+            defaultRequiresHitl = false,
+            isMutating = true,
+            isPrivacySensitive = false,
+            sampleArgsJson = """{"package_name": "com.android.settings"}""",
+            inputSchema = schema(
+                required = listOf("package_name"),
+                properties = buildJsonObject {
+                    putJsonObject("package_name") {
+                        put("type", "string")
+                        put("description", "Exact Android package name (e.g. com.android.settings).")
+                    }
+                }
+            )
+        ),
+        McpToolSpec(
+            name = "open_url",
+            category = ToolCategory.SYSTEM,
+            description = "Opens an http:// or https:// URL in the device's default browser or deep-link handler.",
+            requiredPermission = "Standard Intent",
+            defaultEnabled = true,
+            defaultRequiresHitl = true,
+            isMutating = true,
+            isPrivacySensitive = false,
+            sampleArgsJson = """{"url": "https://modelcontextprotocol.io"}""",
+            inputSchema = schema(
+                required = listOf("url"),
+                properties = buildJsonObject {
+                    putJsonObject("url") {
+                        put("type", "string")
+                        put("description", "Valid http:// or https:// URL to open.")
+                    }
+                }
+            )
+        ),
+        McpToolSpec(
+            name = "get_device_state",
+            category = ToolCategory.SYSTEM,
+            description = "Returns battery percentage, charging state, Wi-Fi/cellular status, screen lock/awake state, foreground app package, display metrics, and OS info.",
+            requiredPermission = "None",
+            defaultEnabled = true,
+            defaultRequiresHitl = false,
+            isMutating = false,
+            isPrivacySensitive = false,
+            sampleArgsJson = "{}",
+            inputSchema = schema(properties = buildJsonObject {})
+        ),
+        McpToolSpec(
+            name = "read_notifications",
+            category = ToolCategory.SYSTEM,
+            description = "Reads active status-bar notifications via McpNotificationListenerService.",
+            requiredPermission = "Notification Access",
+            defaultEnabled = true,
+            defaultRequiresHitl = false,
+            isMutating = false,
+            isPrivacySensitive = false,
+            sampleArgsJson = """{"limit": 15}""",
+            inputSchema = schema(
+                properties = buildJsonObject {
+                    putJsonObject("limit") {
+                        put("type", "integer")
+                        put("description", "Max notifications to return (1-100, default: 25).")
+                    }
+                }
+            )
+        ),
+        McpToolSpec(
+            name = "clipboard_io",
+            category = ToolCategory.SYSTEM,
+            description = "Reads or writes plain text on the Android system clipboard.",
+            requiredPermission = "Clipboard",
+            defaultEnabled = true,
+            defaultRequiresHitl = false,
+            isMutating = false,
+            isPrivacySensitive = false,
+            sampleArgsJson = """{"action": "read"}""",
+            inputSchema = schema(
+                required = listOf("action"),
+                properties = buildJsonObject {
+                    putJsonObject("action") {
+                        put("type", "string")
+                        put("enum", buildJsonArray {
+                            add(JsonPrimitive("read"))
+                            add(JsonPrimitive("write"))
+                        })
+                        put("description", "Either 'read' or 'write'.")
+                    }
+                    putJsonObject("text") {
+                        put("type", "string")
+                        put("description", "Text to copy to clipboard when action is 'write'.")
+                    }
+                }
+            )
+        ),
+        McpToolSpec(
+            name = "list_installed_apps",
+            category = ToolCategory.SYSTEM,
+            description = "Lists launchable installed applications with package names and human-readable labels.",
+            requiredPermission = "Query Packages",
+            defaultEnabled = true,
+            defaultRequiresHitl = false,
+            isMutating = false,
+            isPrivacySensitive = false,
+            sampleArgsJson = """{"include_system": false, "query": ""}""",
+            inputSchema = schema(
+                properties = buildJsonObject {
+                    putJsonObject("include_system") {
+                        put("type", "boolean")
+                        put("description", "Include pre-installed system apps (default: false).")
+                    }
+                    putJsonObject("query") {
+                        put("type", "string")
+                        put("description", "Optional filter substring matching app label or package name.")
+                    }
+                }
+            )
+        )
+    )
+
+    private val byName: Map<String, McpToolSpec> = allTools.associateBy { it.name }
+
+    fun find(name: String): McpToolSpec? = byName[name]
+
+    private fun schema(
+        properties: JsonObject,
+        required: List<String> = emptyList()
+    ): JsonObject = buildJsonObject {
+        put("type", "object")
+        put("properties", properties)
+        if (required.isNotEmpty()) {
+            put("required", buildJsonArray {
+                required.forEach { add(JsonPrimitive(it)) }
+            })
+        }
+    }
+}

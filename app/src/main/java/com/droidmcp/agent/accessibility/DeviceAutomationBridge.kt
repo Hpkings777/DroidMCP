@@ -1,0 +1,812 @@
+package com.droidmcp.agent.accessibility
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.app.KeyguardManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.Path
+import android.graphics.Rect
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.os.BatteryManager
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.os.SystemClock
+import android.util.Base64
+import android.util.DisplayMetrics
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityNodeInfo
+import com.droidmcp.agent.service.McpNotificationListenerService
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.floatOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import java.io.ByteArrayOutputStream
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlin.math.roundToInt
+
+@Serializable
+data class McpContentItem(
+    val type: String,
+    val text: String? = null,
+    val data: String? = null,
+    val mimeType: String? = null
+)
+
+data class ToolExecutionResult(
+    val isError: Boolean,
+    val content: List<McpContentItem>,
+    val summary: String
+)
+
+interface DeviceToolExecutor {
+    fun getForegroundPackage(): String?
+    suspend fun executeTool(toolName: String, args: JsonObject): ToolExecutionResult
+}
+
+@Singleton
+class DeviceAutomationBridge @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val treeSerializer: AccessibilityTreeSerializer
+) : DeviceToolExecutor {
+
+    private val json = Json {
+        encodeDefaults = true
+        prettyPrint = false
+        ignoreUnknownKeys = true
+    }
+
+    override fun getForegroundPackage(): String? {
+        val svc = McpAccessibilityService.instance
+        val livePkg = runCatching { svc?.rootInActiveWindow?.packageName?.toString() }.getOrNull()
+        return livePkg?.takeIf { it.isNotBlank() }
+            ?: McpAccessibilityService.currentForegroundPackage.value
+    }
+
+    override suspend fun executeTool(toolName: String, args: JsonObject): ToolExecutionResult {
+        return when (toolName) {
+            "get_accessibility_tree" -> getAccessibilityTree(args)
+            "find_nodes" -> findNodes(args)
+            "wait_for_element" -> waitForElement(args)
+            "take_screenshot" -> takeScreenshot(args)
+            "tap" -> performTap(args)
+            "double_tap" -> performDoubleTap(args)
+            "long_press" -> performLongPress(args)
+            "swipe" -> performSwipe(args)
+            "input_text" -> performInputText(args)
+            "press_key" -> performPressKey(args)
+            "launch_app" -> launchApp(args)
+            "open_url" -> openUrl(args)
+            "get_device_state" -> getDeviceState()
+            "read_notifications" -> readNotifications(args)
+            "clipboard_io" -> clipboardIo(args)
+            "list_installed_apps" -> listInstalledApps(args)
+            else -> errorResult("Unknown MCP tool: $toolName")
+        }
+    }
+
+    private fun requireAccessibilityService(): McpAccessibilityService? =
+        McpAccessibilityService.instance
+
+    private suspend fun getAccessibilityTree(args: JsonObject): ToolExecutionResult {
+        val svc = requireAccessibilityService()
+            ?: return errorResult("ERR_ACCESSIBILITY_DISABLED: Enable DroidMCP Accessibility Service in Android Settings.")
+        val interactiveOnly = args.boolArg("interactive_only", true)
+        val maxDepth = args.intArg("max_depth", 20).coerceIn(1, 50)
+
+        val payload = withContext(Dispatchers.Default) {
+            val rawNodes = treeSerializer.fromAccessibilityNodes(svc.getAllWindowRoots(), maxDepth)
+            treeSerializer.serialize(
+                rawRoots = rawNodes,
+                foregroundPackage = getForegroundPackage(),
+                interactiveOnly = interactiveOnly,
+                maxDepth = maxDepth
+            )
+        }
+        return textResult(
+            text = json.encodeToString(payload),
+            summary = "Captured ${payload.totalNodes} UI nodes (${payload.foregroundPackage ?: "unknown"})"
+        )
+    }
+
+    private suspend fun findNodes(args: JsonObject): ToolExecutionResult {
+        val svc = requireAccessibilityService()
+            ?: return errorResult("ERR_ACCESSIBILITY_DISABLED: Enable DroidMCP Accessibility Service.")
+        val query = args.stringArg("query").orEmpty()
+        if (query.isBlank()) return errorResult("Missing required argument: 'query'.")
+        val matchBy = args.stringArg("match_by") ?: "any"
+
+        val matches = withContext(Dispatchers.Default) {
+            val rawNodes = treeSerializer.fromAccessibilityNodes(svc.getAllWindowRoots(), 25)
+            val tree = treeSerializer.serialize(
+                rawRoots = rawNodes,
+                foregroundPackage = getForegroundPackage(),
+                interactiveOnly = false,
+                maxDepth = 25
+            )
+            treeSerializer.findMatchingNodes(tree, query, matchBy)
+        }
+        val body = buildJsonObject {
+            put("query", query)
+            put("match_by", matchBy)
+            put("count", matches.size)
+            put("matches", json.parseToJsonElement(json.encodeToString(matches)))
+        }
+        return textResult(body.toString(), "Found ${matches.size} nodes matching '$query'")
+    }
+
+    private suspend fun waitForElement(args: JsonObject): ToolExecutionResult {
+        val svc = requireAccessibilityService()
+            ?: return errorResult("ERR_ACCESSIBILITY_DISABLED: Enable DroidMCP Accessibility Service.")
+        val query = args.stringArg("query").orEmpty()
+        if (query.isBlank()) return errorResult("Missing required argument: 'query'.")
+        val matchBy = args.stringArg("match_by") ?: "any"
+        val timeoutMs = args.longArg("timeout_ms", 5_000L).coerceIn(250L, 30_000L)
+        val pollMs = args.longArg("poll_interval_ms", 250L).coerceIn(100L, 2_000L)
+
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        while (SystemClock.elapsedRealtime() <= deadline) {
+            val matches = withContext(Dispatchers.Default) {
+                val rawNodes = treeSerializer.fromAccessibilityNodes(svc.getAllWindowRoots(), 25)
+                val tree = treeSerializer.serialize(
+                    rawRoots = rawNodes,
+                    foregroundPackage = getForegroundPackage(),
+                    interactiveOnly = false,
+                    maxDepth = 25
+                )
+                treeSerializer.findMatchingNodes(tree, query, matchBy)
+            }
+            if (matches.isNotEmpty()) {
+                val payload = buildJsonObject {
+                    put("found", true)
+                    put("query", query)
+                    put("matches", json.parseToJsonElement(json.encodeToString(matches)))
+                }
+                return textResult(payload.toString(), "Element '$query' appeared (${matches.size} match)")
+            }
+            delay(pollMs)
+        }
+        val timeoutPayload = buildJsonObject {
+            put("found", false)
+            put("query", query)
+            put("timeout_ms", timeoutMs)
+        }
+        return ToolExecutionResult(
+            isError = true,
+            content = listOf(McpContentItem(type = "text", text = timeoutPayload.toString())),
+            summary = "Timed out waiting for '$query' after ${timeoutMs}ms"
+        )
+    }
+
+    private suspend fun takeScreenshot(args: JsonObject): ToolExecutionResult {
+        val svc = requireAccessibilityService()
+            ?: return errorResult("ERR_ACCESSIBILITY_DISABLED: Enable DroidMCP Accessibility Service.")
+        val scale = args.floatArg("scale", 0.5f).coerceIn(0.2f, 1.0f)
+        val quality = args.intArg("quality", 75).coerceIn(30, 100)
+        val format = args.stringArg("format")?.lowercase() ?: "jpeg"
+
+        val captureResult = svc.captureScreenshotBitmap()
+        val rawBitmap = captureResult.getOrElse { err ->
+            return errorResult("ERR_SCREENSHOT_FAILED: ${err.message}")
+        }
+
+        return withContext(Dispatchers.Default) {
+            var scaledBitmap: Bitmap? = null
+            try {
+                val targetW = (rawBitmap.width * scale).roundToInt().coerceAtLeast(1)
+                val targetH = (rawBitmap.height * scale).roundToInt().coerceAtLeast(1)
+                val outputBitmap = if (scale < 0.99f) {
+                    Bitmap.createScaledBitmap(rawBitmap, targetW, targetH, true).also {
+                        scaledBitmap = it
+                    }
+                } else {
+                    rawBitmap
+                }
+                val stream = ByteArrayOutputStream()
+                val (compressFormat, mimeType) = if (format == "webp") {
+                    val fmt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        Bitmap.CompressFormat.WEBP_LOSSY
+                    } else {
+                        @Suppress("DEPRECATION")
+                        Bitmap.CompressFormat.WEBP
+                    }
+                    fmt to "image/webp"
+                } else {
+                    Bitmap.CompressFormat.JPEG to "image/jpeg"
+                }
+                outputBitmap.compress(compressFormat, quality, stream)
+                val bytes = stream.toByteArray()
+                val base64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+
+                val metaJson = buildJsonObject {
+                    put("width", outputBitmap.width)
+                    put("height", outputBitmap.height)
+                    put("original_width", rawBitmap.width)
+                    put("original_height", rawBitmap.height)
+                    put("mimeType", mimeType)
+                    put("bytes", bytes.size)
+                }.toString()
+
+                ToolExecutionResult(
+                    isError = false,
+                    content = listOf(
+                        McpContentItem(type = "image", data = base64, mimeType = mimeType),
+                        McpContentItem(type = "text", text = metaJson)
+                    ),
+                    summary = "Captured ${outputBitmap.width}x${outputBitmap.height} $mimeType (${bytes.size / 1024} KB)"
+                )
+            } finally {
+                if (scaledBitmap != null && scaledBitmap !== rawBitmap) {
+                    scaledBitmap?.recycle()
+                }
+                rawBitmap.recycle()
+            }
+        }
+    }
+
+    private fun resolveTargetPoint(args: JsonObject): Pair<Float, Float>? {
+        val nodeId = args.stringArg("node_id")
+        if (!nodeId.isNullOrBlank()) {
+            val bounds = treeSerializer.resolveBounds(nodeId) ?: return null
+            return bounds.centerX.toFloat() to bounds.centerY.toFloat()
+        }
+        val x = args.intArgOrNull("x") ?: return null
+        val y = args.intArgOrNull("y") ?: return null
+        return x.toFloat() to y.toFloat()
+    }
+
+    private suspend fun performTap(args: JsonObject): ToolExecutionResult {
+        val svc = requireAccessibilityService()
+            ?: return errorResult("ERR_ACCESSIBILITY_DISABLED: Enable DroidMCP Accessibility Service.")
+        val (x, y) = resolveTargetPoint(args)
+            ?: return errorResult("Provide either a valid cached 'node_id' or numeric ('x', 'y') coordinates.")
+
+        val path = Path().apply {
+            moveTo(x, y)
+            lineTo(x + 0.5f, y + 0.5f)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 55L)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        val ok = svc.dispatchGestureSuspend(gesture)
+        val res = buildJsonObject {
+            put("success", ok)
+            put("x", x.roundToInt())
+            put("y", y.roundToInt())
+            args.stringArg("node_id")?.let { put("node_id", it) }
+        }
+        return if (ok) {
+            textResult(res.toString(), "Tapped (${x.roundToInt()}, ${y.roundToInt()})")
+        } else {
+            errorResult("Gesture cancelled at (${x.roundToInt()}, ${y.roundToInt()})")
+        }
+    }
+
+    private suspend fun performDoubleTap(args: JsonObject): ToolExecutionResult {
+        val svc = requireAccessibilityService()
+            ?: return errorResult("ERR_ACCESSIBILITY_DISABLED: Enable DroidMCP Accessibility Service.")
+        val (x, y) = resolveTargetPoint(args)
+            ?: return errorResult("Provide either a valid cached 'node_id' or numeric ('x', 'y') coordinates.")
+        val intervalMs = args.longArg("interval_ms", 110L).coerceIn(50L, 400L)
+
+        val path1 = Path().apply { moveTo(x, y); lineTo(x + 0.5f, y) }
+        val path2 = Path().apply { moveTo(x, y); lineTo(x - 0.5f, y + 0.5f) }
+        val stroke1 = GestureDescription.StrokeDescription(path1, 0L, 45L)
+        val stroke2 = GestureDescription.StrokeDescription(path2, 45L + intervalMs, 45L)
+        val gesture = GestureDescription.Builder()
+            .addStroke(stroke1)
+            .addStroke(stroke2)
+            .build()
+        val ok = svc.dispatchGestureSuspend(gesture)
+        return if (ok) {
+            textResult(
+                buildJsonObject {
+                    put("success", true)
+                    put("x", x.roundToInt())
+                    put("y", y.roundToInt())
+                }.toString(),
+                "Double-tapped (${x.roundToInt()}, ${y.roundToInt()})"
+            )
+        } else {
+            errorResult("Double-tap gesture cancelled.")
+        }
+    }
+
+    private suspend fun performLongPress(args: JsonObject): ToolExecutionResult {
+        val svc = requireAccessibilityService()
+            ?: return errorResult("ERR_ACCESSIBILITY_DISABLED: Enable DroidMCP Accessibility Service.")
+        val (x, y) = resolveTargetPoint(args)
+            ?: return errorResult("Provide either a valid cached 'node_id' or numeric ('x', 'y') coordinates.")
+        val durationMs = args.longArg("duration_ms", 650L).coerceIn(300L, 3_000L)
+
+        val path = Path().apply {
+            moveTo(x, y)
+            lineTo(x + 0.5f, y + 0.5f)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        val ok = svc.dispatchGestureSuspend(gesture, timeoutMs = durationMs + 3_000L)
+        return if (ok) {
+            textResult(
+                buildJsonObject {
+                    put("success", true)
+                    put("x", x.roundToInt())
+                    put("y", y.roundToInt())
+                    put("duration_ms", durationMs)
+                }.toString(),
+                "Long-pressed (${x.roundToInt()}, ${y.roundToInt()}) for ${durationMs}ms"
+            )
+        } else {
+            errorResult("Long-press gesture cancelled.")
+        }
+    }
+
+    private suspend fun performSwipe(args: JsonObject): ToolExecutionResult {
+        val svc = requireAccessibilityService()
+            ?: return errorResult("ERR_ACCESSIBILITY_DISABLED: Enable DroidMCP Accessibility Service.")
+        val (screenW, screenH) = getDisplayDimensions()
+        val durationMs = args.longArg("duration_ms", 320L).coerceIn(120L, 2_000L)
+        val direction = args.stringArg("direction")?.lowercase()
+
+        val (startX, startY, endX, endY) = when (direction) {
+            "up" -> Quad(screenW * 0.5f, screenH * 0.76f, screenW * 0.5f, screenH * 0.24f)
+            "down" -> Quad(screenW * 0.5f, screenH * 0.26f, screenW * 0.5f, screenH * 0.76f)
+            "left" -> Quad(screenW * 0.84f, screenH * 0.5f, screenW * 0.16f, screenH * 0.5f)
+            "right" -> Quad(screenW * 0.16f, screenH * 0.5f, screenW * 0.84f, screenH * 0.5f)
+            else -> {
+                val sx = args.intArgOrNull("start_x")?.toFloat()
+                val sy = args.intArgOrNull("start_y")?.toFloat()
+                val ex = args.intArgOrNull("end_x")?.toFloat()
+                val ey = args.intArgOrNull("end_y")?.toFloat()
+                if (sx == null || sy == null || ex == null || ey == null) {
+                    return errorResult("Provide 'direction' (up|down|left|right) or explicit start_x, start_y, end_x, end_y.")
+                }
+                Quad(sx, sy, ex, ey)
+            }
+        }
+
+        // Subtle natural Bezier arc so UI gesture detectors treat swipe as organic input
+        val controlX = (startX + endX) / 2f + if (direction == "up" || direction == "down") 14f else 0f
+        val controlY = (startY + endY) / 2f + if (direction == "left" || direction == "right") 14f else 0f
+        val path = Path().apply {
+            moveTo(startX, startY)
+            quadTo(controlX, controlY, endX, endY)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        val ok = svc.dispatchGestureSuspend(gesture, timeoutMs = durationMs + 3_000L)
+        return if (ok) {
+            textResult(
+                buildJsonObject {
+                    put("success", true)
+                    put("direction", direction ?: "custom")
+                    put("start_x", startX.roundToInt())
+                    put("start_y", startY.roundToInt())
+                    put("end_x", endX.roundToInt())
+                    put("end_y", endY.roundToInt())
+                    put("duration_ms", durationMs)
+                }.toString(),
+                "Swiped ${direction ?: "custom"} (${durationMs}ms)"
+            )
+        } else {
+            errorResult("Swipe gesture cancelled.")
+        }
+    }
+
+    private suspend fun performInputText(args: JsonObject): ToolExecutionResult {
+        val svc = requireAccessibilityService()
+            ?: return errorResult("ERR_ACCESSIBILITY_DISABLED: Enable DroidMCP Accessibility Service.")
+        val text = args.stringArg("text")
+            ?: return errorResult("Missing required argument: 'text'.")
+        val nodeId = args.stringArg("node_id")
+        val clearExisting = args.boolArg("clear_existing", false)
+
+        // Focus target node if specified
+        var targetNode: AccessibilityNodeInfo? = null
+        if (!nodeId.isNullOrBlank()) {
+            val bounds = treeSerializer.resolveBounds(nodeId)
+            if (bounds != null) {
+                targetNode = findLiveNodeMatchingBounds(svc.getAllWindowRoots(), bounds)
+                if (targetNode != null) {
+                    targetNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                    targetNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                } else {
+                    // Fallback tap to focus custom view / WebView input
+                    val tapPath = Path().apply {
+                        moveTo(bounds.centerX.toFloat(), bounds.centerY.toFloat())
+                    }
+                    svc.dispatchGestureSuspend(
+                        GestureDescription.Builder()
+                            .addStroke(GestureDescription.StrokeDescription(tapPath, 0L, 45L))
+                            .build()
+                    )
+                }
+                delay(150L)
+            }
+        }
+
+        if (targetNode == null) {
+            targetNode = svc.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                ?: findFirstEditableNode(svc.getAllWindowRoots())
+        }
+
+        if (targetNode == null) {
+            return errorResult("No focused or editable input node found. Tap an input field or pass 'node_id'.")
+        }
+
+        if (clearExisting) {
+            val clearArgs = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
+            }
+            targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, clearArgs)
+        }
+
+        val setTextBundle = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        val setTextSucceeded = targetNode.performAction(
+            AccessibilityNodeInfo.ACTION_SET_TEXT,
+            setTextBundle
+        )
+
+        val methodUsed: String
+        val succeeded: Boolean
+        if (setTextSucceeded) {
+            methodUsed = "ACTION_SET_TEXT"
+            succeeded = true
+        } else {
+            // Automatic fallback for WebViews / Flutter / Compose / Canvas editors
+            withContext(Dispatchers.Main) {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("droidmcp_input", text))
+            }
+            delay(80L)
+            succeeded = targetNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            methodUsed = "CLIPBOARD_PASTE_FALLBACK"
+        }
+
+        return if (succeeded) {
+            textResult(
+                buildJsonObject {
+                    put("success", true)
+                    put("method", methodUsed)
+                    put("length", text.length)
+                }.toString(),
+                "Entered ${text.length} chars via $methodUsed"
+            )
+        } else {
+            errorResult("Target node rejected both ACTION_SET_TEXT and ACTION_PASTE.")
+        }
+    }
+
+    private fun performPressKey(args: JsonObject): ToolExecutionResult {
+        val svc = requireAccessibilityService()
+            ?: return errorResult("ERR_ACCESSIBILITY_DISABLED: Enable DroidMCP Accessibility Service.")
+        val key = args.stringArg("key")?.lowercase()
+            ?: return errorResult("Missing required argument: 'key'.")
+
+        if (key == "enter") {
+            val focused = svc.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            val ok = if (focused != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            } else {
+                false
+            }
+            return if (ok) {
+                textResult("""{"success":true,"key":"enter"}""", "Pressed IME Enter")
+            } else {
+                errorResult("Could not dispatch IME Enter on current focused input.")
+            }
+        }
+
+        val globalAction = when (key) {
+            "back" -> AccessibilityService.GLOBAL_ACTION_BACK
+            "home" -> AccessibilityService.GLOBAL_ACTION_HOME
+            "recents" -> AccessibilityService.GLOBAL_ACTION_RECENTS
+            "notifications" -> AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS
+            "quick_settings" -> AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS
+            "power_dialog" -> AccessibilityService.GLOBAL_ACTION_POWER_DIALOG
+            "lock_screen" -> AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN
+            else -> return errorResult("Unsupported key '$key'.")
+        }
+        val ok = svc.performGlobalAction(globalAction)
+        return if (ok) {
+            textResult("""{"success":true,"key":"$key"}""", "Dispatched global key '$key'")
+        } else {
+            errorResult("Global action '$key' returned false.")
+        }
+    }
+
+    private fun launchApp(args: JsonObject): ToolExecutionResult {
+        val pkg = args.stringArg("package_name")?.trim().orEmpty()
+        if (pkg.isBlank()) return errorResult("Missing required argument: 'package_name'.")
+        val launchIntent = context.packageManager.getLaunchIntentForPackage(pkg)
+            ?: return errorResult("ERR_PACKAGE_NOT_FOUND: No launchable activity for '$pkg'.")
+        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+        return runCatching {
+            context.startActivity(launchIntent)
+            textResult("""{"success":true,"package_name":"$pkg"}""", "Launched $pkg")
+        }.getOrElse { err ->
+            errorResult("Failed launching '$pkg': ${err.message}")
+        }
+    }
+
+    private fun openUrl(args: JsonObject): ToolExecutionResult {
+        val rawUrl = args.stringArg("url")?.trim().orEmpty()
+        val uri = runCatching { Uri.parse(rawUrl) }.getOrNull()
+        val scheme = uri?.scheme?.lowercase()
+        if (uri == null || (scheme != "http" && scheme != "https")) {
+            return errorResult("ERR_INVALID_URL: Only http:// and https:// URLs are permitted.")
+        }
+        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(intent)
+            textResult(
+                buildJsonObject {
+                    put("success", true)
+                    put("url", rawUrl)
+                }.toString(),
+                "Opened $rawUrl"
+            )
+        }.getOrElse { err ->
+            errorResult("Failed opening URL: ${err.message}")
+        }
+    }
+
+    private fun getDeviceState(): ToolExecutionResult {
+        val batteryIntent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+        val batteryPct = if (level >= 0 && scale > 0) (level * 100) / scale else -1
+        val status = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+            status == BatteryManager.BATTERY_STATUS_FULL
+
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val activeNet = cm?.activeNetwork
+        val caps = activeNet?.let { cm.getNetworkCapabilities(it) }
+        val networkType = when {
+            caps == null -> "none"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+            else -> "other"
+        }
+
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        val (w, h) = getDisplayDimensions()
+        val orientation = if (context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+            "landscape"
+        } else {
+            "portrait"
+        }
+
+        val payload = buildJsonObject {
+            put("battery_percent", batteryPct)
+            put("is_charging", isCharging)
+            put("network", networkType)
+            put("screen_interactive", pm?.isInteractive ?: true)
+            put("device_locked", km?.isKeyguardLocked ?: false)
+            put("orientation", orientation)
+            put("display_width", w)
+            put("display_height", h)
+            put("foreground_package", getForegroundPackage() ?: "unknown")
+            put("accessibility_connected", McpAccessibilityService.isConnected.value)
+            put("notification_listener_connected", McpNotificationListenerService.isConnected.value)
+            put("android_release", Build.VERSION.RELEASE)
+            put("sdk_int", Build.VERSION.SDK_INT)
+            put("device_model", "${Build.MANUFACTURER} ${Build.MODEL}")
+            put("uptime_sec", SystemClock.elapsedRealtime() / 1000L)
+        }
+        return textResult(
+            payload.toString(),
+            "Battery $batteryPct% • $networkType • ${w}x${h}"
+        )
+    }
+
+    private fun readNotifications(args: JsonObject): ToolExecutionResult {
+        val listener = McpNotificationListenerService.instance
+            ?: return errorResult("ERR_NOTIFICATION_LISTENER_DISABLED: Enable DroidMCP Notification Bridge in Android Notification Access settings.")
+        val limit = args.intArg("limit", 25).coerceIn(1, 100)
+        val items = listener.snapshotActiveNotifications(limit)
+        val payload = buildJsonObject {
+            put("count", items.size)
+            put("notifications", json.parseToJsonElement(json.encodeToString(items)))
+        }
+        return textResult(payload.toString(), "Read ${items.size} active notifications")
+    }
+
+    private suspend fun clipboardIo(args: JsonObject): ToolExecutionResult {
+        val action = args.stringArg("action")?.lowercase() ?: "read"
+        return withContext(Dispatchers.Main) {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            when (action) {
+                "read" -> {
+                    val text = cm.primaryClip?.takeIf { it.itemCount > 0 }
+                        ?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                    textResult(
+                        buildJsonObject {
+                            put("action", "read")
+                            put("text", text)
+                        }.toString(),
+                        "Read clipboard (${text.length} chars)"
+                    )
+                }
+
+                "write" -> {
+                    val text = args.stringArg("text")
+                        ?: return@withContext errorResult("Missing 'text' argument for clipboard write.")
+                    cm.setPrimaryClip(ClipData.newPlainText("droidmcp_clip", text))
+                    textResult(
+                        buildJsonObject {
+                            put("action", "write")
+                            put("success", true)
+                            put("length", text.length)
+                        }.toString(),
+                        "Wrote ${text.length} chars to clipboard"
+                    )
+                }
+
+                else -> errorResult("Invalid clipboard action '$action'. Use 'read' or 'write'.")
+            }
+        }
+    }
+
+    private suspend fun listInstalledApps(args: JsonObject): ToolExecutionResult {
+        val includeSystem = args.boolArg("include_system", false)
+        val query = args.stringArg("query")?.trim()?.lowercase().orEmpty()
+
+        val apps = withContext(Dispatchers.IO) {
+            val pm = context.packageManager
+            val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(mainIntent, PackageManager.ResolveInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(mainIntent, 0)
+            }
+            resolved
+                .map { info ->
+                    val appInfo = info.activityInfo.applicationInfo
+                    val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                    Triple(
+                        info.activityInfo.packageName,
+                        info.loadLabel(pm).toString(),
+                        isSystem
+                    )
+                }
+                .distinctBy { it.first }
+                .filter { (pkg, label, isSystem) ->
+                    (includeSystem || !isSystem) &&
+                        (query.isBlank() ||
+                            pkg.lowercase().contains(query) ||
+                            label.lowercase().contains(query))
+                }
+                .sortedBy { it.second.lowercase() }
+        }
+
+        val payload = buildJsonObject {
+            put("count", apps.size)
+            put("apps", buildJsonArray {
+                apps.forEach { (pkg, label, isSystem) ->
+                    add(buildJsonObject {
+                        put("package_name", pkg)
+                        put("label", label)
+                        put("is_system", isSystem)
+                    })
+                }
+            })
+        }
+        return textResult(payload.toString(), "Listed ${apps.size} installed apps")
+    }
+
+    private fun getDisplayDimensions(): Pair<Int, Int> {
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = wm.currentWindowMetrics.bounds
+            bounds.width().coerceAtLeast(1) to bounds.height().coerceAtLeast(1)
+        } else {
+            val dm = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(dm)
+            dm.widthPixels.coerceAtLeast(1) to dm.heightPixels.coerceAtLeast(1)
+        }
+    }
+
+    private fun findLiveNodeMatchingBounds(
+        roots: List<AccessibilityNodeInfo>,
+        target: NodeBounds
+    ): AccessibilityNodeInfo? {
+        val rect = Rect()
+        fun search(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+            node.getBoundsInScreen(rect)
+            if (rect.left == target.left && rect.top == target.top &&
+                rect.right == target.right && rect.bottom == target.bottom
+            ) {
+                return node
+            }
+            for (i in 0 until node.childCount) {
+                val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                val found = search(child)
+                if (found != null) return found
+            }
+            return null
+        }
+        for (root in roots) {
+            search(root)?.let { return it }
+        }
+        return null
+    }
+
+    private fun findFirstEditableNode(roots: List<AccessibilityNodeInfo>): AccessibilityNodeInfo? {
+        fun search(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+            if (node.isEditable && node.isVisibleToUser) return node
+            for (i in 0 until node.childCount) {
+                val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                search(child)?.let { return it }
+            }
+            return null
+        }
+        for (root in roots) {
+            search(root)?.let { return it }
+        }
+        return null
+    }
+
+    private fun textResult(text: String, summary: String) = ToolExecutionResult(
+        isError = false,
+        content = listOf(McpContentItem(type = "text", text = text)),
+        summary = summary
+    )
+
+    private fun errorResult(message: String) = ToolExecutionResult(
+        isError = true,
+        content = listOf(McpContentItem(type = "text", text = message)),
+        summary = message
+    )
+
+    private fun JsonObject.stringArg(key: String): String? =
+        this[key]?.jsonPrimitive?.content?.takeIf { it != "null" }
+
+    private fun JsonObject.boolArg(key: String, default: Boolean): Boolean =
+        this[key]?.jsonPrimitive?.booleanOrNull ?: default
+
+    private fun JsonObject.intArg(key: String, default: Int): Int =
+        this[key]?.jsonPrimitive?.intOrNull ?: default
+
+    private fun JsonObject.intArgOrNull(key: String): Int? =
+        this[key]?.jsonPrimitive?.intOrNull
+
+    private fun JsonObject.longArg(key: String, default: Long): Long =
+        this[key]?.jsonPrimitive?.longOrNull ?: default
+
+    private fun JsonObject.floatArg(key: String, default: Float): Float =
+        this[key]?.jsonPrimitive?.floatOrNull ?: default
+
+    private data class Quad(val sx: Float, val sy: Float, val ex: Float, val ey: Float)
+}

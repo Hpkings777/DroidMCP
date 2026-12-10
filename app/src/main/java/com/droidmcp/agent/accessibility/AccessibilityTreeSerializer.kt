@@ -1,0 +1,254 @@
+package com.droidmcp.agent.accessibility
+
+import android.graphics.Rect
+import android.view.accessibility.AccessibilityNodeInfo
+import kotlinx.serialization.Serializable
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import javax.inject.Inject
+import javax.inject.Singleton
+
+@Serializable
+data class NodeBounds(
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int,
+    val centerX: Int = (left + right) / 2,
+    val centerY: Int = (top + bottom) / 2
+) {
+    val width: Int get() = (right - left).coerceAtLeast(0)
+    val height: Int get() = (bottom - top).coerceAtLeast(0)
+
+    companion object {
+        fun of(left: Int, top: Int, right: Int, bottom: Int): NodeBounds = NodeBounds(
+            left = left,
+            top = top,
+            right = right,
+            bottom = bottom,
+            centerX = (left + right) / 2,
+            centerY = (top + bottom) / 2
+        )
+    }
+}
+
+data class RawUiNode(
+    val className: String = "",
+    val text: String? = null,
+    val contentDescription: String? = null,
+    val viewIdResourceName: String? = null,
+    val bounds: NodeBounds = NodeBounds.of(0, 0, 0, 0),
+    val clickable: Boolean = false,
+    val scrollable: Boolean = false,
+    val editable: Boolean = false,
+    val checked: Boolean = false,
+    val focused: Boolean = false,
+    val password: Boolean = false,
+    val visibleToUser: Boolean = true,
+    val children: List<RawUiNode> = emptyList()
+)
+
+@Serializable
+data class SerializedUiNode(
+    val node_id: String,
+    val className: String,
+    val text: String? = null,
+    val contentDescription: String? = null,
+    val viewIdResourceName: String? = null,
+    val bounds: NodeBounds,
+    val clickable: Boolean = false,
+    val scrollable: Boolean = false,
+    val editable: Boolean = false,
+    val checked: Boolean = false,
+    val focused: Boolean = false,
+    val password: Boolean = false,
+    val children: List<SerializedUiNode> = emptyList()
+)
+
+@Serializable
+data class AccessibilityTreePayload(
+    val foregroundPackage: String?,
+    val totalNodes: Int,
+    val interactiveOnly: Boolean,
+    val roots: List<SerializedUiNode>
+)
+
+@Singleton
+class AccessibilityTreeSerializer @Inject constructor() {
+
+    private val boundsCache = ConcurrentHashMap<String, NodeBounds>()
+    private val nodeMetaCache = ConcurrentHashMap<String, SerializedUiNode>()
+
+    fun resolveBounds(nodeId: String): NodeBounds? = boundsCache[nodeId]
+
+    fun resolveNodeMeta(nodeId: String): SerializedUiNode? = nodeMetaCache[nodeId]
+
+    fun clearSessionCache() {
+        boundsCache.clear()
+        nodeMetaCache.clear()
+    }
+
+    fun fromAccessibilityNodes(
+        roots: List<AccessibilityNodeInfo>,
+        maxDepth: Int = 20
+    ): List<RawUiNode> {
+        return roots.mapNotNull { root ->
+            convertNode(root, depth = 0, maxDepth = maxDepth.coerceIn(1, 50))
+        }
+    }
+
+    private fun convertNode(
+        node: AccessibilityNodeInfo?,
+        depth: Int,
+        maxDepth: Int
+    ): RawUiNode? {
+        if (node == null || depth > maxDepth) return null
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        val children = mutableListOf<RawUiNode>()
+        if (depth < maxDepth) {
+            for (i in 0 until node.childCount) {
+                val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                convertNode(child, depth + 1, maxDepth)?.let { children.add(it) }
+            }
+        }
+        val isPassword = node.isPassword
+        val rawText = node.text?.toString()?.takeIf { it.isNotBlank() }
+        @Suppress("DEPRECATION")
+        val isNodeChecked = node.isChecked
+        return RawUiNode(
+            className = node.className?.toString().orEmpty(),
+            text = if (isPassword && rawText != null) "••••••••" else rawText,
+            contentDescription = node.contentDescription?.toString()?.takeIf { it.isNotBlank() },
+            viewIdResourceName = node.viewIdResourceName?.takeIf { it.isNotBlank() },
+            bounds = NodeBounds.of(rect.left, rect.top, rect.right, rect.bottom),
+            clickable = node.isClickable,
+            scrollable = node.isScrollable,
+            editable = node.isEditable,
+            checked = isNodeChecked,
+            focused = node.isFocused,
+            password = isPassword,
+            visibleToUser = node.isVisibleToUser,
+            children = children
+        )
+    }
+
+    fun serialize(
+        rawRoots: List<RawUiNode>,
+        foregroundPackage: String? = null,
+        interactiveOnly: Boolean = true,
+        maxDepth: Int = 20
+    ): AccessibilityTreePayload {
+        boundsCache.clear()
+        nodeMetaCache.clear()
+        val counter = AtomicInteger(0)
+        val serializedRoots = rawRoots.flatMap { root ->
+            serializeNode(
+                node = root,
+                depth = 0,
+                maxDepth = maxDepth.coerceIn(1, 50),
+                interactiveOnly = interactiveOnly,
+                counter = counter
+            )
+        }
+        return AccessibilityTreePayload(
+            foregroundPackage = foregroundPackage,
+            totalNodes = counter.get(),
+            interactiveOnly = interactiveOnly,
+            roots = serializedRoots
+        )
+    }
+
+    private fun serializeNode(
+        node: RawUiNode,
+        depth: Int,
+        maxDepth: Int,
+        interactiveOnly: Boolean,
+        counter: AtomicInteger
+    ): List<SerializedUiNode> {
+        if (!node.visibleToUser || depth > maxDepth) return emptyList()
+
+        val hasAction = node.clickable || node.scrollable || node.editable || node.checked || node.focused
+        val hasContent = !node.text.isNullOrBlank() || !node.contentDescription.isNullOrBlank()
+        val hasNonZeroBounds = node.bounds.width > 0 && node.bounds.height > 0
+
+        if (interactiveOnly && !hasAction && !hasContent) {
+            // Prune purely structural layout wrappers and promote meaningful descendants.
+            return node.children.flatMap { child ->
+                serializeNode(child, depth + 1, maxDepth, interactiveOnly, counter)
+            }
+        }
+
+        if (interactiveOnly && !hasNonZeroBounds && node.children.isEmpty()) {
+            return emptyList()
+        }
+
+        val assignedId = "n_${counter.getAndIncrement()}"
+        val serializedChildren = if (depth < maxDepth) {
+            node.children.flatMap { child ->
+                serializeNode(child, depth + 1, maxDepth, interactiveOnly, counter)
+            }
+        } else {
+            emptyList()
+        }
+
+        val serialized = SerializedUiNode(
+            node_id = assignedId,
+            className = shortenClassName(node.className),
+            text = node.text,
+            contentDescription = node.contentDescription,
+            viewIdResourceName = node.viewIdResourceName,
+            bounds = node.bounds,
+            clickable = node.clickable,
+            scrollable = node.scrollable,
+            editable = node.editable,
+            checked = node.checked,
+            focused = node.focused,
+            password = node.password,
+            children = serializedChildren
+        )
+        boundsCache[assignedId] = node.bounds
+        nodeMetaCache[assignedId] = serialized
+        return listOf(serialized)
+    }
+
+    fun findMatchingNodes(
+        payload: AccessibilityTreePayload,
+        query: String,
+        matchBy: String = "any"
+    ): List<SerializedUiNode> {
+        val needle = query.trim().lowercase()
+        if (needle.isBlank()) return emptyList()
+        val matches = mutableListOf<SerializedUiNode>()
+        fun walk(node: SerializedUiNode) {
+            val matched = when (matchBy.lowercase()) {
+                "text" -> node.text?.lowercase()?.contains(needle) == true
+                "id" -> node.viewIdResourceName?.lowercase()?.contains(needle) == true
+                "desc", "description" -> node.contentDescription?.lowercase()?.contains(needle) == true
+                "class" -> node.className.lowercase().contains(needle)
+                else -> node.text?.lowercase()?.contains(needle) == true ||
+                    node.contentDescription?.lowercase()?.contains(needle) == true ||
+                    node.viewIdResourceName?.lowercase()?.contains(needle) == true ||
+                    node.className.lowercase().contains(needle)
+            }
+            if (matched) {
+                matches.add(node.copy(children = emptyList()))
+            }
+            node.children.forEach { walk(it) }
+        }
+        payload.roots.forEach { walk(it) }
+        return matches
+    }
+
+    companion object {
+        fun shortenClassName(fullName: String): String {
+            if (fullName.isBlank()) return "View"
+            val lastDot = fullName.lastIndexOf('.')
+            return if (lastDot >= 0 && lastDot < fullName.length - 1) {
+                fullName.substring(lastDot + 1)
+            } else {
+                fullName
+            }
+        }
+    }
+}

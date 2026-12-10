@@ -1,0 +1,357 @@
+package com.droidmcp.agent.ui
+
+import android.content.Context
+import android.os.SystemClock
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.droidmcp.agent.data.config.SecureConfigStore
+import com.droidmcp.agent.data.db.AuditLogEntity
+import com.droidmcp.agent.data.db.AuditRepository
+import com.droidmcp.agent.data.db.BlockedPackageEntity
+import com.droidmcp.agent.data.db.PolicyRepository
+import com.droidmcp.agent.data.db.ToolPolicyEntity
+import com.droidmcp.agent.domain.AgentConfig
+import com.droidmcp.agent.domain.AgentPillState
+import com.droidmcp.agent.domain.ExecutionTier
+import com.droidmcp.agent.domain.PermissionSnapshot
+import com.droidmcp.agent.domain.ServerMetrics
+import com.droidmcp.agent.domain.SurvivalDiagnosticResult
+import com.droidmcp.agent.domain.TunnelState
+import com.droidmcp.agent.domain.WakeLockMode
+import com.droidmcp.agent.mcp.McpHttpServer
+import com.droidmcp.agent.mcp.McpToolCatalog
+import com.droidmcp.agent.security.AccessControlEngine
+import com.droidmcp.agent.security.AgentActivityBus
+import com.droidmcp.agent.service.McpHostForegroundService
+import com.droidmcp.agent.service.PermissionInspector
+import com.droidmcp.agent.service.WatchdogWorker
+import com.droidmcp.agent.tunnel.NgrokTunnelManager
+import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
+import okhttp3.OkHttpClient
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import javax.inject.Inject
+
+data class ToolTestState(
+    val running: Boolean = false,
+    val lastToolName: String = "",
+    val output: String = "",
+    val isError: Boolean = false,
+    val durationMs: Long = 0L
+)
+
+@HiltViewModel
+class DroidMcpViewModel @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val configStore: SecureConfigStore,
+    private val policyRepository: PolicyRepository,
+    private val auditRepository: AuditRepository,
+    private val permissionInspector: PermissionInspector,
+    private val mcpHttpServer: McpHttpServer,
+    private val ngrokTunnelManager: NgrokTunnelManager,
+    private val accessControlEngine: AccessControlEngine,
+    private val activityBus: AgentActivityBus,
+    private val okHttpClient: OkHttpClient
+) : ViewModel() {
+
+    private val prettyJson = Json { prettyPrint = true; ignoreUnknownKeys = true }
+
+    val config: StateFlow<AgentConfig> = configStore.config
+    val serverMetrics: StateFlow<ServerMetrics> = mcpHttpServer.metrics
+    val tunnelState: StateFlow<TunnelState> = ngrokTunnelManager.state
+    val permissions: StateFlow<PermissionSnapshot> = permissionInspector.snapshot
+    val pillState: StateFlow<AgentPillState> = activityBus.pillState
+
+    val toolPolicies: StateFlow<List<ToolPolicyEntity>> = policyRepository.toolPolicies
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val blockedPackages: StateFlow<List<BlockedPackageEntity>> = policyRepository.blockedPackages
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val auditLogs: StateFlow<List<AuditLogEntity>> = auditRepository.recentLogs
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    private val _localLanIp = MutableStateFlow("127.0.0.1")
+    val localLanIp: StateFlow<String> = _localLanIp.asStateFlow()
+
+    private val _diagnosticResult = MutableStateFlow<SurvivalDiagnosticResult?>(null)
+    val diagnosticResult: StateFlow<SurvivalDiagnosticResult?> = _diagnosticResult.asStateFlow()
+
+    private val _runningDiagnostic = MutableStateFlow(false)
+    val runningDiagnostic: StateFlow<Boolean> = _runningDiagnostic.asStateFlow()
+
+    private val _toolTestState = MutableStateFlow(ToolTestState())
+    val toolTestState: StateFlow<ToolTestState> = _toolTestState.asStateFlow()
+
+    private val _ngrokBinaryAvailable = MutableStateFlow(false)
+    val ngrokBinaryAvailable: StateFlow<Boolean> = _ngrokBinaryAvailable.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            policyRepository.ensureSeeded(McpToolCatalog.allTools)
+        }
+        refreshEnvironment()
+    }
+
+    fun refreshEnvironment() {
+        permissionInspector.refresh()
+        _ngrokBinaryAvailable.value = ngrokTunnelManager.isBinaryAvailable()
+        viewModelScope.launch(Dispatchers.IO) {
+            _localLanIp.value = resolveLanIpv4()
+        }
+    }
+
+    fun getPermissionInspector(): PermissionInspector = permissionInspector
+
+    fun toggleServer() {
+        if (serverMetrics.value.isRunning) {
+            McpHostForegroundService.stopService(context)
+        } else {
+            McpHostForegroundService.startService(context)
+        }
+    }
+
+    fun startTunnel() {
+        val cfg = config.value
+        ngrokTunnelManager.start(
+            port = cfg.localPort,
+            authToken = cfg.ngrokAuthToken,
+            customDomain = cfg.ngrokCustomDomain
+        )
+    }
+
+    fun stopTunnel() {
+        ngrokTunnelManager.stop()
+    }
+
+    fun rotateBearerToken() {
+        viewModelScope.launch {
+            configStore.rotateBearerToken()
+        }
+    }
+
+    fun updateExecutionTier(tier: ExecutionTier) {
+        viewModelScope.launch {
+            configStore.updateExecutionTier(tier)
+        }
+    }
+
+    fun updateWakeLockMode(mode: WakeLockMode) {
+        viewModelScope.launch {
+            configStore.updateWakeLockMode(mode)
+        }
+    }
+
+    fun saveServerAndNgrokSettings(
+        port: Int,
+        bindAllInterfaces: Boolean,
+        ngrokAuthToken: String,
+        ngrokCustomDomain: String,
+        ngrokAutoStart: Boolean,
+        hitlTimeoutSec: Int
+    ) {
+        viewModelScope.launch {
+            val wasRunning = serverMetrics.value.isRunning
+            val wasTunnelRunning = tunnelState.value is TunnelState.Online || tunnelState.value is TunnelState.Connecting
+            val prevCfg = config.value
+            val clampedPort = port.coerceIn(1024, 65535)
+            configStore.updateNetworkSettings(clampedPort, bindAllInterfaces)
+            configStore.updateNgrokSettings(ngrokAuthToken, ngrokCustomDomain, ngrokAutoStart)
+            configStore.updateHitlTimeoutSec(hitlTimeoutSec)
+            if (wasRunning && (prevCfg.localPort != clampedPort || prevCfg.bindAllInterfaces != bindAllInterfaces)) {
+                mcpHttpServer.stop()
+                mcpHttpServer.start(clampedPort, bindAllInterfaces)
+            }
+            if (wasTunnelRunning && (prevCfg.localPort != clampedPort || prevCfg.ngrokCustomDomain != ngrokCustomDomain.trim() || prevCfg.ngrokAuthToken != ngrokAuthToken.trim())) {
+                ngrokTunnelManager.stop()
+                if (ngrokAuthToken.isNotBlank()) {
+                    ngrokTunnelManager.start(clampedPort, ngrokAuthToken, ngrokCustomDomain)
+                }
+            }
+        }
+    }
+
+    fun setToolEnabled(toolName: String, enabled: Boolean) {
+        viewModelScope.launch {
+            policyRepository.setToolEnabled(toolName, enabled)
+        }
+    }
+
+    fun setToolRequiresHitl(toolName: String, requiresHitl: Boolean) {
+        viewModelScope.launch {
+            policyRepository.setToolRequiresHitl(toolName, requiresHitl)
+        }
+    }
+
+    fun addBlockedPackage(packageName: String, label: String) {
+        viewModelScope.launch {
+            policyRepository.addBlockedPackage(packageName, label)
+        }
+    }
+
+    fun setBlockedPackageEnabled(packageName: String, enabled: Boolean) {
+        viewModelScope.launch {
+            policyRepository.setBlockedPackageEnabled(packageName, enabled)
+        }
+    }
+
+    fun removeBlockedPackage(packageName: String) {
+        viewModelScope.launch {
+            policyRepository.removeBlockedPackage(packageName)
+        }
+    }
+
+    fun runToolTest(toolName: String, rawArgsJson: String) {
+        viewModelScope.launch {
+            _toolTestState.value = ToolTestState(running = true, lastToolName = toolName)
+            val parsedArgs: JsonObject = runCatching {
+                val trimmed = rawArgsJson.trim().ifBlank { "{}" }
+                prettyJson.parseToJsonElement(trimmed).jsonObject
+            }.getOrElse { err ->
+                _toolTestState.value = ToolTestState(
+                    running = false,
+                    lastToolName = toolName,
+                    output = "Invalid JSON arguments: ${err.message}",
+                    isError = true
+                )
+                return@launch
+            }
+
+            val start = SystemClock.elapsedRealtime()
+            val outcome = withContext(Dispatchers.IO) {
+                accessControlEngine.evaluateAndExecute(
+                    toolName = toolName,
+                    args = parsedArgs,
+                    clientIp = "127.0.0.1 (In-App Inspector)",
+                    method = "tools/call"
+                )
+            }
+            val elapsed = (SystemClock.elapsedRealtime() - start).coerceAtLeast(1L)
+
+            outcome.fold(
+                onSuccess = { exec ->
+                    val text = exec.content.joinToString("\n\n") { item ->
+                        if (item.type == "image") {
+                            "[IMAGE ${item.mimeType} • ${(item.data?.length ?: 0) / 1024} KB base64]"
+                        } else {
+                            item.text.orEmpty()
+                        }
+                    }
+                    _toolTestState.value = ToolTestState(
+                        running = false,
+                        lastToolName = toolName,
+                        output = text,
+                        isError = exec.isError,
+                        durationMs = elapsed
+                    )
+                },
+                onFailure = { err ->
+                    _toolTestState.value = ToolTestState(
+                        running = false,
+                        lastToolName = toolName,
+                        output = err.message ?: "Blocked by Access Control",
+                        isError = true,
+                        durationMs = elapsed
+                    )
+                }
+            )
+        }
+    }
+
+    fun runSurvivalDiagnostic() {
+        viewModelScope.launch {
+            _runningDiagnostic.value = true
+            val result = withContext(Dispatchers.IO) {
+                val cfg = config.value
+                val start = SystemClock.elapsedRealtime()
+                val healthOk = WatchdogWorker.pingLocalHealth(okHttpClient, cfg.localPort)
+                val latency = (SystemClock.elapsedRealtime() - start).coerceAtLeast(1L)
+                if (cfg.serviceDesiredRunning) {
+                    WatchdogWorker.schedulePeriodic(context)
+                }
+                val watchdogScheduled = WatchdogWorker.isScheduled(context)
+                val batteryExempt = permissionInspector.isBatteryOptimizationIgnored()
+                val wakeHeld = McpHostForegroundService.isWakeLockHeld
+
+                val msg = when {
+                    healthOk && batteryExempt && watchdogScheduled ->
+                        "All survival shields verified. Loopback /health responded in ${latency}ms with Watchdog active."
+                    healthOk ->
+                        "Server responded in ${latency}ms. Whitelist battery optimization for Doze immunity."
+                    else ->
+                        "Loopback /health unreachable on :${cfg.localPort}. Turn on the MCP Server on Dashboard first."
+                }
+                SurvivalDiagnosticResult(
+                    healthEndpointOk = healthOk,
+                    healthLatencyMs = latency,
+                    watchdogScheduled = watchdogScheduled,
+                    wakeLockActive = wakeHeld,
+                    batteryExempt = batteryExempt,
+                    message = msg
+                )
+            }
+            _diagnosticResult.value = result
+            _runningDiagnostic.value = false
+        }
+    }
+
+    fun clearAuditLogs() {
+        viewModelScope.launch {
+            auditRepository.clearAll()
+        }
+    }
+
+    suspend fun exportAuditLogsJson(): String = auditRepository.exportAsJson()
+
+    fun buildMcpClientConfigJson(): String {
+        val cfg = config.value
+        val onlineTunnel = tunnelState.value as? TunnelState.Online
+        val endpointBase = onlineTunnel?.publicUrl
+            ?: if (cfg.bindAllInterfaces) "http://${_localLanIp.value}:${cfg.localPort}"
+            else "http://127.0.0.1:${cfg.localPort}"
+
+        val snippet = buildJsonObject {
+            putJsonObject("mcpServers") {
+                putJsonObject("droidmcp-android") {
+                    put("url", "$endpointBase/mcp")
+                    put("transport", "streamable-http")
+                    putJsonObject("headers") {
+                        put("Authorization", "Bearer ${cfg.mcpBearerToken}")
+                    }
+                }
+            }
+        }
+        return prettyJson.encodeToString(JsonObject.serializer(), snippet)
+    }
+
+    private fun resolveLanIpv4(): String {
+        return runCatching {
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return "127.0.0.1"
+            for (iface in interfaces) {
+                if (!iface.isUp || iface.isLoopback) continue
+                for (addr in iface.inetAddresses) {
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val host = addr.hostAddress
+                        if (!host.isNullOrBlank()) return host
+                    }
+                }
+            }
+            "127.0.0.1"
+        }.getOrDefault("127.0.0.1")
+    }
+}

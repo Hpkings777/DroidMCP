@@ -1,0 +1,8 @@
+{
+  "name": "Remix DroidMCP",
+  "description": "Turn your Android device into a persistent, kill-proof Model Context Protocol server with advanced UI automation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
