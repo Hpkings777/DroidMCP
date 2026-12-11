@@ -43,6 +43,29 @@ class PolicyRepository @Inject constructor(
         toolPolicyDao.updateRequiresHitl(toolName, requiresHitl)
     }
 
+    suspend fun resetToolPoliciesToDefaults(toolCatalog: List<McpToolSpec>) {
+        toolCatalog.forEach { spec ->
+            toolPolicyDao.upsert(
+                ToolPolicyEntity(
+                    toolName = spec.name,
+                    category = spec.category.name,
+                    description = spec.description,
+                    requiredPermission = spec.requiredPermission,
+                    enabled = spec.defaultEnabled,
+                    requiresHitl = spec.defaultRequiresHitl
+                )
+            )
+        }
+    }
+
+    suspend fun requireHitlOnMutatingTools(toolCatalog: List<McpToolSpec>) {
+        toolCatalog.forEach { spec ->
+            if (spec.isMutating) {
+                toolPolicyDao.updateRequiresHitl(spec.name, true)
+            }
+        }
+    }
+
     suspend fun isPackageBlocked(packageName: String?): Boolean {
         if (packageName.isNullOrBlank()) return false
         if (blockedPackageDao.isBlocked(packageName)) return true

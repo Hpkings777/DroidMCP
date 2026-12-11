@@ -101,7 +101,9 @@ class McpHostForegroundService : Service() {
                     applyWakeLockPolicy(cfg.wakeLockMode)
                     mcpHttpServer.start(cfg.localPort, cfg.bindAllInterfaces, cfg.rateLimitRpm)
                     overlayController.attachIfPermitted()
-                    actionFxOverlayController.attachIfPermitted()
+                    if (cfg.actionVisualFxEnabled) {
+                        actionFxOverlayController.attachIfPermitted()
+                    }
                     WatchdogWorker.schedulePeriodic(applicationContext)
 
                     val canAutoStartTunnel = cfg.ngrokAutoStart &&
@@ -197,8 +199,12 @@ class McpHostForegroundService : Service() {
                     if (!overlayController.isOverlayAttached.value) {
                         overlayController.attachIfPermitted()
                     }
-                    if (cfg.actionVisualFxEnabled && !actionFxOverlayController.isAttached.value) {
-                        actionFxOverlayController.attachIfPermitted()
+                    if (cfg.actionVisualFxEnabled) {
+                        if (!actionFxOverlayController.isAttached.value) {
+                            actionFxOverlayController.attachIfPermitted()
+                        }
+                    } else if (actionFxOverlayController.isAttached.value) {
+                        actionFxOverlayController.detach()
                     }
                 }
             }

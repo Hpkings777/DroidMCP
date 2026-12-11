@@ -1,6 +1,8 @@
 package com.droidmcp.agent.service
 
+import android.content.ComponentCallbacks
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.os.Build
@@ -91,6 +93,7 @@ class DynamicAgentOverlayController @Inject constructor(
     private var layoutParams: WindowManager.LayoutParams? = null
     private var layoutObserverJob: Job? = null
     private var visibilityObserverJob: Job? = null
+    private var configCallbacks: ComponentCallbacks? = null
 
     private val _isOverlayAttached = MutableStateFlow(false)
     val isOverlayAttached: StateFlow<Boolean> = _isOverlayAttached.asStateFlow()
@@ -145,11 +148,11 @@ class DynamicAgentOverlayController @Inject constructor(
                 setViewTreeViewModelStoreOwner(owner)
                 setViewTreeSavedStateRegistryOwner(owner)
                 setContent {
-                    DroidMcpTheme {
+                    val liveCfg by configStore.config.collectAsState()
+                    DroidMcpTheme(darkTheme = liveCfg.darkTheme) {
                         val state by activityBus.pillState.collectAsState()
                         val hidden by activityBus.temporarilyHidden.collectAsState()
                         val tunnel by tunnelManager.state.collectAsState()
-                        val liveCfg by configStore.config.collectAsState()
                         val anchor by _anchorGeometry.collectAsState()
                         val alignment = when (liveCfg.pillAnchorPosition) {
                             PillAnchorPosition.TOP_LEFT -> Alignment.TopStart
@@ -210,6 +213,40 @@ class DynamicAgentOverlayController @Inject constructor(
                 composeView?.alpha = if (hidden) 0f else 1f
             }
         }
+
+        registerConfigCallbacks()
+    }
+
+    private fun registerConfigCallbacks() {
+        unregisterConfigCallbacks()
+        val cb = object : ComponentCallbacks {
+            override fun onConfigurationChanged(newConfig: Configuration) {
+                recomputeLayoutForCurrentDisplay()
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun onLowMemory() = Unit
+        }
+        configCallbacks = cb
+        runCatching { context.applicationContext.registerComponentCallbacks(cb) }
+    }
+
+    private fun unregisterConfigCallbacks() {
+        val cb = configCallbacks ?: return
+        configCallbacks = null
+        runCatching { context.applicationContext.unregisterComponentCallbacks(cb) }
+    }
+
+    /**
+     * Recomputes overlay anchor, width, and insets immediately when orientation or display
+     * metrics change — even while the pill is resting in `Idle`.
+     */
+    internal fun recomputeLayoutForCurrentDisplay() {
+        mainScope.launch {
+            val cfg = configStore.config.value
+            val interactive = isInteractivePillState(activityBus.pillState.value)
+            applyWindowLayout(interactive, cfg.pillAnchorPosition, cfg.pillOffsetYDp)
+        }
     }
 
     private fun applyWindowLayout(
@@ -248,6 +285,7 @@ class DynamicAgentOverlayController @Inject constructor(
     }
 
     fun detach() {
+        unregisterConfigCallbacks()
         layoutObserverJob?.cancel()
         layoutObserverJob = null
         visibilityObserverJob?.cancel()

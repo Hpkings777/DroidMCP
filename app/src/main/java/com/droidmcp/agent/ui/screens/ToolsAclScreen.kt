@@ -1,9 +1,12 @@
 package com.droidmcp.agent.ui.screens
 
-import android.graphics.BitmapFactory
-import android.util.Base64
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.Image
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -17,42 +20,38 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PrivacyTip
+import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -62,72 +61,72 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.droidmcp.agent.data.db.BlockedPackageEntity
 import com.droidmcp.agent.data.db.ToolPolicyEntity
 import com.droidmcp.agent.domain.McpToolSpec
-import com.droidmcp.agent.domain.ToolCategory
 import com.droidmcp.agent.mcp.McpToolCatalog
 import com.droidmcp.agent.ui.ToolTestState
-import com.droidmcp.agent.ui.theme.LiquidGlassCard
-import com.droidmcp.agent.ui.theme.LiquidSectionHeader
-import com.droidmcp.agent.ui.theme.StatusBadgePill
+import com.droidmcp.agent.ui.theme.DeckFilterChip
+import com.droidmcp.agent.ui.theme.DeckGroupedList
+import com.droidmcp.agent.ui.theme.DeckHairlineDivider
+import com.droidmcp.agent.ui.theme.DeckSectionLabel
 import com.droidmcp.agent.ui.theme.liquidSwitchColors
 import com.droidmcp.agent.ui.theme.liquidTextFieldColors
-import com.example.ui.theme.DotoDisplayFamily
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.LocalLiquidGlass
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.jsonObject
 
-private enum class ToolsFilterTab(val label: String) {
+private enum class ToolsFilterGroup(val label: String) {
     ALL("All"),
     PERCEPTION("Perception"),
-    ACTION("Action"),
-    SYSTEM("System"),
+    TOUCH_GESTURES("Touch & Gestures"),
+    NAVIGATION("Navigation"),
+    SYSTEM_MEDIA("System & Media"),
+    NOTIFICATIONS("Notifications"),
     PRIVACY_SHIELD("Privacy Shield")
 }
 
-private data class PlaygroundPreset(
-    val id: String,
-    val label: String,
-    val argsJson: String
-)
+private fun classifyToolGroup(spec: McpToolSpec): ToolsFilterGroup = when (spec.name) {
+    "get_current_activity",
+    "extract_screen_text",
+    "get_accessibility_tree",
+    "find_nodes",
+    "wait_for_element",
+    "wait_for_idle",
+    "take_screenshot" -> ToolsFilterGroup.PERCEPTION
 
-private fun presetsForTool(spec: McpToolSpec): List<PlaygroundPreset> = when (spec.name) {
-    "take_screenshot" -> listOf(
-        PlaygroundPreset("webp_fast", "WebP Fast", """{"scale":0.5,"quality":75,"format":"webp","max_dimension":900}"""),
-        PlaygroundPreset("crop_top", "Top Crop", """{"scale":0.7,"format":"webp","crop":{"x":0,"y":0,"width":720,"height":480},"redact_status_bar":true}"""),
-        PlaygroundPreset("png_ocr", "PNG Redacted", """{"scale":0.6,"format":"png","redact_status_bar":true}""")
-    )
-    "get_accessibility_tree" -> listOf(
-        PlaygroundPreset("cached", "Cached Tree", """{"interactive_only":true,"max_depth":16}"""),
-        PlaygroundPreset("fresh", "Force Refresh", """{"interactive_only":true,"max_depth":16,"force_refresh":true}""")
-    )
-    "batch_actions" -> listOf(
-        PlaygroundPreset(
-            "inspect_chain",
-            "Idle + State",
-            """{"steps":[{"tool":"wait_for_idle","arguments":{"stable_ms":300,"timeout_ms":2000}},{"tool":"get_device_state","arguments":{}}],"stop_on_error":true}"""
-        ),
-        PlaygroundPreset(
-            "scroll_shot",
-            "Swipe + Shot",
-            """{"steps":[{"tool":"swipe","arguments":{"direction":"up"}},{"tool":"wait_for_idle","arguments":{"stable_ms":350}},{"tool":"take_screenshot","arguments":{"format":"webp","scale":0.5}}],"stop_on_error":true}"""
-        )
-    )
-    else -> listOf(
-        PlaygroundPreset("sample", "Default Sample", spec.sampleArgsJson)
-    )
+    "click_node",
+    "clear_and_type",
+    "tap",
+    "double_tap",
+    "long_press",
+    "swipe",
+    "scroll_to",
+    "input_text",
+    "batch_actions" -> ToolsFilterGroup.TOUCH_GESTURES
+
+    "press_key",
+    "launch_app",
+    "open_url",
+    "open_system_settings",
+    "open_panel",
+    "list_installed_apps" -> ToolsFilterGroup.NAVIGATION
+
+    "read_notifications",
+    "dismiss_notification",
+    "reply_notification" -> ToolsFilterGroup.NOTIFICATIONS
+
+    else -> ToolsFilterGroup.SYSTEM_MEDIA
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ToolsAclScreen(
     policies: List<ToolPolicyEntity>,
@@ -135,37 +134,57 @@ fun ToolsAclScreen(
     toolTestState: ToolTestState,
     onSetToolEnabled: (String, Boolean) -> Unit,
     onSetToolRequiresHitl: (String, Boolean) -> Unit,
+    onResetToolDefaults: () -> Unit = {},
+    onRequireHitlOnMutating: () -> Unit = {},
     onRunToolTest: (String, String) -> Unit,
     onAddBlockedPackage: (String, String) -> Unit,
     onSetBlockedPackageEnabled: (String, Boolean) -> Unit,
     onRemoveBlockedPackage: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val palette = LocalLiquidGlass.current
     val prettyJson = remember { Json { prettyPrint = true } }
 
     var searchQuery by remember { mutableStateOf("") }
-    var selectedFilter by remember { mutableStateOf(ToolsFilterTab.ALL) }
+    var selectedFilter by remember { mutableStateOf(ToolsFilterGroup.ALL) }
     var testingSpec by remember { mutableStateOf<McpToolSpec?>(null) }
     var showAddPackageDialog by remember { mutableStateOf(false) }
+    var bulkMenuExpanded by remember { mutableStateOf(false) }
 
     val policyByName = remember(policies) { policies.associateBy { it.toolName } }
+    val enabledCount = remember(policies) {
+        if (policies.isEmpty()) McpToolCatalog.allTools.size else policies.count { it.enabled }
+    }
+    val hitlCount = remember(policies) {
+        if (policies.isEmpty()) McpToolCatalog.allTools.count { it.defaultRequiresHitl } else policies.count { it.requiresHitl }
+    }
 
-    val filteredTools = remember(searchQuery, selectedFilter, policyByName) {
-        McpToolCatalog.allTools.filter { spec ->
-            val matchesCat = when (selectedFilter) {
-                ToolsFilterTab.ALL -> true
-                ToolsFilterTab.PERCEPTION -> spec.category == ToolCategory.PERCEPTION
-                ToolsFilterTab.ACTION -> spec.category == ToolCategory.ACTION
-                ToolsFilterTab.SYSTEM -> spec.category == ToolCategory.SYSTEM
-                ToolsFilterTab.PRIVACY_SHIELD -> false
+    val filteredToolsByGroup = remember(searchQuery, selectedFilter) {
+        val q = searchQuery.trim().lowercase()
+        val matched = McpToolCatalog.allTools.filter { spec ->
+            val group = classifyToolGroup(spec)
+            val matchesGroup = when (selectedFilter) {
+                ToolsFilterGroup.ALL -> true
+                ToolsFilterGroup.PRIVACY_SHIELD -> false
+                else -> group == selectedFilter
             }
-            val q = searchQuery.trim().lowercase()
             val matchesQuery = q.isBlank() ||
                 spec.name.lowercase().contains(q) ||
                 spec.description.lowercase().contains(q) ||
                 spec.requiredPermission.lowercase().contains(q)
-            matchesCat && matchesQuery
+            matchesGroup && matchesQuery
+        }
+        val order = listOf(
+            ToolsFilterGroup.PERCEPTION,
+            ToolsFilterGroup.TOUCH_GESTURES,
+            ToolsFilterGroup.NAVIGATION,
+            ToolsFilterGroup.SYSTEM_MEDIA,
+            ToolsFilterGroup.NOTIFICATIONS
+        )
+        order.mapNotNull { group ->
+            val list = matched.filter { classifyToolGroup(it) == group }
+            if (list.isEmpty()) null else group to list
         }
     }
 
@@ -186,179 +205,285 @@ fun ToolsAclScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .widthIn(max = 720.dp),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 116.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 112.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // Compact Header + Bulk Actions Menu
             item(key = "tools_header", contentType = "header") {
-                Column {
-                    Text(
-                        text = "TOOLS & ACLS",
-                        style = MaterialTheme.typography.headlineSmall.copy(
-                            fontFamily = DotoDisplayFamily,
-                            fontWeight = FontWeight.ExtraBold,
-                            letterSpacing = 1.2.sp
-                        ),
-                        color = palette.primaryText
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = "${McpToolCatalog.allTools.size} NATIVE TOOLS // PLAYGROUND & PRIVACY SHIELD",
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontFamily = JetBrainsMonoFamily,
-                            fontSize = 9.5.sp,
-                            letterSpacing = 0.7.sp
-                        ),
-                        color = palette.mutedText
-                    )
-                }
-            }
-
-            item(key = "tools_search", contentType = "search") {
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    placeholder = { Text("Search tools, permissions, or packages...") },
-                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = "Search") },
-                    singleLine = true,
-                    colors = liquidTextFieldColors(),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("tools_search_input")
-                )
-            }
-
-            // Monochrome Tactile Filter Pills
-            item(key = "tools_filters", contentType = "filters") {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    ToolsFilterTab.entries.forEach { tab ->
-                        val selected = selectedFilter == tab
-                        val activeBg = if (tab == ToolsFilterTab.PRIVACY_SHIELD) palette.amber else palette.invertedSurface
-                        val activeFg = if (tab == ToolsFilterTab.PRIVACY_SHIELD) Color(0xFF09090B) else palette.invertedText
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Tools & ACL",
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = palette.primaryText
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "$enabledCount/${McpToolCatalog.allTools.size} ACTIVE • $hitlCount HITL LOCKED",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 10.sp,
+                                letterSpacing = 0.7.sp
+                            ),
+                            color = palette.mutedText
+                        )
+                    }
+
+                    Box {
                         Box(
                             modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(if (selected) activeBg else palette.glassTop)
-                                .border(
-                                    width = 1.dp,
-                                    color = if (selected) activeBg else palette.hairline,
-                                    shape = RoundedCornerShape(10.dp)
-                                )
-                                .clickable { selectedFilter = tab }
-                                .padding(horizontal = 14.dp, vertical = 9.dp)
-                                .testTag("filter_${tab.name.lowercase()}"),
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(palette.groupedSurface)
+                                .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
+                                .clickable { bulkMenuExpanded = true }
+                                .testTag("tools_bulk_menu_button"),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text(
-                                text = tab.label.uppercase(),
-                                style = MaterialTheme.typography.labelMedium.copy(
-                                    fontFamily = JetBrainsMonoFamily,
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                    letterSpacing = 0.7.sp
-                                ),
-                                color = if (selected) activeFg else palette.mutedText
+                            Icon(
+                                imageVector = Icons.Default.MoreVert,
+                                contentDescription = "Bulk tool actions",
+                                tint = palette.primaryText,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+
+                        DropdownMenu(
+                            expanded = bulkMenuExpanded,
+                            onDismissRequest = { bulkMenuExpanded = false },
+                            modifier = Modifier.background(MaterialTheme.colorScheme.surface)
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Require HITL on Mutating Tools", color = palette.primaryText) },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Shield, contentDescription = null, tint = palette.amber)
+                                },
+                                onClick = {
+                                    bulkMenuExpanded = false
+                                    onRequireHitlOnMutating()
+                                    Toast.makeText(context, "HITL enabled on all mutating tools", Toast.LENGTH_SHORT).show()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Reset Defaults", color = palette.primaryText) },
+                                leadingIcon = {
+                                    Icon(Icons.Default.RestartAlt, contentDescription = null, tint = palette.primaryText)
+                                },
+                                onClick = {
+                                    bulkMenuExpanded = false
+                                    onResetToolDefaults()
+                                    Toast.makeText(context, "Tool policies reset to defaults", Toast.LENGTH_SHORT).show()
+                                }
                             )
                         }
                     }
                 }
             }
 
-            if (selectedFilter == ToolsFilterTab.PRIVACY_SHIELD) {
-                item(key = "shield_banner", contentType = "banner") {
-                    LiquidGlassCard(
-                        modifier = Modifier.fillMaxWidth(),
-                        accentBorder = palette.amber
-                    ) {
-                        LiquidSectionHeader(
-                            title = "Sensitive App Privacy Shield",
-                            subtitle = "Automatically blocks screenshots, UI trees & typing when any enabled app below is foregrounded",
-                            trailing = {
-                                FilledAddPackageButton(onClick = { showAddPackageDialog = true })
+            // Sticky Search Bar + Horizontal Category Filter Chips
+            stickyHeader(key = "tools_sticky_controls") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.background.copy(alpha = 0.96f))
+                        .padding(top = 4.dp, bottom = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("Search ${McpToolCatalog.allTools.size} tools or packages...") },
+                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = "Search", modifier = Modifier.size(18.dp)) },
+                        trailingIcon = if (searchQuery.isNotEmpty()) {
+                            {
+                                IconButton(onClick = { searchQuery = "" }) {
+                                    Icon(Icons.Default.Close, contentDescription = "Clear search", modifier = Modifier.size(16.dp))
+                                }
                             }
-                        )
+                        } else {
+                            null
+                        },
+                        singleLine = true,
+                        colors = liquidTextFieldColors(),
+                        shape = RoundedCornerShape(13.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("tools_search_input")
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        ToolsFilterGroup.entries.forEach { group ->
+                            val isPrivacy = group == ToolsFilterGroup.PRIVACY_SHIELD
+                            DeckFilterChip(
+                                label = group.label,
+                                selected = selectedFilter == group,
+                                onClick = { selectedFilter = group },
+                                activeContainer = if (isPrivacy) palette.amber else palette.invertedSurface,
+                                activeContent = if (isPrivacy) Color(0xFF09090B) else palette.invertedText,
+                                modifier = Modifier.testTag("filter_${group.name.lowercase()}")
+                            )
+                        }
                     }
                 }
+            }
 
-                items(
-                    items = filteredPackages,
-                    key = { it.packageName },
-                    contentType = { "blocked_pkg" }
-                ) { pkg ->
-                    LiquidGlassCard(
-                        modifier = Modifier.fillMaxWidth(),
-                        cornerRadius = 16.dp,
-                        contentPadding = 14.dp
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.PrivacyTip,
-                                contentDescription = null,
-                                tint = if (pkg.enabled) palette.emerald else palette.slate,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(pkg.label, style = MaterialTheme.typography.titleSmall, color = palette.primaryText)
-                                Text(
-                                    pkg.packageName,
-                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
-                                    color = palette.mutedText
-                                )
+            if (selectedFilter == ToolsFilterGroup.PRIVACY_SHIELD) {
+                item(key = "shield_header", contentType = "shield_header") {
+                    DeckSectionLabel(
+                        title = "Sensitive App Privacy Shield",
+                        subtitle = "Blocks screenshots, UI trees & typing whenever a protected app is foregrounded",
+                        trailing = {
+                            Button(
+                                onClick = { showAddPackageDialog = true },
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = palette.invertedSurface,
+                                    contentColor = palette.invertedText
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier.testTag("add_blocked_package_button")
+                            ) {
+                                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Add")
                             }
-                            Switch(
-                                checked = pkg.enabled,
-                                onCheckedChange = { onSetBlockedPackageEnabled(pkg.packageName, it) },
-                                colors = liquidSwitchColors(palette.emerald)
+                        }
+                    )
+                }
+
+                item(key = "shield_list", contentType = "shield_list") {
+                    DeckGroupedList {
+                        filteredPackages.forEachIndexed { idx, pkg ->
+                            if (idx > 0) DeckHairlineDivider(insetStart = 48.dp)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.PrivacyTip,
+                                    contentDescription = null,
+                                    tint = if (pkg.enabled) palette.emerald else palette.slate,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = pkg.label,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = palette.primaryText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = pkg.packageName,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = JetBrainsMonoFamily,
+                                            fontSize = 10.5.sp
+                                        ),
+                                        color = palette.mutedText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Switch(
+                                    checked = pkg.enabled,
+                                    onCheckedChange = { onSetBlockedPackageEnabled(pkg.packageName, it) },
+                                    colors = liquidSwitchColors(palette.emerald)
+                                )
+                                if (!pkg.isDefault) {
+                                    IconButton(onClick = { onRemoveBlockedPackage(pkg.packageName) }) {
+                                        Icon(
+                                            Icons.Default.Delete,
+                                            contentDescription = "Remove blocked package",
+                                            tint = palette.signalRed,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (filteredToolsByGroup.isEmpty()) {
+                item(key = "tools_empty", contentType = "empty") {
+                    DeckGroupedList {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(28.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = "No matching tools",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = palette.primaryText
                             )
-                            if (!pkg.isDefault) {
-                                IconButton(onClick = { onRemoveBlockedPackage(pkg.packageName) }) {
-                                    Icon(
-                                        Icons.Default.Delete,
-                                        contentDescription = "Remove blocked package",
-                                        tint = palette.signalRed,
-                                        modifier = Modifier.size(18.dp)
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Try clearing your search filter.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.mutedText
+                            )
+                        }
+                    }
+                }
+            } else {
+                filteredToolsByGroup.forEach { (group, specs) ->
+                    item(key = "group_${group.name}", contentType = "tool_group") {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            DeckSectionLabel(
+                                title = group.label,
+                                trailing = {
+                                    Text(
+                                        text = "${specs.size}",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = JetBrainsMonoFamily,
+                                            fontSize = 10.sp
+                                        ),
+                                        color = palette.mutedText
+                                    )
+                                }
+                            )
+
+                            DeckGroupedList {
+                                specs.forEachIndexed { idx, spec ->
+                                    if (idx > 0) DeckHairlineDivider(insetStart = 14.dp)
+                                    val policy = policyByName[spec.name]
+                                    val isEnabled = policy?.enabled ?: spec.defaultEnabled
+                                    val requiresHitl = policy?.requiresHitl ?: spec.defaultRequiresHitl
+                                    CompactToolAclRow(
+                                        spec = spec,
+                                        enabled = isEnabled,
+                                        requiresHitl = requiresHitl,
+                                        schemaPretty = remember(spec.name) {
+                                            prettyJson.encodeToString(JsonObject.serializer(), spec.inputSchema)
+                                        },
+                                        onToggleEnabled = { onSetToolEnabled(spec.name, it) },
+                                        onToggleHitl = { onSetToolRequiresHitl(spec.name, it) },
+                                        onOpenTestSheet = { testingSpec = spec }
                                     )
                                 }
                             }
                         }
                     }
                 }
-            } else {
-                items(
-                    items = filteredTools,
-                    key = { it.name },
-                    contentType = { "tool_acl" }
-                ) { spec ->
-                    val policy = policyByName[spec.name]
-                    val isEnabled = policy?.enabled ?: spec.defaultEnabled
-                    val requiresHitl = policy?.requiresHitl ?: spec.defaultRequiresHitl
-                    ToolAclCard(
-                        spec = spec,
-                        enabled = isEnabled,
-                        requiresHitl = requiresHitl,
-                        schemaPretty = remember(spec.name) {
-                            prettyJson.encodeToString(JsonObject.serializer(), spec.inputSchema)
-                        },
-                        onToggleEnabled = { onSetToolEnabled(spec.name, it) },
-                        onToggleHitl = { onSetToolRequiresHitl(spec.name, it) },
-                        onOpenTestSheet = { testingSpec = spec }
-                    )
-                }
             }
         }
     }
 
     testingSpec?.let { spec ->
-        TestToolRunnerSheet(
+        ToolPlaygroundSheet(
             spec = spec,
             state = toolTestState,
             onRun = { argsJson -> onRunToolTest(spec.name, argsJson) },
@@ -378,7 +503,7 @@ fun ToolsAclScreen(
 }
 
 @Composable
-private fun ToolAclCard(
+private fun CompactToolAclRow(
     spec: McpToolSpec,
     enabled: Boolean,
     requiresHitl: Boolean,
@@ -390,38 +515,85 @@ private fun ToolAclCard(
     val palette = LocalLiquidGlass.current
     var expanded by remember { mutableStateOf(false) }
 
-    val categoryColor = when (spec.category) {
-        ToolCategory.PERCEPTION -> palette.primaryText
-        ToolCategory.ACTION -> palette.amber
-        ToolCategory.SYSTEM -> palette.emerald
-    }
-
-    LiquidGlassCard(
-        modifier = Modifier.fillMaxWidth().testTag("tool_card_${spec.name}"),
-        cornerRadius = 16.dp,
-        contentPadding = 15.dp,
-        accentBorder = if (enabled && spec.name == "batch_actions") palette.signalRed else null
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { expanded = !expanded }
+            .padding(start = 14.dp, end = 10.dp, top = 11.dp, bottom = 11.dp)
+            .testTag("tool_card_${spec.name}")
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                Text(
-                    text = spec.name,
-                    style = MaterialTheme.typography.titleMedium.copy(
-                        fontFamily = JetBrainsMonoFamily,
-                        fontWeight = FontWeight.Bold
-                    ),
-                    color = palette.primaryText
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    StatusBadgePill(text = spec.category.label, color = categoryColor)
-                    StatusBadgePill(text = spec.requiredPermission, color = palette.slate)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = spec.name,
+                        style = MaterialTheme.typography.titleSmall.copy(
+                            fontFamily = JetBrainsMonoFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        ),
+                        color = if (enabled) palette.primaryText else palette.mutedText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = spec.description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.mutedText,
+                    maxLines = if (expanded) 8 else 2,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
+
+            // Compact HITL Lock Chip
+            Box(
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(
+                        if (requiresHitl) palette.amber.copy(alpha = if (palette.isDark) 0.18f else 0.14f)
+                        else Color.Transparent
+                    )
+                    .border(
+                        width = 1.dp,
+                        color = if (requiresHitl) palette.amber.copy(alpha = 0.55f) else palette.hairline,
+                        shape = RoundedCornerShape(9.dp)
+                    )
+                    .clickable { onToggleHitl(!requiresHitl) }
+                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                    .testTag("tool_hitl_${spec.name}"),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = if (requiresHitl) Icons.Default.Lock else Icons.Default.LockOpen,
+                    contentDescription = if (requiresHitl) "HITL approval required" else "HITL approval off",
+                    tint = if (requiresHitl) palette.amber else palette.mutedText,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
+
+            // Quick Playground Play Icon
+            IconButton(
+                onClick = onOpenTestSheet,
+                modifier = Modifier.testTag("test_tool_${spec.name}")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.PlayArrow,
+                    contentDescription = "Test ${spec.name} in Playground",
+                    tint = palette.activeCyan,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            // Enable Toggle Switch
             Switch(
                 checked = enabled,
                 onCheckedChange = onToggleEnabled,
@@ -430,291 +602,54 @@ private fun ToolAclCard(
             )
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
-        Text(
-            text = spec.description,
-            style = MaterialTheme.typography.bodySmall,
-            color = palette.mutedText
-        )
-
-        Spacer(modifier = Modifier.height(12.dp))
-        HorizontalDivider(color = palette.hairline)
-        Spacer(modifier = Modifier.height(8.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.clickable { onToggleHitl(!requiresHitl) }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp, end = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(
-                    text = "HITL",
-                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFamily),
-                    color = if (requiresHitl) palette.amber else palette.mutedText
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Switch(
-                    checked = requiresHitl,
-                    onCheckedChange = onToggleHitl,
-                    colors = liquidSwitchColors(palette.amber),
-                    modifier = Modifier.testTag("tool_hitl_${spec.name}")
-                )
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                OutlinedButton(
-                    onClick = onOpenTestSheet,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.testTag("test_tool_${spec.name}")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = null, tint = palette.signalRed, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Playground", color = palette.primaryText)
-                }
-                IconButton(onClick = { expanded = !expanded }) {
-                    Icon(
-                        imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                        contentDescription = "Expand JSON Schema",
-                        tint = palette.mutedText
+                    Text(
+                        text = "JSON INPUT SCHEMA",
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 9.5.sp
+                        ),
+                        color = palette.mutedText
+                    )
+                    Text(
+                        text = "PERM: ${spec.requiredPermission.uppercase()}",
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 9.5.sp
+                        ),
+                        color = palette.mutedText
                     )
                 }
-            }
-        }
-
-        AnimatedVisibility(visible = expanded) {
-            Column(modifier = Modifier.padding(top = 10.dp)) {
-                Text(
-                    text = "JSON INPUT SCHEMA",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = palette.mutedText
-                )
-                Spacer(modifier = Modifier.height(6.dp))
                 Text(
                     text = schemaPretty,
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 10.5.sp
+                    ),
                     color = palette.primaryText,
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
                         .background(palette.codeSurface)
                         .border(1.dp, palette.hairline, RoundedCornerShape(10.dp))
-                        .padding(12.dp)
+                        .padding(10.dp)
                 )
             }
         }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun TestToolRunnerSheet(
-    spec: McpToolSpec,
-    state: ToolTestState,
-    onRun: (String) -> Unit,
-    onDismiss: () -> Unit
-) {
-    val palette = LocalLiquidGlass.current
-    val presets = remember(spec.name) { presetsForTool(spec) }
-    var argsText by remember(spec.name) { mutableStateOf(spec.sampleArgsJson) }
-
-    val jsonValid = remember(argsText) {
-        val trimmed = argsText.trim()
-        if (trimmed.isBlank()) true
-        else runCatching { Json.parseToJsonElement(trimmed).jsonObject }.isSuccess
-    }
-
-    val decodedPreview = remember(state.lastToolName, state.imageBase64) {
-        if (state.lastToolName == spec.name && !state.imageBase64.isNullOrBlank()) {
-            runCatching {
-                val bytes = Base64.decode(state.imageBase64, Base64.DEFAULT)
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-            }.getOrNull()
-        } else {
-            null
-        }
-    }
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surface,
-        contentColor = palette.primaryText,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .imePadding()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "TOOL PLAYGROUND",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = palette.mutedText
-                    )
-                    Text(
-                        text = spec.name,
-                        style = MaterialTheme.typography.titleLarge.copy(fontFamily = JetBrainsMonoFamily),
-                        color = palette.primaryText
-                    )
-                }
-                StatusBadgePill(
-                    text = if (jsonValid) "Valid JSON" else "Syntax Err",
-                    color = if (jsonValid) palette.emerald else palette.signalRed
-                )
-            }
-
-            // Quick argument preset chips
-            if (presets.isNotEmpty()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    presets.forEach { preset ->
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(palette.surfaceElevated)
-                                .border(1.dp, palette.hairline, RoundedCornerShape(8.dp))
-                                .clickable { argsText = preset.argsJson }
-                                .padding(horizontal = 10.dp, vertical = 7.dp)
-                                .testTag("playground_preset_${preset.id}")
-                        ) {
-                            Text(
-                                text = preset.label.uppercase(),
-                                style = MaterialTheme.typography.labelMedium.copy(
-                                    fontFamily = JetBrainsMonoFamily,
-                                    fontSize = 10.sp
-                                ),
-                                color = palette.primaryText
-                            )
-                        }
-                    }
-                }
-            }
-
-            OutlinedTextField(
-                value = argsText,
-                onValueChange = { argsText = it },
-                label = { Text("JSON Arguments") },
-                textStyle = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
-                colors = liquidTextFieldColors(),
-                shape = RoundedCornerShape(12.dp),
-                minLines = 3,
-                maxLines = 7,
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            Button(
-                onClick = { onRun(argsText) },
-                enabled = !state.running && jsonValid,
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = palette.invertedSurface,
-                    contentColor = palette.invertedText
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(50.dp)
-                    .testTag("run_test_tool_button")
-            ) {
-                if (state.running) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.dp,
-                        color = palette.invertedText
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("EXECUTING...", style = MaterialTheme.typography.labelLarge.copy(fontFamily = JetBrainsMonoFamily))
-                } else {
-                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("INVOKE TOOL", style = MaterialTheme.typography.labelLarge.copy(fontFamily = JetBrainsMonoFamily))
-                }
-            }
-
-            if (state.lastToolName == spec.name && state.output.isNotBlank()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    StatusBadgePill(
-                        text = if (state.isError) "Error / Blocked" else "OK",
-                        color = if (state.isError) palette.signalRed else palette.emerald
-                    )
-                    StatusBadgePill(
-                        text = "${state.durationMs}ms",
-                        color = palette.primaryText
-                    )
-                }
-
-                if (decodedPreview != null) {
-                    Image(
-                        bitmap = decodedPreview,
-                        contentDescription = "Captured screenshot preview",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 260.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(palette.codeSurface)
-                            .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
-                            .testTag("playground_image_preview")
-                    )
-                }
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 220.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(palette.codeSurface)
-                        .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
-                        .verticalScroll(rememberScrollState())
-                        .padding(12.dp)
-                ) {
-                    Text(
-                        text = state.output,
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
-                        color = if (state.isError) palette.signalRed else palette.primaryText
-                    )
-                }
-            }
-            Spacer(modifier = Modifier.height(20.dp))
-        }
-    }
-}
-
-@Composable
-private fun FilledAddPackageButton(onClick: () -> Unit) {
-    val palette = LocalLiquidGlass.current
-    Button(
-        onClick = onClick,
-        shape = RoundedCornerShape(10.dp),
-        colors = ButtonDefaults.buttonColors(
-            containerColor = palette.invertedSurface,
-            contentColor = palette.invertedText
-        ),
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-        modifier = Modifier.testTag("add_blocked_package_button")
-    ) {
-        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-        Spacer(modifier = Modifier.width(4.dp))
-        Text("Add")
     }
 }
 

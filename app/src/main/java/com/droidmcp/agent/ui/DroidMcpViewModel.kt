@@ -218,6 +218,7 @@ class DroidMcpViewModel @Inject constructor(
     fun updateActionVisualFxEnabled(enabled: Boolean) {
         if (!enabled) {
             actionFxBus.clear()
+            actionFxOverlayController.detach()
         }
         viewModelScope.launch {
             configStore.updateActionVisualFxEnabled(enabled)
@@ -225,6 +226,16 @@ class DroidMcpViewModel @Inject constructor(
                 actionFxOverlayController.attachIfPermitted()
             }
         }
+    }
+
+    fun updateDarkTheme(darkTheme: Boolean) {
+        viewModelScope.launch {
+            configStore.updateDarkTheme(darkTheme)
+        }
+    }
+
+    fun toggleDarkTheme() {
+        updateDarkTheme(!config.value.darkTheme)
     }
 
     fun updatePillPosition(position: PillAnchorPosition, offsetYDp: Int) {
@@ -394,6 +405,18 @@ class DroidMcpViewModel @Inject constructor(
     fun setToolRequiresHitl(toolName: String, requiresHitl: Boolean) {
         viewModelScope.launch {
             policyRepository.setToolRequiresHitl(toolName, requiresHitl)
+        }
+    }
+
+    fun resetToolPoliciesToDefaults() {
+        viewModelScope.launch {
+            policyRepository.resetToolPoliciesToDefaults(McpToolCatalog.allTools)
+        }
+    }
+
+    fun requireHitlOnMutatingTools() {
+        viewModelScope.launch {
+            policyRepository.requireHitlOnMutatingTools(McpToolCatalog.allTools)
         }
     }
 

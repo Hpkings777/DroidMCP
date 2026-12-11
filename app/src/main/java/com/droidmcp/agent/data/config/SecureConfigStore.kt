@@ -113,7 +113,8 @@ class SecureConfigStore internal constructor(
             pillAnchorPosition = prefs[KEY_PILL_ANCHOR_POSITION]
                 ?.let { runCatching { PillAnchorPosition.valueOf(it) }.getOrNull() }
                 ?: PillAnchorPosition.TOP_CENTER,
-            pillOffsetYDp = (prefs[KEY_PILL_OFFSET_Y_DP] ?: DEFAULT_PILL_OFFSET_Y_DP).coerceIn(0, 48)
+            pillOffsetYDp = (prefs[KEY_PILL_OFFSET_Y_DP] ?: DEFAULT_PILL_OFFSET_Y_DP).coerceIn(0, 48),
+            darkTheme = prefs[KEY_DARK_THEME] ?: true
         )
     }
 
@@ -257,6 +258,12 @@ class SecureConfigStore internal constructor(
         }
     }
 
+    suspend fun updateDarkTheme(darkTheme: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_DARK_THEME] = darkTheme
+        }
+    }
+
     private fun encrypt(plaintext: String, aad: ByteArray): String {
         val cipherBytes = aead.encrypt(plaintext.toByteArray(Charsets.UTF_8), aad)
         return Base64.encodeToString(cipherBytes, Base64.NO_WRAP)
@@ -308,5 +315,6 @@ class SecureConfigStore internal constructor(
         private val KEY_ACTION_VISUAL_FX = booleanPreferencesKey("action_visual_fx_enabled")
         private val KEY_PILL_ANCHOR_POSITION = stringPreferencesKey("pill_anchor_position")
         private val KEY_PILL_OFFSET_Y_DP = intPreferencesKey("pill_offset_y_dp")
+        private val KEY_DARK_THEME = booleanPreferencesKey("dark_theme")
     }
 }

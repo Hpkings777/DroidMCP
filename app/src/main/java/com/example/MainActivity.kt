@@ -26,7 +26,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Dashboard
-import androidx.compose.material.icons.filled.HealthAndSafety
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
@@ -65,11 +65,13 @@ import com.droidmcp.agent.ui.theme.NavTabItem
 import com.droidmcp.agent.ui.theme.OrbMode
 import com.example.ui.theme.DroidMcpTheme
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 private const val ROUTE_DASHBOARD = "dashboard"
-private const val ROUTE_SURVIVAL = "survival"
 private const val ROUTE_TOOLS = "tools"
 private const val ROUTE_AUDIT = "audit"
+private const val ROUTE_SURVIVAL = "survival"
 
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
@@ -80,8 +82,11 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
         )
         setContent {
-            // Default to Tactile Minimal OLED Obsidian Dark Theme; user can toggle to Hardware Chalk Light anytime
-            var darkTheme by rememberSaveable { mutableStateOf(true) }
+            val viewModel: DroidMcpViewModel = hiltViewModel()
+            // Persisted in SecureConfigStore DataStore so dark/light choice survives cold restarts
+            val darkTheme by remember(viewModel) {
+                viewModel.config.map { it.darkTheme }.distinctUntilChanged()
+            }.collectAsStateWithLifecycle(initialValue = true)
 
             SideEffect {
                 if (darkTheme) {
@@ -100,7 +105,8 @@ class MainActivity : ComponentActivity() {
             DroidMcpTheme(darkTheme = darkTheme) {
                 DroidMcpRootApp(
                     darkTheme = darkTheme,
-                    onToggleTheme = { darkTheme = !darkTheme }
+                    onToggleTheme = viewModel::toggleDarkTheme,
+                    viewModel = viewModel
                 )
             }
         }
@@ -141,12 +147,18 @@ fun DroidMcpRootApp(
         BackHandler { currentRoute = ROUTE_DASHBOARD }
     }
 
-    val tabs = remember {
+    val missingCorePermCount by remember(viewModel) {
+        viewModel.permissions
+            .map { p -> (if (!p.accessibilityEnabled) 1 else 0) + (if (!p.overlayGranted) 1 else 0) }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = 0)
+
+    val tabs = remember(missingCorePermCount) {
         listOf(
-            NavTabItem(ROUTE_DASHBOARD, "Dashboard", Icons.Default.Dashboard),
-            NavTabItem(ROUTE_SURVIVAL, "Survival", Icons.Default.HealthAndSafety),
+            NavTabItem(ROUTE_DASHBOARD, "Control", Icons.Default.Dashboard),
             NavTabItem(ROUTE_TOOLS, "Tools", Icons.Default.Build),
-            NavTabItem(ROUTE_AUDIT, "Audit", Icons.AutoMirrored.Filled.ReceiptLong)
+            NavTabItem(ROUTE_AUDIT, "Activity", Icons.AutoMirrored.Filled.ReceiptLong),
+            NavTabItem(ROUTE_SURVIVAL, "System", Icons.Default.Settings, badgeCount = missingCorePermCount)
         )
     }
 
@@ -190,15 +202,7 @@ fun DroidMcpRootApp(
                                 viewModel = viewModel,
                                 darkTheme = darkTheme,
                                 onToggleTheme = onToggleTheme,
-                                onRequestPostNotifications = {
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                    }
-                                }
-                            )
-
-                            ROUTE_SURVIVAL -> SurvivalRoute(
-                                viewModel = viewModel,
+                                onOpenSystemTab = { currentRoute = ROUTE_SURVIVAL },
                                 onRequestPostNotifications = {
                                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                                         notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -209,6 +213,15 @@ fun DroidMcpRootApp(
                             ROUTE_TOOLS -> ToolsRoute(viewModel = viewModel)
 
                             ROUTE_AUDIT -> AuditRoute(viewModel = viewModel)
+
+                            ROUTE_SURVIVAL -> SurvivalRoute(
+                                viewModel = viewModel,
+                                onRequestPostNotifications = {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    }
+                                }
+                            )
                         }
                     }
 
@@ -282,6 +295,7 @@ private fun DashboardRoute(
     viewModel: DroidMcpViewModel,
     darkTheme: Boolean,
     onToggleTheme: () -> Unit,
+    onOpenSystemTab: () -> Unit,
     onRequestPostNotifications: () -> Unit
 ) {
     val config by viewModel.config.collectAsStateWithLifecycle()
@@ -306,6 +320,7 @@ private fun DashboardRoute(
         tunnelState = tunnelState,
         tunnelLogs = tunnelLogs,
         pillState = pillState,
+        permissions = permissions,
         localLanIp = localLanIp,
         tailscaleIp = tailscaleIp,
         ngrokBinaryAvailable = ngrokBinaryAvailable,
@@ -323,15 +338,10 @@ private fun DashboardRoute(
         onStopTunnel = viewModel::stopTunnel,
         onClearTunnelLogs = viewModel::clearTunnelLogs,
         onExportTunnelLogs = viewModel::exportTunnelLogs,
-        onRotateToken = viewModel::rotateBearerToken,
         onSelectTier = viewModel::updateExecutionTier,
         onBuildMcpConfig = viewModel::buildMcpClientConfigJson,
         onBuildQrPayload = viewModel::buildQrPairingPayload,
-        onToggleActionVisualFx = viewModel::updateActionVisualFxEnabled,
-        onUpdatePillPosition = viewModel::updatePillPosition,
-        onPreviewFx = viewModel::previewFx,
-        onPreviewPillState = viewModel::previewPillState,
-        onSaveSettings = viewModel::saveServerAndTunnelSettings
+        onOpenSystemTab = onOpenSystemTab
     )
 }
 
@@ -346,14 +356,20 @@ private fun SurvivalRoute(
     val runningDiagnostic by viewModel.runningDiagnostic.collectAsStateWithLifecycle()
 
     SurvivalScreen(
+        config = config,
         permissions = permissions,
-        wakeLockMode = config.wakeLockMode,
         diagnosticResult = diagnosticResult,
         runningDiagnostic = runningDiagnostic,
         permissionInspector = viewModel.getPermissionInspector(),
         onRequestPostNotifications = onRequestPostNotifications,
         onSelectWakeLockMode = viewModel::updateWakeLockMode,
-        onRunDiagnostic = viewModel::runSurvivalDiagnostic
+        onRunDiagnostic = viewModel::runSurvivalDiagnostic,
+        onToggleActionVisualFx = viewModel::updateActionVisualFxEnabled,
+        onUpdatePillPosition = viewModel::updatePillPosition,
+        onPreviewFx = viewModel::previewFx,
+        onPreviewPillState = viewModel::previewPillState,
+        onRotateToken = viewModel::rotateBearerToken,
+        onSaveSettings = viewModel::saveServerAndTunnelSettings
     )
 }
 
@@ -369,6 +385,8 @@ private fun ToolsRoute(viewModel: DroidMcpViewModel) {
         toolTestState = toolTestState,
         onSetToolEnabled = viewModel::setToolEnabled,
         onSetToolRequiresHitl = viewModel::setToolRequiresHitl,
+        onResetToolDefaults = viewModel::resetToolPoliciesToDefaults,
+        onRequireHitlOnMutating = viewModel::requireHitlOnMutatingTools,
         onRunToolTest = viewModel::runToolTest,
         onAddBlockedPackage = viewModel::addBlockedPackage,
         onSetBlockedPackageEnabled = viewModel::setBlockedPackageEnabled,

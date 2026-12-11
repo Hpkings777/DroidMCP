@@ -416,10 +416,11 @@ class DeviceAutomationBridge @Inject constructor(
         val crop = parseCropRect(args)
         val maxDimension = args.intArgOrNull("max_dimension")?.coerceIn(128, 4096)
 
-        // Temporarily hide AgentPill (alpha = 0f) during capture so it never obscures top UI elements
+        // Temporarily hide AgentPill (alpha = 0f) during capture so it never obscures top UI elements.
+        // 48ms (~3 frames at 60Hz) guarantees SurfaceFlinger composites the hidden frame before capture.
         activityBus.setTemporarilyHidden(true)
         val captureResult = try {
-            delay(24L)
+            delay(48L)
             svc.captureScreenshotBitmap()
         } finally {
             activityBus.setTemporarilyHidden(false)

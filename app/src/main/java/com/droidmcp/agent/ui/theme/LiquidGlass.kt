@@ -2,6 +2,7 @@ package com.droidmcp.agent.ui.theme
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
@@ -11,6 +12,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -20,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -51,6 +54,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
@@ -202,10 +206,10 @@ fun LiquidStatusOrb(
 
     val ringLedColor by animateColorAsState(
         targetValue = when (mode) {
-            OrbMode.IDLE -> palette.hairline
+            OrbMode.IDLE -> palette.slate
             OrbMode.LOCAL_ACTIVE -> palette.emerald
             OrbMode.TUNNEL_LIVE -> palette.emerald
-            OrbMode.AGENT_ACTIVE -> palette.signalRed
+            OrbMode.AGENT_ACTIVE -> palette.activeCyan
         },
         animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
         label = "dialLed"
@@ -215,7 +219,7 @@ fun LiquidStatusOrb(
             OrbMode.IDLE -> palette.surfaceElevated
             OrbMode.LOCAL_ACTIVE -> palette.invertedSurface
             OrbMode.TUNNEL_LIVE -> palette.invertedSurface
-            OrbMode.AGENT_ACTIVE -> palette.signalRed
+            OrbMode.AGENT_ACTIVE -> palette.activeCyan
         },
         animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
         label = "dialCoreFill"
@@ -225,7 +229,7 @@ fun LiquidStatusOrb(
             OrbMode.IDLE -> palette.mutedText
             OrbMode.LOCAL_ACTIVE -> palette.invertedText
             OrbMode.TUNNEL_LIVE -> palette.invertedText
-            OrbMode.AGENT_ACTIVE -> Color.White
+            OrbMode.AGENT_ACTIVE -> Color(0xFF04131D)
         },
         animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
         label = "dialIconTint"
@@ -311,7 +315,7 @@ fun LiquidStatusOrb(
             imageVector = centerIcon,
             contentDescription = "Toggle MCP Server",
             tint = iconTint,
-            modifier = Modifier.size(30.dp)
+            modifier = Modifier.size((size.value * 0.25f).coerceIn(22f, 30f).dp)
         )
     }
 }
@@ -326,7 +330,8 @@ data class NavTabItem(
 
 /**
  * Tactile Minimal Floating Hardware Dock:
- * High-contrast monochrome inverted active pill, 1dp hairline border, JetBrains Mono labels.
+ * Slim floating pill with bottom scrim separation, spring-sliding active indicator,
+ * crisp monochrome inverted contrast, and proper navigation bar insets.
  */
 @Composable
 fun LiquidGlassBottomPillBar(
@@ -336,74 +341,117 @@ fun LiquidGlassBottomPillBar(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLiquidGlass.current
-    val outerShape = remember { RoundedCornerShape(24.dp) }
-    val tabShape = remember { RoundedCornerShape(18.dp) }
+    val haptics = LocalHapticFeedback.current
+    val bgCanvas = MaterialTheme.colorScheme.background
+    val outerShape = remember { RoundedCornerShape(22.dp) }
+    val tabShape = remember { RoundedCornerShape(17.dp) }
+    val selectedIndex = remember(tabs, selectedRoute) {
+        tabs.indexOfFirst { it.route == selectedRoute }.coerceAtLeast(0)
+    }
 
     Box(
         modifier = modifier
             .fillMaxWidth()
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(
+                        Color.Transparent,
+                        bgCanvas.copy(alpha = 0.72f),
+                        bgCanvas.copy(alpha = 0.96f)
+                    )
+                )
+            )
             .navigationBarsPadding()
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 8.dp),
         contentAlignment = Alignment.Center
     ) {
-        Row(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(outerShape)
                 .background(palette.pillBackground)
                 .border(width = 1.dp, color = palette.hairline, shape = outerShape)
-                .padding(horizontal = 5.dp, vertical = 5.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .padding(4.dp)
         ) {
-            tabs.forEach { tab ->
-                val selected = tab.route == selectedRoute
-                val activeBg by animateColorAsState(
-                    targetValue = if (selected) palette.invertedSurface else Color.Transparent,
-                    animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMedium),
-                    label = "tabBg"
-                )
-                val tintColor by animateColorAsState(
-                    targetValue = if (selected) palette.invertedText else palette.mutedText,
-                    animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMedium),
-                    label = "tabTint"
-                )
+            val count = tabs.size.coerceAtLeast(1)
+            val tabWidth = maxWidth / count
+            val indicatorOffset by animateDpAsState(
+                targetValue = tabWidth * selectedIndex,
+                animationSpec = spring(dampingRatio = 0.82f, stiffness = 520f),
+                label = "dockActivePillX"
+            )
 
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .minimumInteractiveComponentSize()
-                        .clip(tabShape)
-                        .background(activeBg)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = ripple(bounded = true, color = palette.primaryText),
-                            onClick = { onSelect(tab.route) }
+            Box(
+                modifier = Modifier
+                    .offset(x = indicatorOffset)
+                    .width(tabWidth)
+                    .height(48.dp)
+                    .clip(tabShape)
+                    .background(palette.invertedSurface)
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                tabs.forEach { tab ->
+                    val selected = tab.route == selectedRoute
+                    val tintColor by animateColorAsState(
+                        targetValue = if (selected) palette.invertedText else palette.mutedText,
+                        animationSpec = spring(dampingRatio = 0.85f, stiffness = 520f),
+                        label = "tabTint"
+                    )
+
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .clip(tabShape)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = {
+                                    if (!selected) {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onSelect(tab.route)
+                                    }
+                                }
+                            )
+                            .testTag("nav_tab_${tab.route}"),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Box(contentAlignment = Alignment.TopEnd) {
+                            Icon(
+                                imageVector = tab.icon,
+                                contentDescription = tab.label,
+                                tint = tintColor,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            if (tab.badgeCount > 0 && !selected) {
+                                Box(
+                                    modifier = Modifier
+                                        .offset(x = 5.dp, y = (-2).dp)
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(palette.amber)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = tab.label.uppercase(),
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 9.sp,
+                                letterSpacing = 0.6.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                            ),
+                            color = tintColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
-                        .padding(vertical = 8.dp, horizontal = 4.dp)
-                        .testTag("nav_tab_${tab.route}"),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Icon(
-                        imageVector = tab.icon,
-                        contentDescription = tab.label,
-                        tint = tintColor,
-                        modifier = Modifier.size(19.dp)
-                    )
-                    Spacer(modifier = Modifier.height(3.dp))
-                    Text(
-                        text = tab.label.uppercase(),
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontFamily = JetBrainsMonoFamily,
-                            fontSize = 9.5.sp,
-                            letterSpacing = 0.6.sp,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                        ),
-                        color = tintColor,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    }
                 }
             }
         }

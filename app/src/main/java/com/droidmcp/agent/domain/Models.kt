@@ -103,7 +103,8 @@ data class AgentConfig(
     val serviceDesiredRunning: Boolean = false,
     val actionVisualFxEnabled: Boolean = true,
     val pillAnchorPosition: PillAnchorPosition = PillAnchorPosition.TOP_CENTER,
-    val pillOffsetYDp: Int = 4
+    val pillOffsetYDp: Int = 4,
+    val darkTheme: Boolean = true
 )
 
 data class McpToolSpec(

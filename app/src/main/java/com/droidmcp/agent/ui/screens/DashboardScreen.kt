@@ -1,13 +1,15 @@
 package com.droidmcp.agent.ui.screens
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
-import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,54 +19,32 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.CloudOff
-import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DarkMode
-import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.LightMode
-import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.QrCode2
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Terminal
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
-import androidx.compose.material.icons.filled.Wifi
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExposedDropdownMenuBox
-import androidx.compose.material3.ExposedDropdownMenuDefaults
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.MenuAnchorType
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
-import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -78,112 +58,128 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.droidmcp.agent.data.config.SecureConfigStore
 import com.droidmcp.agent.domain.AgentConfig
 import com.droidmcp.agent.domain.AgentPillState
 import com.droidmcp.agent.domain.ExecutionTier
-import com.droidmcp.agent.domain.PillAnchorPosition
+import com.droidmcp.agent.domain.PermissionSnapshot
 import com.droidmcp.agent.domain.ServerMetrics
 import com.droidmcp.agent.domain.TunnelProviderType
 import com.droidmcp.agent.domain.TunnelState
 import com.droidmcp.agent.mcp.McpClientPreset
-import com.droidmcp.agent.mcp.QrCodeMatrixEncoder
-import com.droidmcp.agent.ui.theme.LiquidGlassCard
-import com.droidmcp.agent.ui.theme.LiquidSectionHeader
+import com.droidmcp.agent.ui.theme.DeckGroupedList
+import com.droidmcp.agent.ui.theme.DeckHairlineDivider
+import com.droidmcp.agent.ui.theme.DeckHeroSurface
+import com.droidmcp.agent.ui.theme.DeckSectionLabel
+import com.droidmcp.agent.ui.theme.DeckSegmentedControl
+import com.droidmcp.agent.ui.theme.DeckTelemetryReadout
 import com.droidmcp.agent.ui.theme.LiquidStatusOrb
 import com.droidmcp.agent.ui.theme.OrbMode
-import com.droidmcp.agent.ui.theme.QrCodeCanvas
 import com.droidmcp.agent.ui.theme.StatusBadgePill
-import com.droidmcp.agent.ui.theme.TactileMetricCell
-import com.droidmcp.agent.ui.theme.liquidSwitchColors
-import com.droidmcp.agent.ui.theme.liquidTextFieldColors
+import com.droidmcp.agent.ui.theme.tactilePressScale
 import com.example.R
 import com.example.ui.theme.DotoDisplayFamily
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.LocalLiquidGlass
 import kotlinx.coroutines.delay
 
-enum class ConnectSheetTab(val label: String) {
-    OPENCODE("OpenCode"),
-    CLAUDE("Claude"),
-    CURSOR("Cursor"),
-    QR("QR")
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DashboardScreen(
     config: AgentConfig,
     metrics: ServerMetrics,
     tunnelState: TunnelState,
-    tunnelLogs: List<String> = emptyList(),
+    tunnelLogs: List<String>,
     pillState: AgentPillState,
+    permissions: PermissionSnapshot,
     localLanIp: String,
-    tailscaleIp: String? = null,
+    tailscaleIp: String?,
     ngrokBinaryAvailable: Boolean,
-    cloudflareBinaryAvailable: Boolean = false,
+    cloudflareBinaryAvailable: Boolean,
     enabledToolsCount: Int,
     darkTheme: Boolean,
     onToggleTheme: () -> Unit,
     onToggleServer: () -> Unit,
     onStartTunnel: () -> Unit,
     onStopTunnel: () -> Unit,
-    onClearTunnelLogs: () -> Unit = {},
-    onExportTunnelLogs: () -> String = { tunnelLogs.joinToString("\n") },
-    onRotateToken: () -> Unit,
+    onClearTunnelLogs: () -> Unit,
+    onExportTunnelLogs: () -> String,
     onSelectTier: (ExecutionTier) -> Unit,
     onBuildMcpConfig: (McpClientPreset) -> String,
-    onBuildQrPayload: (Boolean) -> String = { "" },
-    onToggleActionVisualFx: (Boolean) -> Unit = {},
-    onUpdatePillPosition: (PillAnchorPosition, Int) -> Unit = { _, _ -> },
-    onPreviewFx: (String) -> Unit = {},
-    onPreviewPillState: (String) -> Unit = {},
-    onSaveSettings: (Int, Boolean, TunnelProviderType, String, String, String, String, Boolean, Int, Int) -> Unit,
+    onBuildQrPayload: (Boolean) -> String,
+    onOpenSystemTab: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val palette = LocalLiquidGlass.current
     val haptics = LocalHapticFeedback.current
 
-    var showSettingsSheet by remember { mutableStateOf(false) }
-    var showTunnelLogSheet by remember { mutableStateOf(false) }
     var connectSheetInitialTab by remember { mutableStateOf<ConnectSheetTab?>(null) }
-    var revealToken by remember { mutableStateOf(false) }
+    var tunnelLogsExpanded by remember { mutableStateOf(false) }
+    var showFullTunnelLogSheet by remember { mutableStateOf(false) }
 
+    val tunnelActive = tunnelState is TunnelState.Online || tunnelState is TunnelState.Connecting
     val orbMode = when {
         pillState is AgentPillState.Executing || pillState is AgentPillState.AwaitingHitl -> OrbMode.AGENT_ACTIVE
-        tunnelState is TunnelState.Online && metrics.isRunning -> OrbMode.TUNNEL_LIVE
+        tunnelState is TunnelState.Online -> OrbMode.TUNNEL_LIVE
         metrics.isRunning -> OrbMode.LOCAL_ACTIVE
         else -> OrbMode.IDLE
     }
 
-    val statusText = when (orbMode) {
-        OrbMode.AGENT_ACTIVE -> when (pillState) {
-            is AgentPillState.AwaitingHitl -> "HITL Approval"
-            is AgentPillState.Executing -> pillState.summary
-            else -> "Agent Active"
-        }
-        OrbMode.TUNNEL_LIVE -> "${config.tunnelProvider.shortLabel} Live"
-        OrbMode.LOCAL_ACTIVE -> "Local :${config.localPort}"
-        OrbMode.IDLE -> "Standby"
+    // Restrained state-reactive accenting for the Hero Surface
+    val heroAccent = when {
+        pillState is AgentPillState.AwaitingHitl -> palette.amber
+        pillState is AgentPillState.Error -> palette.signalRed
+        pillState is AgentPillState.Executing -> palette.activeCyan
+        tunnelState is TunnelState.Error -> palette.signalRed
+        tunnelState is TunnelState.Online || metrics.isRunning -> palette.emerald
+        else -> palette.slate
     }
 
-    val statusColor = when (orbMode) {
-        OrbMode.AGENT_ACTIVE -> palette.signalRed
-        OrbMode.TUNNEL_LIVE -> palette.emerald
-        OrbMode.LOCAL_ACTIVE -> palette.emerald
-        OrbMode.IDLE -> palette.slate
+    val heroStatusWord = when {
+        pillState is AgentPillState.AwaitingHitl -> "HITL WAIT"
+        pillState is AgentPillState.Executing -> "EXECUTING"
+        tunnelState is TunnelState.Online -> "TUNNEL LIVE"
+        metrics.isRunning -> "ONLINE"
+        else -> "STANDBY"
+    }
+
+    val activeEndpointUrl = remember(tunnelState, config.bindAllInterfaces, config.localPort, localLanIp, tailscaleIp) {
+        when (tunnelState) {
+            is TunnelState.Online -> "${tunnelState.publicUrl}/mcp"
+            else -> {
+                val host = when {
+                    !config.bindAllInterfaces -> "127.0.0.1"
+                    !tailscaleIp.isNullOrBlank() -> tailscaleIp
+                    else -> localLanIp
+                }
+                "http://$host:${config.localPort}/mcp"
+            }
+        }
+    }
+
+    val endpointScopeLabel = remember(tunnelState, config.bindAllInterfaces, tailscaleIp) {
+        when (tunnelState) {
+            is TunnelState.Online -> "${config.tunnelProvider.shortLabel.uppercase()} HTTPS"
+            else -> when {
+                !config.bindAllInterfaces -> "LOOPBACK ONLY"
+                !tailscaleIp.isNullOrBlank() -> "TAILSCALE MESH"
+                else -> "LOCAL WI-FI LAN"
+            }
+        }
+    }
+
+    val missingCriticalCount = remember(permissions) {
+        var count = 0
+        if (!permissions.accessibilityEnabled) count++
+        if (!permissions.overlayGranted) count++
+        count
     }
 
     Box(
@@ -194,489 +190,465 @@ fun DashboardScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .widthIn(max = 720.dp),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 116.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 112.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Tactile Minimal Top Brand Bar
-            item(key = "header", contentType = "header") {
+            // 1. Compact Control Top Bar
+            item(key = "control_top_bar", contentType = "top_bar") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
                         Image(
                             painter = painterResource(id = R.drawable.droidmcp_icon_1796899403946),
                             contentDescription = "DroidMCP Emblem",
-                            contentScale = ContentScale.Crop,
+                            contentScale = androidx.compose.ui.layout.ContentScale.Crop,
                             modifier = Modifier
-                                .size(42.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .border(1.dp, palette.hairline, RoundedCornerShape(10.dp))
                         )
-                        Spacer(modifier = Modifier.width(12.dp))
+                        Spacer(modifier = Modifier.width(10.dp))
                         Column {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = "DROIDMCP",
+                                    style = MaterialTheme.typography.titleLarge.copy(
+                                        fontFamily = DotoDisplayFamily,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 20.sp,
+                                        letterSpacing = 1.4.sp
+                                    ),
+                                    color = palette.primaryText
+                                )
+                                Spacer(modifier = Modifier.width(7.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(heroAccent)
+                                )
+                            }
                             Text(
-                                text = "DROIDMCP",
-                                style = MaterialTheme.typography.headlineSmall.copy(
-                                    fontFamily = DotoDisplayFamily,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    fontSize = 23.sp,
-                                    letterSpacing = 1.4.sp
-                                ),
-                                color = palette.primaryText
-                            )
-                            Text(
-                                text = "$enabledToolsCount TOOLS READY // STREAMABLE HTTP",
+                                text = "LOCAL :${config.localPort} // ${config.tunnelProvider.shortLabel.uppercase()}",
                                 style = MaterialTheme.typography.labelMedium.copy(
                                     fontFamily = JetBrainsMonoFamily,
                                     fontSize = 9.5.sp,
-                                    letterSpacing = 0.7.sp
+                                    letterSpacing = 0.6.sp
                                 ),
-                                color = palette.mutedText
+                                color = palette.mutedText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
+
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TactileIconButton(
+                        TopBarIconButton(
+                            icon = Icons.Default.QrCode2,
+                            contentDescription = "Connect MCP Client or QR",
+                            onClick = { connectSheetInitialTab = ConnectSheetTab.QR },
+                            testTag = "open_qr_connect_button"
+                        )
+                        TopBarIconButton(
                             icon = if (darkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
-                            contentDescription = "Toggle Light or Dark Theme",
+                            contentDescription = "Toggle Dark or Light Theme",
                             onClick = onToggleTheme,
                             testTag = "toggle_theme_button"
                         )
-                        TactileIconButton(
-                            icon = Icons.Default.Settings,
-                            contentDescription = "Open Server and Tunnel Settings",
-                            onClick = { showSettingsSheet = true },
-                            testTag = "open_settings_button"
-                        )
                     }
                 }
             }
 
-            // Hero Hardware Control Console
-            item(key = "hero_power", contentType = "hero") {
-                LiquidGlassCard(
-                    modifier = Modifier.fillMaxWidth(),
-                    accentBorder = if (metrics.isRunning) statusColor else null
-                ) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalAlignment = Alignment.CenterHorizontally
+            // 2. Slim Inline Missing Critical Permissions Banner (only if Accessibility or Overlay missing)
+            if (missingCriticalCount > 0) {
+                item(key = "missing_perms_banner", contentType = "callout") {
+                    val missingText = when {
+                        !permissions.accessibilityEnabled && !permissions.overlayGranted ->
+                            "Accessibility & Overlay permissions needed"
+                        !permissions.accessibilityEnabled ->
+                            "Enable Accessibility Service for phone automation"
+                        else ->
+                            "Enable Overlay permission for Agent Pill & FX"
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(palette.amber.copy(alpha = if (palette.isDark) 0.13f else 0.10f))
+                            .border(1.dp, palette.amber.copy(alpha = 0.38f), RoundedCornerShape(12.dp))
+                            .clickable(onClick = onOpenSystemTab)
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .testTag("missing_permissions_banner"),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "ENGINE CONTROL",
-                                style = MaterialTheme.typography.labelMedium.copy(
-                                    fontFamily = JetBrainsMonoFamily,
-                                    letterSpacing = 1.2.sp
-                                ),
-                                color = palette.mutedText
-                            )
-                            StatusBadgePill(text = statusText, color = statusColor)
-                        }
-
-                        Spacer(modifier = Modifier.height(14.dp))
-                        LiquidStatusOrb(
-                            mode = orbMode,
-                            size = 136.dp,
-                            onClick = onToggleServer
-                        )
-                        Spacer(modifier = Modifier.height(16.dp))
-
-                        val ctaBg = if (metrics.isRunning) palette.signalRed else palette.invertedSurface
-                        val ctaFg = if (metrics.isRunning) Color.White else palette.invertedText
-
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(50.dp)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(ctaBg)
-                                .clickable {
-                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    onToggleServer()
-                                }
-                                .testTag("master_power_toggle"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.PowerSettingsNew,
-                                    contentDescription = null,
-                                    tint = ctaFg,
-                                    modifier = Modifier.size(19.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = if (metrics.isRunning) "STOP MCP SERVER" else "START MCP SERVER",
-                                    style = MaterialTheme.typography.labelLarge.copy(
-                                        fontFamily = JetBrainsMonoFamily,
-                                        fontWeight = FontWeight.Bold,
-                                        letterSpacing = 0.8.sp
-                                    ),
-                                    color = ctaFg
-                                )
-                            }
-                        }
-
-                        if (!metrics.lastError.isNullOrBlank()) {
-                            Spacer(modifier = Modifier.height(10.dp))
-                            Text(
-                                text = metrics.lastError,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.signalRed
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Live 3-Column Dot-Matrix Telemetry Strip (Uptime isolated in leaf composable!)
-            item(key = "telemetry", contentType = "metrics") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    TactileMetricCell(
-                        value = "${metrics.requestsPerMinute}",
-                        label = "REQ / MIN",
-                        valueColor = palette.primaryText,
-                        modifier = Modifier.weight(1f)
-                    )
-                    TactileMetricCell(
-                        value = "${metrics.activeSessions}",
-                        label = "SESSIONS",
-                        valueColor = if (metrics.activeSessions > 0) palette.emerald else palette.primaryText,
-                        modifier = Modifier.weight(1f)
-                    )
-                    UptimeMetricCell(
-                        isRunning = metrics.isRunning,
-                        startedAtMs = metrics.startedAtMs,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-
-            // Execution Tier Selector
-            item(key = "tier", contentType = "tier") {
-                LiquidGlassCard(modifier = Modifier.fillMaxWidth()) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
-                            imageVector = Icons.Default.Shield,
+                            imageVector = Icons.Default.WarningAmber,
                             contentDescription = null,
-                            tint = palette.primaryText,
+                            tint = palette.amber,
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "EXECUTION TIER",
+                            text = missingText,
+                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = palette.primaryText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "SYSTEM",
                             style = MaterialTheme.typography.labelMedium.copy(
                                 fontFamily = JetBrainsMonoFamily,
-                                letterSpacing = 1.1.sp,
+                                fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold
                             ),
-                            color = palette.primaryText
+                            color = palette.amber
+                        )
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = "Open System tab",
+                            tint = palette.amber,
+                            modifier = Modifier.size(16.dp)
                         )
                     }
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(palette.codeSurface)
-                            .border(1.dp, palette.hairline, RoundedCornerShape(14.dp))
-                            .padding(4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        ExecutionTier.entries.forEach { tier ->
-                            val selected = config.executionTier == tier
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .minimumInteractiveComponentSize()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(if (selected) palette.invertedSurface else Color.Transparent)
-                                    .clickable { onSelectTier(tier) }
-                                    .padding(vertical = 10.dp)
-                                    .testTag("tier_${tier.name.lowercase()}"),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = tier.shortLabel.uppercase(),
-                                    style = MaterialTheme.typography.labelMedium.copy(
-                                        fontFamily = JetBrainsMonoFamily,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                        letterSpacing = 0.6.sp
-                                    ),
-                                    color = if (selected) palette.invertedText else palette.mutedText
-                                )
-                            }
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Text(
-                        text = config.executionTier.description,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.mutedText
-                    )
                 }
             }
 
-            // Public Tunnel Card (Ngrok / Pure-JVM SSH / Localhost Only)
-            item(key = "tunnel", contentType = "tunnel") {
-                val provider = config.tunnelProvider
-                val tunnelColor = when (tunnelState) {
-                    is TunnelState.Online -> palette.emerald
-                    is TunnelState.Connecting -> palette.amber
-                    is TunnelState.Error, TunnelState.BinaryMissing -> palette.signalRed
-                    TunnelState.Disconnected -> palette.slate
-                }
-                LiquidGlassCard(
-                    modifier = Modifier.fillMaxWidth(),
-                    accentBorder = if (tunnelState is TunnelState.Online) palette.emerald else null
+            // 3. TIER 1 — Streamlined Hero Engine Console (Visible above the fold)
+            item(key = "hero_engine_console", contentType = "hero") {
+                DeckHeroSurface(
+                    accentColor = heroAccent,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("hero_engine_console")
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = if (tunnelState is TunnelState.Online) Icons.Default.Cloud else Icons.Default.CloudOff,
-                                contentDescription = null,
-                                tint = tunnelColor,
-                                modifier = Modifier.size(18.dp)
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            StatusBadgePill(
+                                text = when (pillState) {
+                                    is AgentPillState.Executing -> "TOOL • ${pillState.toolName}"
+                                    is AgentPillState.AwaitingHitl -> "APPROVAL NEEDED"
+                                    else -> if (metrics.isRunning) "MCP ENGINE LIVE" else "ENGINE STOPPED"
+                                },
+                                color = heroAccent
                             )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Column {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Text(
+                                text = heroStatusWord,
+                                style = MaterialTheme.typography.displaySmall.copy(
+                                    fontFamily = DotoDisplayFamily,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 28.sp,
+                                    lineHeight = 30.sp,
+                                    letterSpacing = 1.sp
+                                ),
+                                color = palette.primaryText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            // Inline Tunnel Quick-Toggle Pill
+                            if (config.tunnelProvider.isPublicTunnel) {
+                                val tunnelPillInteraction = remember { MutableInteractionSource() }
+                                val canQuickToggleTunnel = when (config.tunnelProvider) {
+                                    TunnelProviderType.NGROK -> ngrokBinaryAvailable && config.ngrokAuthToken.isNotBlank()
+                                    TunnelProviderType.CLOUDFLARE -> cloudflareBinaryAvailable
+                                    else -> true
+                                }
+                                val tunnelPillColor = when (tunnelState) {
+                                    is TunnelState.Online -> palette.emerald
+                                    is TunnelState.Connecting -> palette.amber
+                                    is TunnelState.Error -> palette.signalRed
+                                    else -> palette.mutedText
+                                }
+                                val tunnelLabel = when (tunnelState) {
+                                    is TunnelState.Online -> "${config.tunnelProvider.shortLabel} Live • Stop"
+                                    is TunnelState.Connecting -> "Connecting…"
+                                    is TunnelState.Error -> "Retry ${config.tunnelProvider.shortLabel}"
+                                    else -> if (canQuickToggleTunnel) "Start ${config.tunnelProvider.shortLabel}" else "Configure ${config.tunnelProvider.shortLabel}"
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .tactilePressScale(0.96f, tunnelPillInteraction)
+                                        .minimumInteractiveComponentSize()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(
+                                            if (tunnelActive) tunnelPillColor.copy(alpha = 0.16f)
+                                            else palette.surfaceElevated
+                                        )
+                                        .border(
+                                            1.dp,
+                                            if (tunnelActive) tunnelPillColor.copy(alpha = 0.50f) else palette.hairline,
+                                            RoundedCornerShape(10.dp)
+                                        )
+                                        .clickable(
+                                            interactionSource = tunnelPillInteraction,
+                                            indication = ripple(bounded = true, color = tunnelPillColor),
+                                            onClick = {
+                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                when {
+                                                    tunnelActive -> onStopTunnel()
+                                                    !canQuickToggleTunnel -> onOpenSystemTab()
+                                                    else -> onStartTunnel()
+                                                }
+                                            }
+                                        )
+                                        .padding(horizontal = 11.dp, vertical = 7.dp)
+                                        .testTag("hero_tunnel_toggle_button"),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = if (tunnelActive) Icons.Default.Cloud else Icons.Default.CloudOff,
+                                        contentDescription = null,
+                                        tint = tunnelPillColor,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = tunnelLabel.uppercase(),
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontFamily = JetBrainsMonoFamily,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = 0.5.sp
+                                        ),
+                                        color = if (tunnelActive) tunnelPillColor else palette.primaryText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            } else {
                                 Text(
-                                    text = "PUBLIC TUNNEL",
-                                    style = MaterialTheme.typography.labelMedium.copy(
-                                        fontFamily = JetBrainsMonoFamily,
-                                        letterSpacing = 1.1.sp,
-                                        fontWeight = FontWeight.Bold
-                                    ),
-                                    color = palette.primaryText
-                                )
-                                Text(
-                                    text = provider.displayName,
+                                    text = "Local / Private Mesh mode",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = palette.mutedText
                                 )
                             }
                         }
-                        val pillLabel = when (tunnelState) {
-                            is TunnelState.Online -> if (tunnelState.latencyMs > 0L) "${tunnelState.latencyMs}ms" else "Online"
-                            TunnelState.Connecting -> "Connecting"
-                            TunnelState.BinaryMissing -> "No Binary"
-                            is TunnelState.Error -> "Error"
-                            TunnelState.Disconnected -> if (provider == TunnelProviderType.LOCALHOST_ONLY) "Local" else "Offline"
+
+                        // Compact Tactile Hardware Power Dial
+                        LiquidStatusOrb(
+                            mode = orbMode,
+                            size = 88.dp,
+                            onClick = onToggleServer
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+                    DeckHairlineDivider(insetStart = 0.dp)
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    // Compact 3-Metric Inline Telemetry Strip (borderless Tier 3)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        UptimeTelemetryCell(
+                            isRunning = metrics.isRunning,
+                            startedAtMs = metrics.startedAtMs,
+                            modifier = Modifier.weight(1f)
+                        )
+                        DeckTelemetryReadout(
+                            value = metrics.totalRequests.toString(),
+                            label = if (metrics.requestsPerMinute > 0) "REQ (${metrics.requestsPerMinute}/M)" else "REQUESTS",
+                            valueColor = palette.primaryText,
+                            useDisplayFont = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        DeckTelemetryReadout(
+                            value = enabledToolsCount.toString(),
+                            label = "ACTIVE TOOLS",
+                            valueColor = if (metrics.isRunning) palette.emerald else palette.primaryText,
+                            useDisplayFont = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+
+            // 4. TIER 2 — Clean Endpoint Container + Expandable Tunnel Logs Drawer
+            item(key = "endpoint_group", contentType = "endpoint") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DeckSectionLabel(
+                        title = "Active MCP Endpoint",
+                        trailing = {
+                            Text(
+                                text = endpointScopeLabel,
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 9.5.sp
+                                ),
+                                color = if (tunnelState is TunnelState.Online) palette.emerald else palette.mutedText
+                            )
                         }
+                    )
+
+                    DeckGroupedList {
+                        // Primary URL Row with 1-tap Copy & QR
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { copyTextToClipboard(context, "MCP Endpoint", activeEndpointUrl) }
+                                .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp)
+                                .testTag("active_endpoint_row"),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            if (tunnelLogs.isNotEmpty()) {
-                                IconButton(
-                                    onClick = { showTunnelLogSheet = true },
-                                    modifier = Modifier.testTag("tunnel_log_header_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Terminal,
-                                        contentDescription = "View tunnel diagnostic log",
-                                        tint = palette.mutedText,
-                                        modifier = Modifier.size(18.dp)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = activeEndpointUrl,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = JetBrainsMonoFamily,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 12.sp
+                                    ),
+                                    color = palette.primaryText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (tunnelState is TunnelState.Error) {
+                                    Spacer(modifier = Modifier.height(3.dp))
+                                    Text(
+                                        text = tunnelState.reason,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.signalRed,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
-                            StatusBadgePill(text = pillLabel, color = tunnelColor)
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-                    when (tunnelState) {
-                        is TunnelState.Online -> {
-                            EndpointCopyBox(
-                                url = "${tunnelState.publicUrl}/mcp",
-                                onCopy = { copyToClipboard(context, "Public MCP URL", "${tunnelState.publicUrl}/mcp") }
-                            )
-                            Spacer(modifier = Modifier.height(10.dp))
-                            OutlinedButton(
-                                onClick = onStopTunnel,
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.fillMaxWidth().testTag("stop_tunnel_button")
+                            IconButton(
+                                onClick = { copyTextToClipboard(context, "MCP Endpoint", activeEndpointUrl) },
+                                modifier = Modifier.testTag("copy_endpoint_button")
                             ) {
-                                Text("Disconnect Tunnel", color = palette.primaryText)
+                                Icon(
+                                    imageVector = Icons.Default.ContentCopy,
+                                    contentDescription = "Copy MCP Endpoint",
+                                    tint = palette.primaryText,
+                                    modifier = Modifier.size(18.dp)
+                                )
                             }
-                        }
-
-                        TunnelState.BinaryMissing -> {
-                            val missingMsg = when (provider) {
-                                TunnelProviderType.CLOUDFLARE ->
-                                    "libcloudflared.so is not bundled. Run scripts/fetch_cloudflared_arm64.sh or switch to SSH (Pinggy / serveo.net / localhost.run) for zero-binary tunneling."
-                                else ->
-                                    "libngrok.so is not bundled. Switch to SSH (Pinggy / serveo.net / localhost.run) in Settings for zero-binary tunneling."
-                            }
-                            Text(
-                                text = missingMsg,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.mutedText
-                            )
-                            Spacer(modifier = Modifier.height(10.dp))
-                            Button(
-                                onClick = { showSettingsSheet = true },
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(12.dp)
-                            ) { Text("Switch Provider") }
-                        }
-
-                        is TunnelState.Error -> {
-                            Text(
-                                text = tunnelState.reason,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.signalRed
-                            )
-                            Spacer(modifier = Modifier.height(10.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                FilledTonalButton(
-                                    onClick = onStartTunnel,
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.weight(1f).testTag("retry_tunnel_button")
-                                ) { Text("Retry") }
-                                OutlinedButton(
-                                    onClick = { showSettingsSheet = true },
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.weight(1f)
-                                ) { Text("Configure", color = palette.primaryText) }
-                            }
-                            Spacer(modifier = Modifier.height(8.dp))
-                            OutlinedButton(
-                                onClick = { showTunnelLogSheet = true },
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("view_tunnel_log_button")
+                            IconButton(
+                                onClick = { connectSheetInitialTab = ConnectSheetTab.QR },
+                                modifier = Modifier.testTag("endpoint_qr_button")
                             ) {
+                                Icon(
+                                    imageVector = Icons.Default.QrCode2,
+                                    contentDescription = "Open QR Pairing",
+                                    tint = palette.primaryText,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                        }
+
+                        DeckHairlineDivider(insetStart = 14.dp)
+
+                        // Expandable Tunnel Logs Drawer (collapsed by default — zero clutter)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .clickable { tunnelLogsExpanded = !tunnelLogsExpanded }
+                                .padding(horizontal = 14.dp, vertical = 10.dp)
+                                .testTag("toggle_tunnel_logs_drawer"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(
                                     imageVector = Icons.Default.Terminal,
                                     contentDescription = null,
-                                    tint = palette.primaryText,
-                                    modifier = Modifier.size(16.dp)
+                                    tint = palette.mutedText,
+                                    modifier = Modifier.size(15.dp)
                                 )
-                                Spacer(modifier = Modifier.width(6.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = "View / Copy Tunnel Log (${tunnelLogs.size})",
+                                    text = "Tunnel Diagnostics",
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                                     color = palette.primaryText
                                 )
-                            }
-                        }
-
-                        TunnelState.Connecting -> {
-                            val connectingMsg = when (provider) {
-                                TunnelProviderType.NGROK -> "Establishing TLS tunnel via Ngrok & polling 127.0.0.1:4040..."
-                                TunnelProviderType.SSH_PINGGY -> "Opening pure-JVM SSH reverse tunnel to a.pinggy.io:443..."
-                                TunnelProviderType.SSH_LOCALHOST_RUN -> "Opening pure-JVM SSH reverse tunnel to localhost.run..."
-                                TunnelProviderType.SSH_SERVEO -> "Opening pure-JVM SSH reverse tunnel to serveo.net:443..."
-                                TunnelProviderType.CLOUDFLARE -> if (config.cloudflareTunnelToken.isNotBlank()) {
-                                    "Connecting Named Cloudflare Tunnel via libcloudflared.so (token via env)..."
-                                } else {
-                                    "Starting zero-account Cloudflare Quick Tunnel (*.trycloudflare.com)..."
-                                }
-                                TunnelProviderType.LOCALHOST_ONLY -> "Local / Tailscale Mesh mode active."
-                            }
-                            Text(
-                                text = connectingMsg,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.mutedText
-                            )
-                            Spacer(modifier = Modifier.height(10.dp))
-                            OutlinedButton(
-                                onClick = onStopTunnel,
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) { Text("Cancel", color = palette.primaryText) }
-                        }
-
-                        TunnelState.Disconnected -> {
-                            val authMissingForPublic = provider.isPublicTunnel && config.mcpBearerToken.trim().length < 16
-                            val disconnectedMsg = when (provider) {
-                                TunnelProviderType.LOCALHOST_ONLY ->
-                                    if (!tailscaleIp.isNullOrBlank()) {
-                                        "Zero public exposure. Tailscale private mesh detected ($tailscaleIp) — enable 0.0.0.0 bind or run Tailscale Funnel for HTTPS."
-                                    } else {
-                                        "Zero public exposure. Connect over loopback, ADB forward, LAN, or Tailscale private mesh (100.x.y.z / optional Funnel HTTPS)."
-                                    }
-                                TunnelProviderType.SSH_PINGGY ->
-                                    "Zero-binary pure-JVM SSH over port 443 (a.pinggy.io) ready. Carrier-friendly — forwards :${config.localPort} over HTTPS."
-                                TunnelProviderType.SSH_LOCALHOST_RUN ->
-                                    "Zero-binary pure-JVM SSH tunnel ready with persistent app key — forwards :${config.localPort} over HTTPS."
-                                TunnelProviderType.SSH_SERVEO ->
-                                    "Zero-binary pure-JVM SSH tunnel via serveo.net:443 (port 22 fallback) ready — forwards :${config.localPort} over HTTPS."
-                                TunnelProviderType.CLOUDFLARE -> when {
-                                    !cloudflareBinaryAvailable ->
-                                        "libcloudflared.so not found. Run scripts/fetch_cloudflared_arm64.sh or pick SSH Pinggy (port 443) in Settings."
-                                    config.cloudflareTunnelToken.isNotBlank() ->
-                                        "libcloudflared.so ready for Named Tunnel (${config.cloudflareHostname.ifBlank { "token via env" }})."
-                                    else ->
-                                        "libcloudflared.so detected. Ready for zero-account Quick Tunnel (*.trycloudflare.com) — no login required."
-                                }
-                                TunnelProviderType.NGROK -> when {
-                                    !ngrokBinaryAvailable ->
-                                        "libngrok.so not found. Switch to SSH Pinggy (port 443) or serveo.net in Settings for zero-binary HTTPS tunneling."
-                                    config.ngrokAuthToken.isBlank() ->
-                                        "libngrok.so detected. Add your Ngrok Authtoken in Settings (passed via env)."
-                                    else ->
-                                        "Ready to expose :${config.localPort} over an authenticated HTTPS Ngrok tunnel."
-                                }
-                            }
-                            Text(
-                                text = disconnectedMsg,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.mutedText
-                            )
-                            if (provider == TunnelProviderType.LOCALHOST_ONLY && !tailscaleIp.isNullOrBlank()) {
-                                Spacer(modifier = Modifier.height(8.dp))
-                                val tsUrl = "http://$tailscaleIp:${config.localPort}/mcp"
-                                EndpointCopyBox(
-                                    url = tsUrl,
-                                    onCopy = { copyToClipboard(context, "Tailscale Mesh MCP URL", tsUrl) }
-                                )
-                            }
-                            if (authMissingForPublic) {
-                                Spacer(modifier = Modifier.height(8.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = "Guardrail: Strong MCP Bearer Token required before starting a public tunnel.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = palette.signalRed,
-                                    modifier = Modifier.testTag("public_tunnel_auth_guardrail_warning")
+                                    text = "${tunnelLogs.size} lines",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = JetBrainsMonoFamily,
+                                        fontSize = 10.sp
+                                    ),
+                                    color = palette.mutedText
                                 )
                             }
-                            Spacer(modifier = Modifier.height(12.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                if (provider != TunnelProviderType.LOCALHOST_ONLY) {
-                                    Button(
-                                        onClick = onStartTunnel,
-                                        enabled = !authMissingForPublic,
-                                        modifier = Modifier.weight(1f).testTag("start_tunnel_button"),
-                                        shape = RoundedCornerShape(12.dp)
-                                    ) {
-                                        Text("Start Tunnel")
+                            Icon(
+                                imageVector = if (tunnelLogsExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = "Toggle tunnel logs",
+                                tint = palette.mutedText,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+
+                        AnimatedVisibility(
+                            visible = tunnelLogsExpanded,
+                            enter = expandVertically() + fadeIn(),
+                            exit = shrinkVertically() + fadeOut()
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                val tailPreview = remember(tunnelLogs) {
+                                    if (tunnelLogs.isEmpty()) {
+                                        "No tunnel log lines captured yet."
+                                    } else {
+                                        tunnelLogs.takeLast(8).joinToString("\n")
                                     }
                                 }
-                                OutlinedButton(
-                                    onClick = { showSettingsSheet = true },
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(12.dp)
+                                Text(
+                                    text = tailPreview,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = JetBrainsMonoFamily,
+                                        fontSize = 10.5.sp,
+                                        lineHeight = 15.sp
+                                    ),
+                                    color = palette.mutedText,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(palette.codeSurface)
+                                        .border(1.dp, palette.hairline, RoundedCornerShape(10.dp))
+                                        .padding(10.dp)
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End
                                 ) {
-                                    Text("Settings", color = palette.primaryText)
+                                    TextButton(
+                                        onClick = { copyTextToClipboard(context, "Tunnel Log", onExportTunnelLogs()) },
+                                        enabled = tunnelLogs.isNotEmpty()
+                                    ) {
+                                        Text("Copy", color = palette.primaryText)
+                                    }
+                                    TextButton(
+                                        onClick = onClearTunnelLogs,
+                                        enabled = tunnelLogs.isNotEmpty()
+                                    ) {
+                                        Text("Clear", color = palette.mutedText)
+                                    }
+                                    TextButton(onClick = { showFullTunnelLogSheet = true }) {
+                                        Text("Full Console", color = palette.activeCyan)
+                                    }
                                 }
                             }
                         }
@@ -684,159 +656,67 @@ fun DashboardScreen(
                 }
             }
 
-            // Local Endpoint, Bearer Token & Multi-Client Connect + QR Card
-            item(key = "endpoints", contentType = "endpoints") {
-                val localUrl = if (config.bindAllInterfaces) {
-                    "http://$localLanIp:${config.localPort}/mcp"
-                } else {
-                    "http://127.0.0.1:${config.localPort}/mcp"
-                }
-                val legacySseUrl = localUrl.replace("/mcp", "/sse")
-
-                LiquidGlassCard(modifier = Modifier.fillMaxWidth()) {
-                    LiquidSectionHeader(
-                        title = "Endpoints & Client Connect",
-                        subtitle = if (config.bindAllInterfaces) "0.0.0.0 (LAN + Loopback)" else "127.0.0.1 Loopback (ADB forward)"
+            // 5. Compact Execution Tier Segmented Control
+            item(key = "execution_tier_section", contentType = "tier") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DeckSectionLabel(title = "Execution Safety Tier")
+                    DeckSegmentedControl(
+                        items = ExecutionTier.entries,
+                        selectedItem = config.executionTier,
+                        labelProvider = { it.shortLabel },
+                        onSelect = onSelectTier,
+                        testTagProvider = { "tier_${it.name.lowercase()}" },
+                        dotColorProvider = { tier ->
+                            when (tier) {
+                                ExecutionTier.OBSERVE_ONLY -> palette.slate
+                                ExecutionTier.GUARDED_CONTROL -> palette.amber
+                                ExecutionTier.FULL_AUTONOMOUS -> palette.emerald
+                            }
+                        }
                     )
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Default.Wifi,
-                            contentDescription = null,
-                            tint = palette.primaryText,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("STREAMABLE HTTP", style = MaterialTheme.typography.labelMedium, color = palette.mutedText)
-                    }
-                    Spacer(modifier = Modifier.height(6.dp))
-                    EndpointCopyBox(
-                        url = localUrl,
-                        onCopy = { copyToClipboard(context, "Local MCP URL", localUrl) }
-                    )
-
-                    Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Legacy SSE: $legacySseUrl",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = palette.mutedText
+                        text = config.executionTier.description,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.mutedText,
+                        modifier = Modifier.padding(horizontal = 4.dp)
                     )
+                }
+            }
 
-                    Spacer(modifier = Modifier.height(14.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Default.Key,
-                                contentDescription = null,
-                                tint = palette.amber,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("BEARER TOKEN (AES-256)", style = MaterialTheme.typography.labelMedium, color = palette.mutedText)
-                        }
-                        Row {
-                            IconButton(
-                                onClick = { revealToken = !revealToken },
-                                modifier = Modifier.testTag("reveal_token_button")
-                            ) {
-                                Icon(
-                                    imageVector = if (revealToken) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                    contentDescription = "Reveal or mask Bearer token",
-                                    tint = palette.primaryText,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                            IconButton(
-                                onClick = {
-                                    onRotateToken()
-                                    Toast.makeText(context, "Bearer token rotated", Toast.LENGTH_SHORT).show()
-                                },
-                                modifier = Modifier.testTag("rotate_token_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Refresh,
-                                    contentDescription = "Rotate Bearer token",
-                                    tint = palette.signalRed,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                        }
-                    }
-
-                    val displayedToken = if (revealToken) {
-                        config.mcpBearerToken.ifBlank { "Generating secure key..." }
-                    } else {
-                        val prefix = config.mcpBearerToken.take(6)
-                        if (prefix.isNotEmpty()) "$prefix••••••••••••••••••••••••" else "Generating secure key..."
-                    }
-                    EndpointCopyBox(
-                        url = displayedToken,
-                        onCopy = {
-                            if (config.mcpBearerToken.isNotBlank()) {
-                                copyToClipboard(context, "MCP Bearer Token", config.mcpBearerToken)
-                            } else {
-                                Toast.makeText(context, "Token still initializing...", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    )
-
-                    Spacer(modifier = Modifier.height(14.dp))
+            // 6. Quick Client Presets Strip (1-tap OpenCode / Claude / Cursor / QR)
+            item(key = "client_presets_strip", contentType = "presets") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DeckSectionLabel(title = "Client Presets")
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Button(
-                            onClick = {
-                                copyToClipboard(
-                                    context,
-                                    "OpenCode MCP Config",
-                                    onBuildMcpConfig(McpClientPreset.OPENCODE)
+                        ConnectSheetTab.entries.forEach { tab ->
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(palette.groupedSurface)
+                                    .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
+                                    .clickable { connectSheetInitialTab = tab }
+                                    .padding(vertical = 11.dp, horizontal = 6.dp)
+                                    .testTag("quick_preset_${tab.name.lowercase()}"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = tab.label.uppercase(),
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontFamily = JetBrainsMonoFamily,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        letterSpacing = 0.5.sp
+                                    ),
+                                    color = palette.primaryText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .testTag("copy_mcp_config_button"),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Copy Config", maxLines = 1)
-                        }
-                        OutlinedButton(
-                            onClick = { connectSheetInitialTab = ConnectSheetTab.OPENCODE },
-                            modifier = Modifier
-                                .height(48.dp)
-                                .testTag("preview_mcp_config_button"),
-                            shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(horizontal = 14.dp)
-                        ) {
-                            Icon(
-                                Icons.Default.Code,
-                                contentDescription = "Client Presets",
-                                tint = palette.primaryText,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = { connectSheetInitialTab = ConnectSheetTab.QR },
-                            modifier = Modifier
-                                .height(48.dp)
-                                .testTag("qr_connect_button"),
-                            shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(horizontal = 14.dp)
-                        ) {
-                            Icon(
-                                Icons.Default.QrCode2,
-                                contentDescription = "Quick-Connect QR Code",
-                                tint = palette.signalRed,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            }
                         }
                     }
                 }
@@ -853,30 +733,12 @@ fun DashboardScreen(
         )
     }
 
-    if (showSettingsSheet) {
-        ServerNgrokSettingsSheet(
-            config = config,
-            onToggleActionVisualFx = onToggleActionVisualFx,
-            onUpdatePillPosition = onUpdatePillPosition,
-            onPreviewFx = onPreviewFx,
-            onPreviewPillState = onPreviewPillState,
-            onDismiss = { showSettingsSheet = false },
-            onSave = { port, bindAll, provider, ngrokToken, ngrokDomain, cfToken, cfHost, autoStart, timeout, rateLimitRpm ->
-                onSaveSettings(port, bindAll, provider, ngrokToken, ngrokDomain, cfToken, cfHost, autoStart, timeout, rateLimitRpm)
-                showSettingsSheet = false
-                Toast.makeText(context, "Settings saved securely", Toast.LENGTH_SHORT).show()
-            }
-        )
-    }
-
-    if (showTunnelLogSheet) {
+    if (showFullTunnelLogSheet) {
         TunnelLogBottomSheet(
             logs = tunnelLogs,
-            onCopy = {
-                copyToClipboard(context, "Tunnel Diagnostic Log", onExportTunnelLogs())
-            },
+            onCopy = { copyTextToClipboard(context, "Tunnel Diagnostic Log", onExportTunnelLogs()) },
             onClear = onClearTunnelLogs,
-            onDismiss = { showTunnelLogSheet = false }
+            onDismiss = { showFullTunnelLogSheet = false }
         )
     }
 }
@@ -885,7 +747,7 @@ fun DashboardScreen(
  * Isolated leaf composable for the 1-second uptime clock so ticks NEVER recompose DashboardScreen.
  */
 @Composable
-private fun UptimeMetricCell(
+private fun UptimeTelemetryCell(
     isRunning: Boolean,
     startedAtMs: Long,
     modifier: Modifier = Modifier
@@ -904,222 +766,17 @@ private fun UptimeMetricCell(
         }
     }
 
-    TactileMetricCell(
-        value = formatUptime(uptimeSeconds),
+    DeckTelemetryReadout(
+        value = formatCompactUptime(uptimeSeconds),
         label = "UPTIME",
         valueColor = if (isRunning) palette.primaryText else palette.mutedText,
+        useDisplayFont = true,
         modifier = modifier
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ConnectClientQrSheet(
-    initialTab: ConnectSheetTab = ConnectSheetTab.OPENCODE,
-    onBuildPresetJson: (McpClientPreset) -> String,
-    onBuildQrPayload: (Boolean) -> String,
-    onDismiss: () -> Unit
-) {
-    val context = LocalContext.current
-    val palette = LocalLiquidGlass.current
-    var activeTab by remember(initialTab) { mutableStateOf(initialTab) }
-    var includeBearerInQr by remember { mutableStateOf(false) }
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surface,
-        contentColor = palette.primaryText,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Text(
-                text = "CONNECT MCP CLIENT",
-                style = MaterialTheme.typography.titleMedium.copy(
-                    fontFamily = JetBrainsMonoFamily,
-                    letterSpacing = 1.2.sp,
-                    fontWeight = FontWeight.Bold
-                ),
-                color = palette.primaryText
-            )
-
-            // 4-tab segmented selector: OpenCode / Claude / Cursor / QR
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(palette.codeSurface)
-                    .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
-                    .padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                ConnectSheetTab.entries.forEach { tab ->
-                    val selected = activeTab == tab
-                    val tag = when (tab) {
-                        ConnectSheetTab.OPENCODE -> "preset_tab_opencode"
-                        ConnectSheetTab.CLAUDE -> "preset_tab_claude_desktop"
-                        ConnectSheetTab.CURSOR -> "preset_tab_cursor"
-                        ConnectSheetTab.QR -> "preset_tab_qr"
-                    }
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .minimumInteractiveComponentSize()
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(if (selected) palette.invertedSurface else Color.Transparent)
-                            .clickable { activeTab = tab }
-                            .padding(vertical = 8.dp)
-                            .testTag(tag),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = tab.label.uppercase(),
-                            style = MaterialTheme.typography.labelMedium.copy(
-                                fontFamily = JetBrainsMonoFamily,
-                                fontSize = 10.sp,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                            ),
-                            color = if (selected) palette.invertedText else palette.mutedText,
-                            maxLines = 1
-                        )
-                    }
-                }
-            }
-
-            if (activeTab == ConnectSheetTab.QR) {
-                val payload = remember(includeBearerInQr) { onBuildQrPayload(includeBearerInQr) }
-                val qrMatrix = remember(payload) { QrCodeMatrixEncoder.encode(payload) }
-
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    if (qrMatrix != null) {
-                        QrCodeCanvas(
-                            matrix = qrMatrix,
-                            modifier = Modifier
-                                .size(220.dp)
-                                .testTag("qr_code_canvas")
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(palette.surfaceElevated)
-                            .border(
-                                1.dp,
-                                if (includeBearerInQr) palette.signalRed.copy(alpha = 0.65f) else palette.hairline,
-                                RoundedCornerShape(12.dp)
-                            )
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                            Text(
-                                text = "Include Bearer Token",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = palette.primaryText
-                            )
-                            Text(
-                                text = if (includeBearerInQr) {
-                                    "Caution: Anyone scanning this QR receives full auth credentials."
-                                } else {
-                                    "Safe default: QR encodes only the MCP endpoint URL."
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (includeBearerInQr) palette.signalRed else palette.mutedText
-                            )
-                        }
-                        Switch(
-                            checked = includeBearerInQr,
-                            onCheckedChange = { includeBearerInQr = it },
-                            colors = liquidSwitchColors(palette.signalRed),
-                            modifier = Modifier.testTag("qr_include_token_switch")
-                        )
-                    }
-
-                    Text(
-                        text = payload,
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
-                        color = palette.mutedText,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(palette.codeSurface)
-                            .border(1.dp, palette.hairline, RoundedCornerShape(10.dp))
-                            .padding(10.dp)
-                    )
-
-                    Button(
-                        onClick = { copyToClipboard(context, "QR Pairing Payload", payload) },
-                        modifier = Modifier.fillMaxWidth().height(48.dp),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(if (includeBearerInQr) "Copy Pairing JSON" else "Copy Endpoint URL")
-                    }
-                }
-            } else {
-                val preset = when (activeTab) {
-                    ConnectSheetTab.OPENCODE -> McpClientPreset.OPENCODE
-                    ConnectSheetTab.CLAUDE -> McpClientPreset.CLAUDE_DESKTOP
-                    ConnectSheetTab.CURSOR -> McpClientPreset.CURSOR
-                    ConnectSheetTab.QR -> McpClientPreset.OPENCODE
-                }
-                val snippet = remember(preset) { onBuildPresetJson(preset) }
-
-                Text(
-                    text = "Paste into ${preset.fileHint}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.mutedText
-                )
-                Text(
-                    text = snippet,
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
-                    color = palette.primaryText,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(palette.codeSurface)
-                        .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
-                        .padding(14.dp)
-                        .testTag("preset_config_preview")
-                )
-                Button(
-                    onClick = {
-                        copyToClipboard(context, "${preset.displayName} MCP Config", snippet)
-                        onDismiss()
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .testTag("copy_preset_config_button"),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Copy ${preset.displayName} JSON")
-                }
-            }
-            Spacer(modifier = Modifier.height(22.dp))
-        }
-    }
-}
-
-@Composable
-private fun TactileIconButton(
+private fun TopBarIconButton(
     icon: ImageVector,
     contentDescription: String,
     onClick: () -> Unit,
@@ -1127,13 +784,19 @@ private fun TactileIconButton(
 ) {
     val palette = LocalLiquidGlass.current
     val shape = remember { RoundedCornerShape(12.dp) }
+    val interaction = remember { MutableInteractionSource() }
     Box(
         modifier = Modifier
+            .tactilePressScale(0.93f, interaction)
             .size(44.dp)
             .clip(shape)
-            .background(palette.glassTop)
+            .background(palette.groupedSurface)
             .border(1.dp, palette.hairline, shape)
-            .clickable(onClick = onClick)
+            .clickable(
+                interactionSource = interaction,
+                indication = ripple(bounded = true, color = palette.primaryText),
+                onClick = onClick
+            )
             .testTag(testTag),
         contentAlignment = Alignment.Center
     ) {
@@ -1141,724 +804,12 @@ private fun TactileIconButton(
             imageVector = icon,
             contentDescription = contentDescription,
             tint = palette.primaryText,
-            modifier = Modifier.size(20.dp)
+            modifier = Modifier.size(19.dp)
         )
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun ServerNgrokSettingsSheet(
-    config: AgentConfig,
-    onToggleActionVisualFx: (Boolean) -> Unit,
-    onUpdatePillPosition: (PillAnchorPosition, Int) -> Unit,
-    onPreviewFx: (String) -> Unit,
-    onPreviewPillState: (String) -> Unit,
-    onDismiss: () -> Unit,
-    onSave: (Int, Boolean, TunnelProviderType, String, String, String, String, Boolean, Int, Int) -> Unit
-) {
-    val palette = LocalLiquidGlass.current
-    var portText by remember(config.localPort) { mutableStateOf(config.localPort.toString()) }
-    var bindAll by remember(config.bindAllInterfaces) { mutableStateOf(config.bindAllInterfaces) }
-    var selectedProvider by remember(config.tunnelProvider) { mutableStateOf(config.tunnelProvider) }
-    var providerMenuExpanded by remember { mutableStateOf(false) }
-    var ngrokToken by remember(config.ngrokAuthToken) { mutableStateOf(config.ngrokAuthToken) }
-    var ngrokDomain by remember(config.ngrokCustomDomain) { mutableStateOf(config.ngrokCustomDomain) }
-    var cfToken by remember(config.cloudflareTunnelToken) { mutableStateOf(config.cloudflareTunnelToken) }
-    var cfHostname by remember(config.cloudflareHostname) { mutableStateOf(config.cloudflareHostname) }
-    var ngrokAuto by remember(config.ngrokAutoStart) { mutableStateOf(config.ngrokAutoStart) }
-    var hitlTimeoutText by remember(config.hitlTimeoutSec) { mutableStateOf(config.hitlTimeoutSec.toString()) }
-    var selectedRateLimitRpm by remember(config.rateLimitRpm) { mutableStateOf(config.rateLimitRpm) }
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surface,
-        contentColor = palette.primaryText,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .imePadding()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Text(
-                text = "SERVER & TUNNEL CONFIG",
-                style = MaterialTheme.typography.titleMedium.copy(
-                    fontFamily = JetBrainsMonoFamily,
-                    letterSpacing = 1.2.sp,
-                    fontWeight = FontWeight.Bold
-                ),
-                color = palette.primaryText
-            )
-
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(
-                    value = portText,
-                    onValueChange = { portText = it.filter(Char::isDigit).take(5) },
-                    label = { Text("Local Port") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    singleLine = true,
-                    colors = liquidTextFieldColors(),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.weight(1f)
-                )
-                OutlinedTextField(
-                    value = hitlTimeoutText,
-                    onValueChange = { hitlTimeoutText = it.filter(Char::isDigit).take(3) },
-                    label = { Text("HITL Timeout (s)") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    singleLine = true,
-                    colors = liquidTextFieldColors(),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.weight(1f)
-                )
-            }
-
-            // Rate Limit Selector (60 / 120 / 300 / Unlimited)
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = "MCP RATE LIMIT (REQ / MIN)",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = palette.mutedText
-                )
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(palette.codeSurface)
-                        .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
-                        .padding(4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    SecureConfigStore.ALLOWED_RATE_LIMIT_PRESETS.forEach { preset ->
-                        val isSelected = selectedRateLimitRpm == preset
-                        val label = if (preset == 0) "∞" else "$preset"
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .minimumInteractiveComponentSize()
-                                .clip(RoundedCornerShape(9.dp))
-                                .background(if (isSelected) palette.invertedSurface else Color.Transparent)
-                                .clickable { selectedRateLimitRpm = preset }
-                                .padding(vertical = 8.dp)
-                                .testTag("rate_limit_$preset"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = label,
-                                style = MaterialTheme.typography.labelMedium.copy(
-                                    fontFamily = JetBrainsMonoFamily,
-                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
-                                ),
-                                color = if (isSelected) palette.invertedText else palette.mutedText,
-                                maxLines = 1
-                            )
-                        }
-                    }
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                    Text("Bind All Interfaces (0.0.0.0)", style = MaterialTheme.typography.titleSmall, color = palette.primaryText)
-                    Text(
-                        "Off = loopback 127.0.0.1 only (recommended with ADB / Tunnel)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.mutedText
-                    )
-                }
-                Switch(
-                    checked = bindAll,
-                    onCheckedChange = { bindAll = it },
-                    colors = liquidSwitchColors(palette.signalRed)
-                )
-            }
-
-            // Tunnel Provider Dropdown
-            ExposedDropdownMenuBox(
-                expanded = providerMenuExpanded,
-                onExpandedChange = { providerMenuExpanded = !providerMenuExpanded }
-            ) {
-                OutlinedTextField(
-                    value = selectedProvider.displayName,
-                    onValueChange = {},
-                    readOnly = true,
-                    label = { Text("Outbound Tunnel Provider") },
-                    trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = providerMenuExpanded) },
-                    colors = liquidTextFieldColors(),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .menuAnchor(MenuAnchorType.PrimaryNotEditable)
-                        .testTag("tunnel_provider_dropdown")
-                )
-                ExposedDropdownMenu(
-                    expanded = providerMenuExpanded,
-                    onDismissRequest = { providerMenuExpanded = false }
-                ) {
-                    TunnelProviderType.entries.forEach { provider ->
-                        DropdownMenuItem(
-                            text = {
-                                Column {
-                                    Text(
-                                        text = provider.displayName,
-                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
-                                    )
-                                    Text(
-                                        text = provider.subtitle,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = palette.mutedText
-                                    )
-                                }
-                            },
-                            onClick = {
-                                selectedProvider = provider
-                                providerMenuExpanded = false
-                            },
-                            modifier = Modifier.testTag("tunnel_provider_${provider.name.lowercase()}")
-                        )
-                    }
-                }
-            }
-
-            when (selectedProvider) {
-                TunnelProviderType.NGROK -> {
-                    OutlinedTextField(
-                        value = ngrokToken,
-                        onValueChange = { ngrokToken = it },
-                        label = { Text("Ngrok Authtoken (Encrypted • Passed via Env)") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
-                        colors = liquidTextFieldColors(),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    OutlinedTextField(
-                        value = ngrokDomain,
-                        onValueChange = { ngrokDomain = it },
-                        label = { Text("Ngrok Static Domain (Optional)") },
-                        placeholder = { Text("my-phone.ngrok-free.app") },
-                        singleLine = true,
-                        colors = liquidTextFieldColors(),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-
-                TunnelProviderType.CLOUDFLARE -> {
-                    OutlinedTextField(
-                        value = cfToken,
-                        onValueChange = { cfToken = it },
-                        label = { Text("Cloudflare Tunnel Token (Optional • Env Only)") },
-                        placeholder = { Text("Leave blank for zero-account Quick Tunnel") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
-                        colors = liquidTextFieldColors(),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth().testTag("cloudflare_token_input")
-                    )
-
-                    OutlinedTextField(
-                        value = cfHostname,
-                        onValueChange = { cfHostname = it },
-                        label = { Text("Named Tunnel Public Hostname (Optional)") },
-                        placeholder = { Text("mcp.yourdomain.com") },
-                        singleLine = true,
-                        colors = liquidTextFieldColors(),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth().testTag("cloudflare_hostname_input")
-                    )
-
-                    Text(
-                        text = "Blank token = free *.trycloudflare.com Quick Tunnel. Named Tunnel token is passed via TUNNEL_TOKEN env (never argv) and supports Cloudflare Access.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.mutedText,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(palette.codeSurface)
-                            .border(1.dp, palette.hairline, RoundedCornerShape(10.dp))
-                            .padding(12.dp)
-                    )
-                }
-
-                TunnelProviderType.LOCALHOST_ONLY -> {
-                    Text(
-                        text = "Private Mesh & Local Mode: Zero public exposure. Enable 'Bind All Interfaces (0.0.0.0)' to reach DroidMCP over your Tailscale 100.x IP or LAN, or run 'tailscale funnel <port>' for private-managed HTTPS (*.ts.net allowed automatically).",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.mutedText,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(palette.codeSurface)
-                            .border(1.dp, palette.hairline, RoundedCornerShape(10.dp))
-                            .padding(12.dp)
-                    )
-                }
-
-                else -> {
-                    Text(
-                        text = "${selectedProvider.subtitle}. Uses a persistent app-scoped Ed25519 SSH keypair and enforces Bearer auth + per-session loopback rate limiting.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.mutedText,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(palette.codeSurface)
-                            .border(1.dp, palette.hairline, RoundedCornerShape(10.dp))
-                            .padding(12.dp)
-                    )
-                }
-            }
-
-            if (selectedProvider != TunnelProviderType.LOCALHOST_ONLY) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                        Text("Auto-Start Tunnel", style = MaterialTheme.typography.titleSmall, color = palette.primaryText)
-                        Text(
-                            "Launch ${selectedProvider.shortLabel} tunnel automatically when MCP server starts",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.mutedText
-                        )
-                    }
-                    Switch(
-                        checked = ngrokAuto,
-                        onCheckedChange = { ngrokAuto = it },
-                        colors = liquidSwitchColors(palette.emerald)
-                    )
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                    Text(
-                        "Action Visual FX",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = palette.primaryText
-                    )
-                    Text(
-                        "Show luminous non-touch-blocking tap ripples, swipe comets, scan edge glow, and shutter cues",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.mutedText
-                    )
-                }
-                Switch(
-                    checked = config.actionVisualFxEnabled,
-                    onCheckedChange = onToggleActionVisualFx,
-                    colors = liquidSwitchColors(palette.emerald),
-                    modifier = Modifier.testTag("action_visual_fx_switch")
-                )
-            }
-
-            // Compact Agent Pill Position preference (Left / Center / Right + Y-offset below status bar)
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(palette.codeSurface)
-                    .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "AGENT PILL POSITION",
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontFamily = JetBrainsMonoFamily,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.8.sp
-                        ),
-                        color = palette.primaryText
-                    )
-                    Text(
-                        text = "${config.pillAnchorPosition.label.uppercase()} • +${config.pillOffsetYDp}dp",
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontFamily = JetBrainsMonoFamily,
-                            fontWeight = FontWeight.Medium
-                        ),
-                        color = palette.mutedText
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    listOf(
-                        PillAnchorPosition.TOP_LEFT,
-                        PillAnchorPosition.TOP_CENTER,
-                        PillAnchorPosition.TOP_RIGHT
-                    ).forEach { pos ->
-                        val selected = config.pillAnchorPosition == pos
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .minimumInteractiveComponentSize()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(if (selected) palette.invertedSurface else Color.Transparent)
-                                .border(
-                                    1.dp,
-                                    if (selected) Color.Transparent else palette.hairline,
-                                    RoundedCornerShape(10.dp)
-                                )
-                                .clickable { onUpdatePillPosition(pos, config.pillOffsetYDp) }
-                                .padding(vertical = 8.dp)
-                                .testTag("pill_anchor_${pos.name.lowercase()}"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = pos.label.uppercase(),
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontFamily = JetBrainsMonoFamily,
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                                ),
-                                color = if (selected) palette.invertedText else palette.mutedText
-                            )
-                        }
-                    }
-                }
-
-                Column {
-                    Text(
-                        text = "Below status bar offset (+${config.pillOffsetYDp}dp)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.mutedText
-                    )
-                    Slider(
-                        value = config.pillOffsetYDp.toFloat(),
-                        onValueChange = { raw ->
-                            val snapped = ((raw / 4f).toInt() * 4).coerceIn(0, 48)
-                            if (snapped != config.pillOffsetYDp) {
-                                onUpdatePillPosition(config.pillAnchorPosition, snapped)
-                            }
-                        },
-                        valueRange = 0f..48f,
-                        steps = 11,
-                        colors = SliderDefaults.colors(
-                            thumbColor = palette.invertedSurface,
-                            activeTrackColor = palette.invertedSurface,
-                            inactiveTrackColor = palette.hairline
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("pill_offset_y_slider")
-                    )
-                }
-            }
-
-            // Compact Preview FX & Pill local test strip
-            val settingsContext = LocalContext.current
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(palette.codeSurface)
-                    .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Column {
-                    Text(
-                        text = "PREVIEW FX & PILL",
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontFamily = JetBrainsMonoFamily,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.8.sp
-                        ),
-                        color = palette.primaryText
-                    )
-                    Text(
-                        text = "Test optical motion & pill choreography locally in one tap",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.mutedText
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    listOf(
-                        "tap" to "Tap",
-                        "swipe" to "Swipe",
-                        "scan" to "Scan",
-                        "shutter" to "Shutter"
-                    ).forEach { (key, label) ->
-                        PreviewChipButton(
-                            label = label,
-                            onClick = {
-                                if (!config.actionVisualFxEnabled) {
-                                    Toast.makeText(
-                                        settingsContext,
-                                        "Enable Action Visual FX above to preview",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                } else {
-                                    onPreviewFx(key)
-                                }
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("preview_fx_$key")
-                        )
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    listOf(
-                        "exec" to "Exec",
-                        "done" to "Done",
-                        "error" to "Error",
-                        "hitl" to "HITL"
-                    ).forEach { (key, label) ->
-                        PreviewChipButton(
-                            label = label,
-                            onClick = { onPreviewPillState(key) },
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("preview_pill_$key")
-                        )
-                    }
-                }
-            }
-
-            Button(
-                onClick = {
-                    val port = portText.toIntOrNull()?.coerceIn(1024, 65535) ?: 8765
-                    val timeout = hitlTimeoutText.toIntOrNull()?.coerceIn(5, 120) ?: 15
-                    onSave(
-                        port,
-                        bindAll,
-                        selectedProvider,
-                        ngrokToken,
-                        ngrokDomain,
-                        cfToken,
-                        cfHostname,
-                        ngrokAuto,
-                        timeout,
-                        selectedRateLimitRpm
-                    )
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(50.dp)
-                    .testTag("save_settings_button"),
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = palette.invertedSurface,
-                    contentColor = palette.invertedText
-                )
-            ) {
-                Text("SAVE CONFIGURATION", style = MaterialTheme.typography.labelLarge.copy(fontFamily = JetBrainsMonoFamily))
-            }
-            Spacer(modifier = Modifier.height(20.dp))
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun TunnelLogBottomSheet(
-    logs: List<String>,
-    onCopy: () -> Unit,
-    onClear: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    val palette = LocalLiquidGlass.current
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surface,
-        contentColor = palette.primaryText,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text(
-                        text = "TUNNEL DIAGNOSTIC LOG",
-                        style = MaterialTheme.typography.titleMedium.copy(
-                            fontFamily = JetBrainsMonoFamily,
-                            letterSpacing = 1.2.sp,
-                            fontWeight = FontWeight.Bold
-                        ),
-                        color = palette.primaryText
-                    )
-                    Text(
-                        text = "Last ${logs.size} redacted lines (secrets stripped)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.mutedText
-                    )
-                }
-            }
-
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(260.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(palette.codeSurface)
-                    .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
-                    .verticalScroll(rememberScrollState())
-                    .padding(12.dp)
-                    .testTag("tunnel_log_console")
-            ) {
-                Text(
-                    text = if (logs.isEmpty()) {
-                        "No tunnel log lines captured yet. Start a tunnel to stream live provider diagnostics."
-                    } else {
-                        logs.joinToString("\n")
-                    },
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        fontFamily = JetBrainsMonoFamily,
-                        fontSize = 11.sp,
-                        lineHeight = 16.sp
-                    ),
-                    color = palette.primaryText
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(
-                    onClick = onCopy,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("copy_tunnel_log_button"),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.ContentCopy,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Copy Log")
-                }
-                OutlinedButton(
-                    onClick = onClear,
-                    enabled = logs.isNotEmpty(),
-                    modifier = Modifier
-                        .height(48.dp)
-                        .testTag("clear_tunnel_log_button"),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("Clear", color = palette.primaryText)
-                }
-            }
-            Spacer(modifier = Modifier.height(16.dp))
-        }
-    }
-}
-
-@Composable
-private fun EndpointCopyBox(
-    url: String,
-    onCopy: () -> Unit
-) {
-    val palette = LocalLiquidGlass.current
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .background(palette.codeSurface)
-            .border(1.dp, palette.hairline, RoundedCornerShape(10.dp))
-            .clickable(onClick = onCopy)
-            .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            text = url,
-            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
-            color = palette.primaryText,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f)
-        )
-        IconButton(onClick = onCopy) {
-            Icon(
-                imageVector = Icons.Default.ContentCopy,
-                contentDescription = "Copy to clipboard",
-                tint = palette.primaryText,
-                modifier = Modifier.size(16.dp)
-            )
-        }
-    }
-}
-
-@Composable
-private fun PreviewChipButton(
-    label: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val palette = LocalLiquidGlass.current
-    val shape = remember { RoundedCornerShape(10.dp) }
-    Box(
-        modifier = modifier
-            .heightIn(min = 48.dp)
-            .clip(shape)
-            .background(palette.glassTop)
-            .border(1.dp, palette.hairline, shape)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 6.dp, vertical = 10.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = label.uppercase(),
-            style = MaterialTheme.typography.labelSmall.copy(
-                fontFamily = JetBrainsMonoFamily,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 0.5.sp
-            ),
-            color = palette.primaryText,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-    }
-}
-
-private fun copyToClipboard(context: Context, label: String, text: String) {
-    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    cm.setPrimaryClip(ClipData.newPlainText(label, text))
-    Toast.makeText(context, "$label copied", Toast.LENGTH_SHORT).show()
-}
-
-private fun formatUptime(totalSec: Long): String {
+private fun formatCompactUptime(totalSec: Long): String {
     if (totalSec <= 0L) return "0s"
     val hours = totalSec / 3600
     val minutes = (totalSec % 3600) / 60
