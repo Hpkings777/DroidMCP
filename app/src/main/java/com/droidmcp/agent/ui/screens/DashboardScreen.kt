@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -58,6 +59,8 @@ import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -90,6 +93,7 @@ import com.droidmcp.agent.data.config.SecureConfigStore
 import com.droidmcp.agent.domain.AgentConfig
 import com.droidmcp.agent.domain.AgentPillState
 import com.droidmcp.agent.domain.ExecutionTier
+import com.droidmcp.agent.domain.PillAnchorPosition
 import com.droidmcp.agent.domain.ServerMetrics
 import com.droidmcp.agent.domain.TunnelProviderType
 import com.droidmcp.agent.domain.TunnelState
@@ -142,6 +146,9 @@ fun DashboardScreen(
     onBuildMcpConfig: (McpClientPreset) -> String,
     onBuildQrPayload: (Boolean) -> String = { "" },
     onToggleActionVisualFx: (Boolean) -> Unit = {},
+    onUpdatePillPosition: (PillAnchorPosition, Int) -> Unit = { _, _ -> },
+    onPreviewFx: (String) -> Unit = {},
+    onPreviewPillState: (String) -> Unit = {},
     onSaveSettings: (Int, Boolean, TunnelProviderType, String, String, String, String, Boolean, Int, Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -850,6 +857,9 @@ fun DashboardScreen(
         ServerNgrokSettingsSheet(
             config = config,
             onToggleActionVisualFx = onToggleActionVisualFx,
+            onUpdatePillPosition = onUpdatePillPosition,
+            onPreviewFx = onPreviewFx,
+            onPreviewPillState = onPreviewPillState,
             onDismiss = { showSettingsSheet = false },
             onSave = { port, bindAll, provider, ngrokToken, ngrokDomain, cfToken, cfHost, autoStart, timeout, rateLimitRpm ->
                 onSaveSettings(port, bindAll, provider, ngrokToken, ngrokDomain, cfToken, cfHost, autoStart, timeout, rateLimitRpm)
@@ -1141,6 +1151,9 @@ private fun TactileIconButton(
 private fun ServerNgrokSettingsSheet(
     config: AgentConfig,
     onToggleActionVisualFx: (Boolean) -> Unit,
+    onUpdatePillPosition: (PillAnchorPosition, Int) -> Unit,
+    onPreviewFx: (String) -> Unit,
+    onPreviewPillState: (String) -> Unit,
     onDismiss: () -> Unit,
     onSave: (Int, Boolean, TunnelProviderType, String, String, String, String, Boolean, Int, Int) -> Unit
 ) {
@@ -1453,6 +1466,185 @@ private fun ServerNgrokSettingsSheet(
                 )
             }
 
+            // Compact Agent Pill Position preference (Left / Center / Right + Y-offset below status bar)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.codeSurface)
+                    .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "AGENT PILL POSITION",
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontFamily = JetBrainsMonoFamily,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.8.sp
+                        ),
+                        color = palette.primaryText
+                    )
+                    Text(
+                        text = "${config.pillAnchorPosition.label.uppercase()} • +${config.pillOffsetYDp}dp",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = JetBrainsMonoFamily,
+                            fontWeight = FontWeight.Medium
+                        ),
+                        color = palette.mutedText
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(
+                        PillAnchorPosition.TOP_LEFT,
+                        PillAnchorPosition.TOP_CENTER,
+                        PillAnchorPosition.TOP_RIGHT
+                    ).forEach { pos ->
+                        val selected = config.pillAnchorPosition == pos
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (selected) palette.invertedSurface else Color.Transparent)
+                                .border(
+                                    1.dp,
+                                    if (selected) Color.Transparent else palette.hairline,
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .clickable { onUpdatePillPosition(pos, config.pillOffsetYDp) }
+                                .padding(vertical = 8.dp)
+                                .testTag("pill_anchor_${pos.name.lowercase()}"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = pos.label.uppercase(),
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                ),
+                                color = if (selected) palette.invertedText else palette.mutedText
+                            )
+                        }
+                    }
+                }
+
+                Column {
+                    Text(
+                        text = "Below status bar offset (+${config.pillOffsetYDp}dp)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.mutedText
+                    )
+                    Slider(
+                        value = config.pillOffsetYDp.toFloat(),
+                        onValueChange = { raw ->
+                            val snapped = ((raw / 4f).toInt() * 4).coerceIn(0, 48)
+                            if (snapped != config.pillOffsetYDp) {
+                                onUpdatePillPosition(config.pillAnchorPosition, snapped)
+                            }
+                        },
+                        valueRange = 0f..48f,
+                        steps = 11,
+                        colors = SliderDefaults.colors(
+                            thumbColor = palette.invertedSurface,
+                            activeTrackColor = palette.invertedSurface,
+                            inactiveTrackColor = palette.hairline
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("pill_offset_y_slider")
+                    )
+                }
+            }
+
+            // Compact Preview FX & Pill local test strip
+            val settingsContext = LocalContext.current
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.codeSurface)
+                    .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Column {
+                    Text(
+                        text = "PREVIEW FX & PILL",
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontFamily = JetBrainsMonoFamily,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.8.sp
+                        ),
+                        color = palette.primaryText
+                    )
+                    Text(
+                        text = "Test optical motion & pill choreography locally in one tap",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.mutedText
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(
+                        "tap" to "Tap",
+                        "swipe" to "Swipe",
+                        "scan" to "Scan",
+                        "shutter" to "Shutter"
+                    ).forEach { (key, label) ->
+                        PreviewChipButton(
+                            label = label,
+                            onClick = {
+                                if (!config.actionVisualFxEnabled) {
+                                    Toast.makeText(
+                                        settingsContext,
+                                        "Enable Action Visual FX above to preview",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                } else {
+                                    onPreviewFx(key)
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("preview_fx_$key")
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(
+                        "exec" to "Exec",
+                        "done" to "Done",
+                        "error" to "Error",
+                        "hitl" to "HITL"
+                    ).forEach { (key, label) ->
+                        PreviewChipButton(
+                            label = label,
+                            onClick = { onPreviewPillState(key) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("preview_pill_$key")
+                        )
+                    }
+                }
+            }
+
             Button(
                 onClick = {
                     val port = portText.toIntOrNull()?.coerceIn(1024, 65535) ?: 8765
@@ -1625,6 +1817,38 @@ private fun EndpointCopyBox(
                 modifier = Modifier.size(16.dp)
             )
         }
+    }
+}
+
+@Composable
+private fun PreviewChipButton(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalLiquidGlass.current
+    val shape = remember { RoundedCornerShape(10.dp) }
+    Box(
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .clip(shape)
+            .background(palette.glassTop)
+            .border(1.dp, palette.hairline, shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label.uppercase(),
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = JetBrainsMonoFamily,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.5.sp
+            ),
+            color = palette.primaryText,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 

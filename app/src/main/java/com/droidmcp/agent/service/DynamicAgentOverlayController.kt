@@ -34,6 +34,7 @@ import com.droidmcp.agent.data.config.SecureConfigStore
 import com.droidmcp.agent.domain.AgentPillState
 import com.droidmcp.agent.domain.HitlDecision
 import com.droidmcp.agent.domain.HitlRequest
+import com.droidmcp.agent.domain.PillAnchorPosition
 import com.droidmcp.agent.domain.TunnelProviderType
 import com.droidmcp.agent.domain.TunnelState
 import com.droidmcp.agent.security.AgentActivityBus
@@ -51,28 +52,28 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import javax.inject.Singleton
-import kotlin.math.abs
 
 /**
- * Hardware-native Dynamic Island overlay host for the unified [AgentPill] composable.
+ * Hardware-native compact overlay host for the unified [AgentPill] composable.
  *
  * Architectural guarantees:
  * 1. **Zero horizontal touch-blocking**: Applies [WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE]
  *    during all passive states (`Idle`, `Executing`, `Done`, `Error`) so 100% of taps across the
- *    status bar and top app bars pass straight through to underlying apps. Touch interception is
- *    enabled ONLY on discrete entry into interactive states (`AwaitingHitl`) — zero per-frame
- *    `WindowManager.updateViewLayout` calls or resize stutter.
- * 2. **Front-camera cutout / status-bar Dynamic Island anchor**: Inspects `WindowInsets.displayCutout`
- *    (`boundingRectTop`) on API 30+ (with `status_bar_height` fallback on API 29) and uses
- *    `FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS` + `LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS` so
- *    the OLED black Island hugs the physical front-camera punch-hole instead of floating down into
- *    app headers, back buttons, or search bars.
+ *    top bar pass straight through to underlying apps. Touch interception is enabled ONLY on
+ *    discrete entry into `AwaitingHitl` — zero per-frame `WindowManager.updateViewLayout` churn.
+ * 2. **Clean below-status-bar anchor**: Places the overlay strictly below `max(statusBarTop, cutoutSafeTop)`
+ *    plus the user-configured fine Y-offset (default `4.dp`) using `FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS`
+ *    so `TYPE_APPLICATION_OVERLAY` never clips behind the system status bar on any OEM.
+ * 3. **Screenshot invisibility**: Reacts instantaneously to [AgentActivityBus.temporarilyHidden]
+ *    by dropping `composeView.alpha = 0f` during `take_screenshot` capture so the pill never
+ *    obscures top UI elements read by connected AI models.
  */
 @Singleton
 class DynamicAgentOverlayController @Inject constructor(
@@ -88,12 +89,13 @@ class DynamicAgentOverlayController @Inject constructor(
     private var composeView: ComposeView? = null
     private var lifecycleOwner: OverlayLifecycleOwner? = null
     private var layoutParams: WindowManager.LayoutParams? = null
-    private var interactivityObserverJob: Job? = null
+    private var layoutObserverJob: Job? = null
+    private var visibilityObserverJob: Job? = null
 
     private val _isOverlayAttached = MutableStateFlow(false)
     val isOverlayAttached: StateFlow<Boolean> = _isOverlayAttached.asStateFlow()
 
-    private val _cutoutGeometry = MutableStateFlow(CutoutAnchorGeometry.Default)
+    private val _anchorGeometry = MutableStateFlow(CutoutAnchorGeometry.Default)
 
     suspend fun attachIfPermitted() = withContext(Dispatchers.Main) {
         if (composeView != null) return@withContext
@@ -105,10 +107,11 @@ class DynamicAgentOverlayController @Inject constructor(
             val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
             val owner = OverlayLifecycleOwner().apply { onCreate(); onResume() }
 
+            val cfg = configStore.config.value
             val density = context.resources.displayMetrics.density
             val screenWidthPx = currentScreenWidthPx(wm)
-            val geometry = resolveCutoutGeometry(wm, screenWidthPx, density)
-            _cutoutGeometry.value = geometry
+            val geometry = resolveOverlayAnchor(wm, screenWidthPx, density, cfg.pillAnchorPosition, cfg.pillOffsetYDp)
+            _anchorGeometry.value = geometry
 
             val maxOverlayWidthPx = (OVERLAY_CONTAINER_WIDTH_DP * density).toInt()
             val fixedWidthPx = minOf(maxOverlayWidthPx, screenWidthPx).coerceAtLeast(1)
@@ -121,7 +124,7 @@ class DynamicAgentOverlayController @Inject constructor(
                 computeOverlayWindowFlags(isInteractive = initiallyInteractive),
                 PixelFormat.TRANSLUCENT
             ).apply {
-                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                gravity = gravityForPosition(cfg.pillAnchorPosition)
                 x = geometry.horizontalOffsetPx
                 y = geometry.topOffsetPx
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -136,6 +139,7 @@ class DynamicAgentOverlayController @Inject constructor(
             val view = ComposeView(context).apply {
                 clipChildren = false
                 clipToPadding = false
+                alpha = if (activityBus.temporarilyHidden.value) 0f else 1f
                 setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
                 setViewTreeLifecycleOwner(owner)
                 setViewTreeViewModelStoreOwner(owner)
@@ -143,20 +147,29 @@ class DynamicAgentOverlayController @Inject constructor(
                 setContent {
                     DroidMcpTheme {
                         val state by activityBus.pillState.collectAsState()
+                        val hidden by activityBus.temporarilyHidden.collectAsState()
                         val tunnel by tunnelManager.state.collectAsState()
-                        val cfg by configStore.config.collectAsState()
-                        val anchor by _cutoutGeometry.collectAsState()
+                        val liveCfg by configStore.config.collectAsState()
+                        val anchor by _anchorGeometry.collectAsState()
+                        val alignment = when (liveCfg.pillAnchorPosition) {
+                            PillAnchorPosition.TOP_LEFT -> Alignment.TopStart
+                            PillAnchorPosition.TOP_RIGHT -> Alignment.TopEnd
+                            PillAnchorPosition.TOP_CENTER -> Alignment.TopCenter
+                        }
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .graphicsLayer { clip = false },
-                            contentAlignment = Alignment.TopCenter
+                                .graphicsLayer {
+                                    clip = false
+                                    alpha = if (hidden) 0f else 1f
+                                },
+                            contentAlignment = alignment
                         ) {
                             AgentPill(
                                 state = state,
                                 tunnelState = tunnel,
-                                tunnelProvider = cfg.tunnelProvider,
-                                isVisible = true,
+                                tunnelProvider = liveCfg.tunnelProvider,
+                                isVisible = !hidden,
                                 cutoutGeometry = anchor
                             )
                         }
@@ -171,57 +184,74 @@ class DynamicAgentOverlayController @Inject constructor(
             layoutParams = params
             _isOverlayAttached.value = true
 
-            startInteractivityObserver()
+            startObservers()
         }.onFailure { err ->
             _isOverlayAttached.value = false
             Log.w(TAG, "Unable to attach DynamicAgentPill overlay: ${err.message}")
         }
     }
 
-    private fun startInteractivityObserver() {
-        interactivityObserverJob?.cancel()
-        interactivityObserverJob = mainScope.launch {
-            activityBus.pillState
-                .map { isInteractivePillState(it) }
-                .distinctUntilChanged()
-                .collect { interactive ->
-                    applyInteractivityFlags(interactive)
-                }
+    private fun startObservers() {
+        layoutObserverJob?.cancel()
+        layoutObserverJob = mainScope.launch {
+            combine(
+                activityBus.pillState.map { isInteractivePillState(it) }.distinctUntilChanged(),
+                configStore.config.map { it.pillAnchorPosition to it.pillOffsetYDp }.distinctUntilChanged()
+            ) { interactive, (position, offsetYDp) ->
+                Triple(interactive, position, offsetYDp)
+            }.collect { (interactive, position, offsetYDp) ->
+                applyWindowLayout(interactive, position, offsetYDp)
+            }
+        }
+
+        visibilityObserverJob?.cancel()
+        visibilityObserverJob = mainScope.launch {
+            activityBus.temporarilyHidden.collect { hidden ->
+                composeView?.alpha = if (hidden) 0f else 1f
+            }
         }
     }
 
-    private fun applyInteractivityFlags(isInteractive: Boolean) {
+    private fun applyWindowLayout(
+        isInteractive: Boolean,
+        position: PillAnchorPosition,
+        offsetYDp: Int
+    ) {
         val wm = windowManager ?: return
         val view = composeView ?: return
         val params = layoutParams ?: return
         val targetFlags = computeOverlayWindowFlags(isInteractive)
+        val targetGravity = gravityForPosition(position)
 
-        // Refresh cutout geometry cleanly on discrete state transitions (handles device rotation too)
         val density = context.resources.displayMetrics.density
         val screenWidthPx = currentScreenWidthPx(wm)
-        val updatedGeometry = resolveCutoutGeometry(wm, screenWidthPx, density)
+        val updatedGeometry = resolveOverlayAnchor(wm, screenWidthPx, density, position, offsetYDp)
         val maxOverlayWidthPx = (OVERLAY_CONTAINER_WIDTH_DP * density).toInt()
         val targetWidthPx = minOf(maxOverlayWidthPx, screenWidthPx).coerceAtLeast(1)
 
         val changed = params.flags != targetFlags ||
+            params.gravity != targetGravity ||
             params.y != updatedGeometry.topOffsetPx ||
             params.x != updatedGeometry.horizontalOffsetPx ||
             params.width != targetWidthPx
 
         if (changed) {
             params.flags = targetFlags
+            params.gravity = targetGravity
             params.x = updatedGeometry.horizontalOffsetPx
             params.y = updatedGeometry.topOffsetPx
             params.width = targetWidthPx
-            _cutoutGeometry.value = updatedGeometry
+            _anchorGeometry.value = updatedGeometry
             runCatching { wm.updateViewLayout(view, params) }
                 .onFailure { err -> Log.w(TAG, "updateViewLayout failed: ${err.message}") }
         }
     }
 
     fun detach() {
-        interactivityObserverJob?.cancel()
-        interactivityObserverJob = null
+        layoutObserverJob?.cancel()
+        layoutObserverJob = null
+        visibilityObserverJob?.cancel()
+        visibilityObserverJob = null
         val view = composeView ?: run {
             _isOverlayAttached.value = false
             return
@@ -266,12 +296,14 @@ class DynamicAgentOverlayController @Inject constructor(
         }
     }
 
-    private fun resolveCutoutGeometry(
+    private fun resolveOverlayAnchor(
         wm: WindowManager,
         screenWidthPx: Int,
-        density: Float
+        density: Float,
+        position: PillAnchorPosition,
+        offsetYDp: Int
     ): CutoutAnchorGeometry {
-        var topCutoutRect: Rect? = null
+        var topCutoutSafeInsetPx = 0
         var statusBarHeightPx = 0
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -279,10 +311,7 @@ class DynamicAgentOverlayController @Inject constructor(
             statusBarHeightPx = windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top
             val cutout = windowInsets.displayCutout
             if (cutout != null) {
-                val rect = cutout.boundingRectTop
-                if (!rect.isEmpty && rect.width() > 0 && rect.height() > 0) {
-                    topCutoutRect = rect
-                }
+                topCutoutSafeInsetPx = cutout.safeInsetTop
             }
         }
         if (statusBarHeightPx <= 0) {
@@ -294,11 +323,13 @@ class DynamicAgentOverlayController @Inject constructor(
             }
         }
 
-        return computeCutoutAnchor(
+        return computeBelowStatusBarAnchor(
             screenWidthPx = screenWidthPx,
             statusBarHeightPx = statusBarHeightPx,
-            topCutoutRect = topCutoutRect,
-            density = density
+            topCutoutSafeInsetPx = topCutoutSafeInsetPx,
+            density = density,
+            anchorPosition = position,
+            offsetYDp = offsetYDp
         )
     }
 
@@ -334,8 +365,9 @@ class DynamicAgentOverlayController @Inject constructor(
 
     companion object {
         private const val TAG = "DynamicAgentOverlay"
-        private const val OVERLAY_CONTAINER_WIDTH_DP = 372f
+        private const val OVERLAY_CONTAINER_WIDTH_DP = 356f
         private const val DEFAULT_STATUS_BAR_DP = 32f
+        private const val EDGE_MARGIN_DP = 10f
 
         /**
          * Only interactive states (`AwaitingHitl`) intercept touch events. All passive states
@@ -344,10 +376,16 @@ class DynamicAgentOverlayController @Inject constructor(
         fun isInteractivePillState(state: AgentPillState): Boolean =
             state is AgentPillState.AwaitingHitl
 
+        fun gravityForPosition(position: PillAnchorPosition): Int = when (position) {
+            PillAnchorPosition.TOP_LEFT -> Gravity.TOP or Gravity.START
+            PillAnchorPosition.TOP_RIGHT -> Gravity.TOP or Gravity.END
+            PillAnchorPosition.TOP_CENTER -> Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        }
+
         /**
-         * Builds the `WindowManager.LayoutParams` flags for the Dynamic Island overlay.
+         * Builds the `WindowManager.LayoutParams` flags for the compact overlay.
          * - Always includes `FLAG_NOT_FOCUSABLE | FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS | FLAG_NOT_TOUCH_MODAL`
-         *   so the window can sit cleanly inside the top status bar / display cutout without stealing focus.
+         *   so `params.y` uses exact physical screen coordinates from y=0 without OEM double-offsetting.
          * - Adds `FLAG_NOT_TOUCHABLE` for passive states to completely eliminate horizontal touch-blocking.
          */
         fun computeOverlayWindowFlags(isInteractive: Boolean): Int {
@@ -359,61 +397,59 @@ class DynamicAgentOverlayController @Inject constructor(
         }
 
         /**
-         * Pure geometric anchor calculation aligning the OLED Dynamic Island around a centered
-         * front-camera punch-hole (`topCutoutRect`), or vertically centered inside the status bar
-         * when no centered punch-hole is present.
+         * Anchors the compact overlay cleanly BELOW the system status bar / display cutout
+         * (`max(statusBarHeightPx, topCutoutSafeInsetPx) + offsetYDp`) so `TYPE_APPLICATION_OVERLAY`
+         * never clips behind the status bar while staying compact and out of the way.
+         */
+        fun computeBelowStatusBarAnchor(
+            screenWidthPx: Int,
+            statusBarHeightPx: Int,
+            topCutoutSafeInsetPx: Int = 0,
+            density: Float,
+            anchorPosition: PillAnchorPosition = PillAnchorPosition.TOP_CENTER,
+            offsetYDp: Int = 4
+        ): CutoutAnchorGeometry {
+            val safeDensity = density.coerceAtLeast(1f)
+            val effectiveStatusBarPx = statusBarHeightPx.coerceAtLeast((DEFAULT_STATUS_BAR_DP * safeDensity).toInt())
+            val safeTopInsetPx = maxOf(effectiveStatusBarPx, topCutoutSafeInsetPx.coerceAtLeast(0))
+            val extraOffsetPx = (offsetYDp.coerceIn(0, 48) * safeDensity).toInt()
+            val topOffsetPx = safeTopInsetPx + extraOffsetPx
+            val edgeMarginPx = if (anchorPosition == PillAnchorPosition.TOP_CENTER) {
+                0
+            } else {
+                (EDGE_MARGIN_DP * safeDensity).toInt()
+            }
+
+            return CutoutAnchorGeometry(
+                topOffsetPx = topOffsetPx,
+                horizontalOffsetPx = edgeMarginPx,
+                cutoutWidthDp = 0f,
+                cutoutHeightDp = 0f,
+                idleCapsuleHeightDp = 22f,
+                hasCenterCutout = false,
+                anchorPosition = anchorPosition
+            )
+        }
+
+        /**
+         * Compatibility overload delegating to [computeBelowStatusBarAnchor].
          */
         fun computeCutoutAnchor(
             screenWidthPx: Int,
             statusBarHeightPx: Int,
             topCutoutRect: Rect?,
-            density: Float
+            density: Float,
+            anchorPosition: PillAnchorPosition = PillAnchorPosition.TOP_CENTER,
+            offsetYDp: Int = 4
         ): CutoutAnchorGeometry {
-            val safeDensity = density.coerceAtLeast(1f)
-            val safeScreenWidth = screenWidthPx.coerceAtLeast(1)
-
-            if (topCutoutRect != null && !topCutoutRect.isEmpty &&
-                topCutoutRect.width() > 0 && topCutoutRect.height() > 0
-            ) {
-                val centerDeltaPx = topCutoutRect.centerX() - (safeScreenWidth / 2)
-                val isRoughlyCentered = abs(centerDeltaPx) <= (safeScreenWidth * 0.14f) &&
-                    topCutoutRect.width() <= (safeScreenWidth * 0.45f)
-
-                if (isRoughlyCentered) {
-                    val cutoutWidthDp = (topCutoutRect.width() / safeDensity).coerceIn(18f, 120f)
-                    val cutoutHeightDp = (topCutoutRect.height() / safeDensity).coerceIn(20f, 36f)
-                    val idleCapsuleHeightDp = (cutoutHeightDp + 6f).coerceIn(28f, 38f)
-                    val idleHeightPx = (idleCapsuleHeightDp * safeDensity).toInt()
-                    val minTopPx = (2f * safeDensity).toInt()
-                    val alignedTopPx = (topCutoutRect.centerY() - (idleHeightPx / 2)).coerceAtLeast(minTopPx)
-                    val maxShiftPx = (10f * safeDensity).toInt()
-                    val clampedShiftPx = centerDeltaPx.coerceIn(-maxShiftPx, maxShiftPx)
-
-                    return CutoutAnchorGeometry(
-                        topOffsetPx = alignedTopPx,
-                        horizontalOffsetPx = clampedShiftPx,
-                        cutoutWidthDp = cutoutWidthDp,
-                        cutoutHeightDp = cutoutHeightDp,
-                        idleCapsuleHeightDp = idleCapsuleHeightDp,
-                        hasCenterCutout = true
-                    )
-                }
-            }
-
-            // Graceful fallback: center compact micro-capsule vertically inside the status bar
-            val fallbackCapsuleHeightDp = 24f
-            val fallbackCapsuleHeightPx = (fallbackCapsuleHeightDp * safeDensity).toInt()
-            val effectiveStatusBarPx = statusBarHeightPx.coerceAtLeast((DEFAULT_STATUS_BAR_DP * safeDensity).toInt())
-            val minTopPx = (4f * safeDensity).toInt()
-            val centeredTopPx = ((effectiveStatusBarPx - fallbackCapsuleHeightPx) / 2).coerceAtLeast(minTopPx)
-
-            return CutoutAnchorGeometry(
-                topOffsetPx = centeredTopPx,
-                horizontalOffsetPx = 0,
-                cutoutWidthDp = 0f,
-                cutoutHeightDp = 0f,
-                idleCapsuleHeightDp = fallbackCapsuleHeightDp,
-                hasCenterCutout = false
+            val cutoutBottom = topCutoutRect?.bottom?.coerceAtLeast(0) ?: 0
+            return computeBelowStatusBarAnchor(
+                screenWidthPx = screenWidthPx,
+                statusBarHeightPx = statusBarHeightPx,
+                topCutoutSafeInsetPx = cutoutBottom,
+                density = density,
+                anchorPosition = anchorPosition,
+                offsetYDp = offsetYDp
             )
         }
     }

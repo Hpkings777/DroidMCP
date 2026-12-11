@@ -38,7 +38,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -73,6 +72,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathMeasure
@@ -98,6 +98,7 @@ import androidx.compose.ui.unit.sp
 import com.droidmcp.agent.domain.AgentPillState
 import com.droidmcp.agent.domain.HitlDecision
 import com.droidmcp.agent.domain.HitlRequest
+import com.droidmcp.agent.domain.PillAnchorPosition
 import com.droidmcp.agent.domain.TunnelProviderType
 import com.droidmcp.agent.domain.TunnelState
 import com.example.ui.theme.JetBrainsMonoFamily
@@ -105,12 +106,14 @@ import com.example.ui.theme.LiquidGlassPalette
 import com.example.ui.theme.LocalLiquidGlass
 import kotlinx.coroutines.delay
 import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.pow
 import kotlin.math.sin
 
 /**
- * Physical top display cutout & status-bar anchor metrics supplied by [DynamicAgentOverlayController].
- * Enables the OLED Island to hug the device's front-camera punch-hole seamlessly when centered,
- * or float cleanly inside the status bar on devices without a centered cutout.
+ * Overlay anchor geometry supplied by [com.droidmcp.agent.service.DynamicAgentOverlayController].
+ * Positions the ultra-compact OLED pill cleanly below the status bar with optional horizontal
+ * alignment (Top-Center / Top-Left / Top-Right).
  */
 @Immutable
 data class CutoutAnchorGeometry(
@@ -118,15 +121,13 @@ data class CutoutAnchorGeometry(
     val horizontalOffsetPx: Int = 0,
     val cutoutWidthDp: Float = 0f,
     val cutoutHeightDp: Float = 0f,
-    val idleCapsuleHeightDp: Float = 26f,
-    val hasCenterCutout: Boolean = false
+    val idleCapsuleHeightDp: Float = 22f,
+    val hasCenterCutout: Boolean = false,
+    val anchorPosition: PillAnchorPosition = PillAnchorPosition.TOP_CENTER
 ) {
+    /** Ultra-compact circular micro-chip width in Idle (`22.dp` by default). */
     val idleCapsuleWidthDp: Float
-        get() = if (hasCenterCutout) {
-            (cutoutWidthDp + 34f).coerceIn(56f, 154f)
-        } else {
-            48f
-        }
+        get() = idleCapsuleHeightDp.coerceIn(18f, 24f)
 
     companion object {
         val Default = CutoutAnchorGeometry()
@@ -134,11 +135,8 @@ data class CutoutAnchorGeometry(
 }
 
 /**
- * Hardware-native OLED Island palette.
- *
- * Intentionally anchors the physical Island body to true `#000000` OLED black across both light
- * and dark system themes so it fuses visually with the device's front-camera glass lens while
- * preserving razor-sharp specular contrast over bright apps.
+ * Hardware-native OLED Island palette anchored to true `#000000` OLED black with luminous optical
+ * accents so the compact pill remains crisp over both dark and bright third-party apps.
  */
 @Immutable
 data class PillColors(
@@ -154,7 +152,9 @@ data class PillColors(
     val idleStandby: Color,
     val idleConnecting: Color,
     val idleOffline: Color,
-    val executingAccent: Color,
+    val executingCyan: Color,
+    val executingIndigo: Color,
+    val executingOrchid: Color,
     val doneAccent: Color,
     val hitlAccent: Color,
     val errorAccent: Color,
@@ -170,25 +170,27 @@ data class PillColors(
 )
 
 object PillTheme {
-    val CapsuleCornerDp = 24.dp
-    val ExpandedCornerDp = 30.dp
-    val MaxPillWidthDp = 348.dp
+    val CapsuleCornerDp = 16.dp
+    val ExpandedCornerDp = 24.dp
+    val MaxPillWidthDp = 336.dp
 
     fun resolve(@Suppress("UNUSED_PARAMETER") palette: LiquidGlassPalette): PillColors {
         return PillColors(
             islandSurface = Color(0xFF000000),
-            rimNeutral = Color(0xFFFFFFFF).copy(alpha = 0.11f),
-            topSpecular = Color(0xFFFFFFFF).copy(alpha = 0.08f),
+            rimNeutral = Color(0xFFFFFFFF).copy(alpha = 0.14f),
+            topSpecular = Color(0xFFFFFFFF).copy(alpha = 0.10f),
             primaryText = Color(0xFFF5F5F7),
             secondaryText = Color(0xFF9A9AA3),
-            codeBackground = Color(0xFF111215),
+            codeBackground = Color(0xFF101114),
             codeBorder = Color(0xFFFFFFFF).copy(alpha = 0.09f),
             codeText = Color(0xFFC4C5CE),
             idleOnline = Color(0xFF10B981),
-            idleStandby = Color(0xFF6B7280),
+            idleStandby = Color(0xFF71717A),
             idleConnecting = Color(0xFFF59E0B),
             idleOffline = Color(0xFFFF3B30),
-            executingAccent = Color(0xFFF5F5F7),
+            executingCyan = Color(0xFF5AC8FA),
+            executingIndigo = Color(0xFF7B74FF),
+            executingOrchid = Color(0xFFE668FF),
             doneAccent = Color(0xFF10B981),
             hitlAccent = Color(0xFFF59E0B),
             errorAccent = Color(0xFFFF3B30),
@@ -210,7 +212,7 @@ object PillTheme {
                 context.contentResolver,
                 Settings.Global.ANIMATOR_DURATION_SCALE,
                 1f
-            ) == 0f
+            ) <= 0.05f
         }.getOrDefault(false)
     }
 }
@@ -224,16 +226,17 @@ private fun AgentPillState.expansionRank(): Int = when (this) {
 }
 
 /**
- * Hardware-native, Dynamic Island-inspired Agent Pill rendered identically in both the system
- * overlay ([com.droidmcp.agent.service.DynamicAgentOverlayController]) and the in-app fallback.
+ * Ultra-compact, hardware-native OLED Agent Pill rendered identically in both the system overlay
+ * ([com.droidmcp.agent.service.DynamicAgentOverlayController]) and the in-app fallback.
  *
- * Craft & Zero-Jank guarantees:
- * - True `#000000` OLED shell with draw-phase-only specular rim & status glow (zero per-frame
- *   `Brush` allocations or layout invalidations).
- * - Asymmetric Apple-style spring physics: fluid, slightly bouncy bloom on expand; crisp, tight
- *   settle on collapse; staggered content reveal so text never squishes or wraps mid-morph.
- * - Camera-hugging minimal idle micro-capsule that stays visually quiet until needed.
- * - Custom tactile pill buttons for HITL approvals with spring press-scale (`0.96f`) & haptics.
+ * Footprint & Motion Craft:
+ * - `Idle`: Tiny `22.dp` circular OLED micro-chip with a jewel-like breathing status orb.
+ * - `Executing`: Slim `28.dp` single-line capsule with a living organic orbital/waveform indicator
+ *   and zero-jitter tabular elapsed timer.
+ * - `Done`: Slim `28.dp` single-line capsule with a self-drawing `PathMeasure` checkmark and
+ *   expanding emerald halo pulse.
+ * - `Error`: Slim `30.dp` crimson-accented capsule with a damped micro-shake (`translationX`).
+ * - `AwaitingHitl`: Tight, high-clarity OLED approval card with tactile `0.95f` spring buttons.
  */
 @Composable
 fun AgentPill(
@@ -265,7 +268,7 @@ fun AgentPill(
             tunnelState is TunnelState.Connecting -> colors.idleConnecting
             else -> colors.idleStandby
         }
-        is AgentPillState.Executing -> colors.executingAccent
+        is AgentPillState.Executing -> colors.executingCyan
         is AgentPillState.Done -> colors.doneAccent
         is AgentPillState.AwaitingHitl -> colors.hitlAccent
         is AgentPillState.Error -> colors.errorAccent
@@ -278,35 +281,57 @@ fun AgentPill(
     )
 
     val isActiveHitl = state is AgentPillState.AwaitingHitl && !hitlAnswered
+    val isExecutingState = state is AgentPillState.Executing
     val isDoneState = state is AgentPillState.Done
     val isErrorState = state is AgentPillState.Error
     val isIdleState = state is AgentPillState.Idle
 
-    val targetCornerDp = if (state is AgentPillState.AwaitingHitl) {
-        PillTheme.ExpandedCornerDp
-    } else {
-        PillTheme.CapsuleCornerDp
+    // Crisp damped micro-shake on Error arrival (translationX only, zero layout shift)
+    val errorShakeProgress = remember { Animatable(1f) }
+    LaunchedEffect(state, reducedMotion) {
+        if (state is AgentPillState.Error && !reducedMotion) {
+            errorShakeProgress.snapTo(0f)
+            errorShakeProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 380, easing = LinearEasing)
+            )
+        } else {
+            errorShakeProgress.snapTo(1f)
+        }
+    }
+
+    val targetCornerDp = when (state) {
+        is AgentPillState.AwaitingHitl -> PillTheme.ExpandedCornerDp
+        AgentPillState.Idle -> 12.dp
+        else -> PillTheme.CapsuleCornerDp
     }
     val cornerRadiusState: State<Dp> = animateDpAsState(
         targetValue = targetCornerDp,
-        animationSpec = if (reducedMotion) snap() else spring(dampingRatio = 0.82f, stiffness = 420f),
+        animationSpec = if (reducedMotion) snap() else spring(dampingRatio = 0.82f, stiffness = 460f),
         label = "islandCornerRadius"
     )
 
-    val attentionGlowActive = isActiveHitl && isVisible && !reducedMotion
+    val attentionGlowActive = (isActiveHitl || isExecutingState) && isVisible && !reducedMotion
     val attentionPulseState: State<Float> = if (attentionGlowActive) {
-        val transition = rememberInfiniteTransition(label = "hitlAttentionRim")
+        val transition = rememberInfiniteTransition(label = "pillRimPulse")
         transition.animateFloat(
-            initialValue = 0.36f,
-            targetValue = 0.78f,
+            initialValue = if (isActiveHitl) 0.36f else 0.24f,
+            targetValue = if (isActiveHitl) 0.78f else 0.56f,
             animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 1_100, easing = FastOutSlowInEasing),
+                animation = tween(
+                    durationMillis = if (isActiveHitl) 1_100 else 1_300,
+                    easing = FastOutSlowInEasing
+                ),
                 repeatMode = RepeatMode.Reverse
             ),
-            label = "hitlRimAlpha"
+            label = "pillRimAlpha"
         )
     } else {
-        val staticAlpha = if (isActiveHitl) 0.65f else 0f
+        val staticAlpha = when {
+            isActiveHitl -> 0.65f
+            isExecutingState -> 0.40f
+            else -> 0f
+        }
         remember(staticAlpha) { mutableFloatStateOf(staticAlpha) }
     }
 
@@ -314,41 +339,47 @@ fun AgentPill(
         if (reducedMotion) {
             snap<IntSize>()
         } else {
-            spring<IntSize>(
-                dampingRatio = 0.72f,
-                stiffness = 380f
-            )
+            spring<IntSize>(dampingRatio = 0.74f, stiffness = 420f)
         }
     }
     val collapseSpring = remember(reducedMotion) {
         if (reducedMotion) {
             snap<IntSize>()
         } else {
-            spring<IntSize>(
-                dampingRatio = 0.88f,
-                stiffness = 520f
-            )
+            spring<IntSize>(dampingRatio = 0.88f, stiffness = 560f)
         }
     }
 
-    // Outer top-center container with clip = false so ambient elevation shadow breathes smoothly
+    val contentAlign = when (cutoutGeometry.anchorPosition) {
+        PillAnchorPosition.TOP_LEFT -> Alignment.TopStart
+        PillAnchorPosition.TOP_RIGHT -> Alignment.TopEnd
+        PillAnchorPosition.TOP_CENTER -> Alignment.TopCenter
+    }
+
     Box(
         modifier = modifier
-            .widthIn(max = PillTheme.MaxPillWidthDp + 24.dp)
+            .widthIn(max = PillTheme.MaxPillWidthDp + 20.dp)
             .graphicsLayer { clip = false }
-            .padding(start = 10.dp, end = 10.dp, top = 0.dp, bottom = 8.dp)
+            .padding(start = 8.dp, end = 8.dp, top = 0.dp, bottom = 6.dp)
             .testTag("agent_pill_root"),
-        contentAlignment = Alignment.TopCenter
+        contentAlignment = contentAlign
     ) {
         Box(
             modifier = Modifier
                 .widthIn(max = PillTheme.MaxPillWidthDp)
                 .graphicsLayer {
                     val cr = cornerRadiusState.value
+                    val shakeT = errorShakeProgress.value
+                    translationX = if (shakeT < 1f) {
+                        val damp = (1f - shakeT).pow(1.6f)
+                        (sin(shakeT * 5f * PI).toFloat() * damp) * 5.dp.toPx()
+                    } else {
+                        0f
+                    }
                     shadowElevation = when {
-                        isActiveHitl -> 18.dp.toPx()
+                        isActiveHitl -> 16.dp.toPx()
                         isIdleState -> 4.dp.toPx()
-                        else -> 12.dp.toPx()
+                        else -> 10.dp.toPx()
                     }
                     shape = RoundedCornerShape(cr)
                     clip = true
@@ -356,7 +387,7 @@ fun AgentPill(
                     spotShadowColor = Color.Black.copy(alpha = 0.56f)
                 }
                 .drawBehind {
-                    // Draw-phase-only OLED shell + razor-thin specular rim (zero per-frame Brush allocs)
+                    // Draw-phase-only OLED shell + luminous rim (zero per-frame Brush allocs)
                     val cornerPx = cornerRadiusState.value.toPx().coerceAtMost(size.minDimension / 2f)
                     val cr = CornerRadius(cornerPx, cornerPx)
                     drawRoundRect(
@@ -366,16 +397,17 @@ fun AgentPill(
 
                     val strokeDp = when {
                         isActiveHitl -> 1.15.dp
-                        isDoneState || isErrorState -> 1.0.dp
+                        isDoneState || isErrorState || isExecutingState -> 0.95.dp
                         else -> 0.75.dp
                     }
                     val strokePx = strokeDp.toPx()
                     val inset = strokePx / 2f
                     val rimColor = when {
                         isActiveHitl -> accentColorState.value.copy(alpha = attentionPulseState.value)
-                        isDoneState -> colors.doneAccent.copy(alpha = 0.52f)
-                        isErrorState -> colors.errorAccent.copy(alpha = 0.65f)
-                        isIdleState -> colors.rimNeutral.copy(alpha = 0.08f)
+                        isExecutingState -> colors.executingCyan.copy(alpha = attentionPulseState.value)
+                        isDoneState -> colors.doneAccent.copy(alpha = 0.58f)
+                        isErrorState -> colors.errorAccent.copy(alpha = 0.72f)
+                        isIdleState -> colors.rimNeutral.copy(alpha = 0.14f)
                         else -> colors.rimNeutral
                     }
                     drawRoundRect(
@@ -403,17 +435,16 @@ fun AgentPill(
                     val contentTransition = if (reducedMotion) {
                         EnterTransition.None togetherWith ExitTransition.None
                     } else {
-                        // Staggered choreography: let container morph start first, then reveal inner content cleanly
-                        val enterDelay = if (isExpanding) 65 else 35
-                        (fadeIn(animationSpec = tween(durationMillis = 165, delayMillis = enterDelay)) +
+                        val enterDelay = if (isExpanding) 55 else 30
+                        (fadeIn(animationSpec = tween(durationMillis = 155, delayMillis = enterDelay)) +
                             scaleIn(
-                                initialScale = if (isExpanding) 0.94f else 0.97f,
+                                initialScale = if (isExpanding) 0.93f else 0.97f,
                                 animationSpec = tween(
-                                    durationMillis = 190,
+                                    durationMillis = 180,
                                     delayMillis = enterDelay,
                                     easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
                                 )
-                            )) togetherWith fadeOut(animationSpec = tween(durationMillis = 85))
+                            )) togetherWith fadeOut(animationSpec = tween(durationMillis = 80))
                     }
                     contentTransition.using(
                         SizeTransform(clip = false) { _, _ ->
@@ -421,13 +452,12 @@ fun AgentPill(
                         }
                     )
                 },
-                contentAlignment = Alignment.TopCenter,
+                contentAlignment = contentAlign,
                 label = "dynamicIslandContent"
             ) { pill ->
                 when (pill) {
                     AgentPillState.Idle -> {
-                        IdleCameraDotContent(
-                            colors = colors,
+                        IdleMicroOrbContent(
                             accentColorState = accentColorState,
                             tunnelState = tunnelState,
                             isTunnelOffline = isTunnelOfflineMicroState,
@@ -437,17 +467,16 @@ fun AgentPill(
                     }
 
                     is AgentPillState.Executing -> {
-                        ExecutingSplitIslandContent(
+                        ExecutingCompactCapsuleContent(
                             pill = pill,
                             colors = colors,
-                            accentColorState = accentColorState,
                             animate = isVisible && !reducedMotion,
                             reducedMotion = reducedMotion
                         )
                     }
 
                     is AgentPillState.Done -> {
-                        DonePulseIslandContent(
+                        DonePulseCompactCapsuleContent(
                             pill = pill,
                             colors = colors,
                             reducedMotion = reducedMotion
@@ -455,7 +484,7 @@ fun AgentPill(
                     }
 
                     is AgentPillState.AwaitingHitl -> {
-                        AwaitingHitlIslandContent(
+                        AwaitingHitlCompactCardContent(
                             request = pill.request,
                             colors = colors,
                             accentColor = targetAccent,
@@ -468,7 +497,7 @@ fun AgentPill(
                     }
 
                     is AgentPillState.Error -> {
-                        ErrorIslandContent(
+                        ErrorCompactCapsuleContent(
                             pill = pill,
                             colors = colors
                         )
@@ -480,15 +509,10 @@ fun AgentPill(
 }
 
 /**
- * Minimal, hardware-native Camera-Hugging Idle Micro-Capsule.
- *
- * Replaces the bulky `"DroidMCP Live"` Material badge with a whisper-quiet OLED black halo that
- * hugs the front-camera cutout and carries a single luminous status dot (emerald when live,
- * amber when connecting, crimson when tunnel offline, muted slate on local standby).
+ * Ultra-compact `22.dp` OLED idle micro-chip carrying a single breathing jewel status orb.
  */
 @Composable
-private fun IdleCameraDotContent(
-    colors: PillColors,
+private fun IdleMicroOrbContent(
     accentColorState: State<Color>,
     tunnelState: TunnelState,
     isTunnelOffline: Boolean,
@@ -501,7 +525,7 @@ private fun IdleCameraDotContent(
             initialValue = 0.55f,
             targetValue = 1.0f,
             animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 2_600, easing = FastOutSlowInEasing),
+                animation = tween(durationMillis = 2_400, easing = FastOutSlowInEasing),
                 repeatMode = RepeatMode.Reverse
             ),
             label = "idleDotBreath"
@@ -517,145 +541,160 @@ private fun IdleCameraDotContent(
         else -> "DroidMCP Standby"
     }
 
-    val capsuleWidth = cutoutGeometry.idleCapsuleWidthDp.dp
-    val capsuleHeight = cutoutGeometry.idleCapsuleHeightDp.coerceIn(22f, 36f).dp
+    val chipSize = cutoutGeometry.idleCapsuleHeightDp.coerceIn(18f, 24f).dp
 
     Box(
         modifier = Modifier
-            .width(capsuleWidth)
-            .height(capsuleHeight)
+            .size(chipSize)
             .semantics(mergeDescendants = true) {
                 contentDescription = a11yStatus
             }
             .testTag("agent_pill_idle"),
-        contentAlignment = if (cutoutGeometry.hasCenterCutout) Alignment.CenterEnd else Alignment.Center
+        contentAlignment = Alignment.Center
     ) {
-        Canvas(
-            modifier = Modifier
-                .padding(end = if (cutoutGeometry.hasCenterCutout) 8.dp else 0.dp)
-                .size(16.dp)
-        ) {
+        Canvas(modifier = Modifier.size(16.dp)) {
             val accent = accentColorState.value
             val pulse = breathState.value
             val center = Offset(size.width / 2f, size.height / 2f)
 
-            // Soft ambient halo glow (draw-phase alpha only)
+            // Layer 1: Wide soft ambient bloom
             drawCircle(
-                color = accent.copy(alpha = 0.22f * pulse),
-                radius = (5.4.dp.toPx()) * (0.90f + 0.14f * pulse),
+                color = accent.copy(alpha = 0.24f * pulse),
+                radius = 5.6.dp.toPx() * (0.90f + 0.14f * pulse),
                 center = center
             )
-            // Crisp jewel-like core status dot
+            // Layer 2: Crisp jewel-like chromatic core
             drawCircle(
-                color = accent.copy(alpha = 0.78f + 0.22f * pulse),
-                radius = 2.6.dp.toPx(),
+                color = accent.copy(alpha = 0.80f + 0.20f * pulse),
+                radius = 2.8.dp.toPx(),
                 center = center
             )
-            // Subtle specular highlight pixel inside the dot
+            // Layer 3: Optical specular catchlight
             drawCircle(
-                color = Color.White.copy(alpha = 0.35f * pulse),
-                radius = 0.9.dp.toPx(),
-                center = Offset(center.x - 0.6.dp.toPx(), center.y - 0.6.dp.toPx())
+                color = Color.White.copy(alpha = 0.50f * pulse),
+                radius = 1.0.dp.toPx(),
+                center = Offset(center.x - 0.65.dp.toPx(), center.y - 0.65.dp.toPx()),
+                blendMode = BlendMode.Screen
             )
         }
     }
 }
 
 /**
- * Split-Island Executing Capsule: smoothly blooms horizontally from the camera cutout with a
- * custom hardware 3-bar pulse waveform on the left, clean mono tool identifier in the center,
- * and a zero-jitter tabular elapsed timer on the right.
+ * Ultra-slim `28.dp` single-line Executing capsule featuring a living organic orbital/waveform
+ * indicator, mono tool name, and zero-jitter tabular elapsed timer.
  */
 @Composable
-private fun ExecutingSplitIslandContent(
+private fun ExecutingCompactCapsuleContent(
     pill: AgentPillState.Executing,
     colors: PillColors,
-    accentColorState: State<Color>,
     animate: Boolean,
     reducedMotion: Boolean
 ) {
     val phaseState: State<Float> = if (animate) {
-        val transition = rememberInfiniteTransition(label = "execWavePhase")
+        val transition = rememberInfiniteTransition(label = "execOrbitalPhase")
         transition.animateFloat(
             initialValue = 0f,
             targetValue = (2.0 * PI).toFloat(),
             animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 1_150, easing = LinearEasing),
+                animation = tween(durationMillis = 1_250, easing = LinearEasing),
                 repeatMode = RepeatMode.Restart
             ),
-            label = "waveAngle"
+            label = "orbitalAngle"
         )
     } else {
-        remember { mutableFloatStateOf(1.2f) }
+        remember { mutableFloatStateOf(1.1f) }
     }
 
     val compactArg = remember(pill.argsOneLiner) {
-        pill.argsOneLiner.trim().take(28)
+        pill.argsOneLiner.trim().take(20)
     }
 
     Row(
         modifier = Modifier
-            .widthIn(min = 232.dp, max = 328.dp)
-            .heightIn(min = 38.dp)
-            .padding(horizontal = 14.dp, vertical = 8.dp)
+            .widthIn(min = 164.dp, max = 296.dp)
+            .height(28.dp)
+            .padding(horizontal = 10.dp)
             .testTag("agent_pill_executing"),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Left wing: custom hardware 3-bar signal equalizer (draw-phase only, zero allocations)
-        Canvas(modifier = Modifier.size(width = 16.dp, height = 14.dp)) {
+        // Living organic orbital + harmonic waveform indicator (layered light, zero allocs)
+        Canvas(modifier = Modifier.size(16.dp)) {
             val phase = phaseState.value
-            val barWidth = 2.4.dp.toPx()
-            val gap = 3.2.dp.toPx()
-            val totalW = barWidth * 3f + gap * 2f
-            val startX = (size.width - totalW) / 2f
-            val maxH = size.height
-            val minH = maxH * 0.28f
-            val accent = accentColorState.value
+            val cx = size.width / 2f
+            val cy = size.height / 2f
+            val orbitR = size.minDimension * 0.30f
 
-            for (i in 0 until 3) {
-                val wave = ((sin(phase + i * 1.35f) + 1f) * 0.5f)
-                val barH = minH + (maxH - minH) * wave
-                val left = startX + i * (barWidth + gap)
-                val top = (maxH - barH) / 2f
-                drawRoundRect(
-                    color = accent.copy(alpha = 0.65f + 0.35f * wave),
-                    topLeft = Offset(left, top),
-                    size = Size(barWidth, barH),
-                    cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f)
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.width(10.dp))
-
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = pill.toolName,
-                style = MaterialTheme.typography.labelMedium.copy(
-                    fontFamily = JetBrainsMonoFamily,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 12.5.sp,
-                    letterSpacing = (-0.2).sp
-                ),
-                color = colors.primaryText,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+            // Ambient bloom core
+            drawCircle(
+                color = colors.executingIndigo.copy(alpha = 0.22f),
+                radius = size.minDimension * 0.48f,
+                center = Offset(cx, cy)
             )
-            if (compactArg.isNotBlank()) {
-                Text(
-                    text = compactArg,
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontFamily = JetBrainsMonoFamily,
-                        fontSize = 10.sp
-                    ),
-                    color = colors.secondaryText,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+
+            // 3 orbiting harmonic luminous nodes (cyan -> indigo -> orchid)
+            for (i in 0 until 3) {
+                val angle = phase + i * (2.0 * PI / 3.0).toFloat()
+                val breathe = 0.82f + 0.18f * sin(phase * 2f + i * 1.1f)
+                val nx = cx + cos(angle) * orbitR * breathe
+                val ny = cy + sin(angle) * orbitR * breathe
+                val nodeColor = when (i) {
+                    0 -> colors.executingCyan
+                    1 -> colors.executingIndigo
+                    else -> colors.executingOrchid
+                }
+                val dotR = (1.6f + 0.55f * ((sin(phase + i * 2.1f) + 1f) * 0.5f)).dp.toPx()
+                drawCircle(
+                    color = nodeColor.copy(alpha = 0.34f),
+                    radius = dotR * 2.1f,
+                    center = Offset(nx, ny)
+                )
+                drawCircle(
+                    color = nodeColor.copy(alpha = 0.94f),
+                    radius = dotR,
+                    center = Offset(nx, ny)
+                )
+                drawCircle(
+                    color = Color.White.copy(alpha = 0.72f),
+                    radius = dotR * 0.42f,
+                    center = Offset(nx, ny),
+                    blendMode = BlendMode.Screen
                 )
             }
         }
 
-        Spacer(modifier = Modifier.width(10.dp))
+        Spacer(modifier = Modifier.width(7.dp))
+
+        Text(
+            text = pill.toolName,
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontFamily = JetBrainsMonoFamily,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 11.5.sp,
+                letterSpacing = (-0.2).sp
+            ),
+            color = colors.primaryText,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false)
+        )
+
+        if (compactArg.isNotBlank()) {
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = compactArg,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 10.sp
+                ),
+                color = colors.secondaryText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 92.dp)
+            )
+        }
+
+        Spacer(modifier = Modifier.width(8.dp))
 
         ExecutingElapsedTicker(
             startedAtMs = pill.startedAtMs,
@@ -698,25 +737,25 @@ private fun ExecutingElapsedTicker(
         style = MaterialTheme.typography.labelSmall.copy(
             fontFamily = JetBrainsMonoFamily,
             fontWeight = FontWeight.Medium,
-            fontSize = 11.sp,
+            fontSize = 10.5.sp,
             fontFeatureSettings = "tnum"
         ),
         color = if (visible) activeColor else textColor,
         textAlign = TextAlign.End,
         maxLines = 1,
         modifier = Modifier
-            .widthIn(min = 38.dp)
+            .widthIn(min = 34.dp)
             .graphicsLayer { alpha = tickerAlphaState.value }
             .testTag("agent_pill_elapsed_ticker")
     )
 }
 
 /**
- * Brief (~720ms) completion confirmation capsule with an animated stroke-drawn emerald checkmark
- * before gracefully retracting back into the camera-hugging idle dot.
+ * Slim `28.dp` completion capsule with a self-drawing `PathMeasure` vector checkmark and an
+ * expanding soft emerald halo pulse before gracefully retracting to the idle micro-orb.
  */
 @Composable
-private fun DonePulseIslandContent(
+private fun DonePulseCompactCapsuleContent(
     pill: AgentPillState.Done,
     colors: PillColors,
     reducedMotion: Boolean
@@ -724,14 +763,25 @@ private fun DonePulseIslandContent(
     val checkProgress = remember(pill.timestampMs) {
         Animatable(if (reducedMotion) 1f else 0f)
     }
+    val haloProgress = remember(pill.timestampMs) {
+        Animatable(if (reducedMotion) 1f else 0f)
+    }
     LaunchedEffect(pill.timestampMs, reducedMotion) {
         if (!reducedMotion) {
+            checkProgress.snapTo(0f)
+            haloProgress.snapTo(0f)
+            // Drive check draw + emerald halo pulse in crisp staggered harmony
             checkProgress.animateTo(
                 targetValue = 1f,
-                animationSpec = tween(durationMillis = 260, easing = CubicBezierEasing(0.16f, 1f, 0.3f, 1f))
+                animationSpec = tween(durationMillis = 320, easing = CubicBezierEasing(0.16f, 1f, 0.3f, 1f))
+            )
+            haloProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 380, easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f))
             )
         } else {
             checkProgress.snapTo(1f)
+            haloProgress.snapTo(1f)
         }
     }
 
@@ -749,23 +799,46 @@ private fun DonePulseIslandContent(
 
     Row(
         modifier = Modifier
-            .widthIn(min = 168.dp, max = 264.dp)
-            .heightIn(min = 36.dp)
-            .padding(horizontal = 13.dp, vertical = 7.dp)
+            .widthIn(min = 140.dp, max = 248.dp)
+            .height(28.dp)
+            .padding(horizontal = 10.dp)
             .testTag("agent_pill_done"),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Canvas(modifier = Modifier.size(20.dp)) {
+        Canvas(modifier = Modifier.size(18.dp)) {
             val progress = checkProgress.value
-            val radius = size.minDimension / 2f
+            val halo = haloProgress.value
+            val center = Offset(size.width / 2f, size.height / 2f)
+            val baseRadius = size.minDimension * 0.44f
+
+            // Expanding soft emerald halo pulse
+            if (halo < 1f) {
+                val pulseFade = (1f - halo).pow(1.6f)
+                drawCircle(
+                    color = colors.doneAccent.copy(alpha = 0.28f * pulseFade),
+                    radius = baseRadius * (1.0f + 0.55f * halo),
+                    center = center
+                )
+                drawCircle(
+                    color = colors.doneAccent.copy(alpha = 0.65f * pulseFade),
+                    radius = baseRadius * (1.0f + 0.42f * halo),
+                    center = center,
+                    style = Stroke(width = 1.2.dp.toPx())
+                )
+            }
+
+            // Soft inner emerald disc
             drawCircle(
                 color = colors.doneAccent.copy(alpha = 0.18f),
-                radius = radius
+                radius = baseRadius,
+                center = center
             )
+
+            // Self-drawing vector checkmark via reusable PathMeasure
             checkPath.reset()
-            checkPath.moveTo(size.width * 0.27f, size.height * 0.52f)
-            checkPath.lineTo(size.width * 0.44f, size.height * 0.68f)
-            checkPath.lineTo(size.width * 0.74f, size.height * 0.34f)
+            checkPath.moveTo(size.width * 0.26f, size.height * 0.52f)
+            checkPath.lineTo(size.width * 0.43f, size.height * 0.69f)
+            checkPath.lineTo(size.width * 0.75f, size.height * 0.33f)
 
             segmentPath.reset()
             pathMeasure.setPath(checkPath, forceClosed = false)
@@ -774,21 +847,32 @@ private fun DonePulseIslandContent(
                 path = segmentPath,
                 color = colors.doneAccent,
                 style = Stroke(
-                    width = 2.dp.toPx(),
+                    width = 2.0.dp.toPx(),
                     cap = StrokeCap.Round,
                     join = StrokeJoin.Round
                 )
             )
+            // Specular highlight pass along the checkmark core
+            drawPath(
+                path = segmentPath,
+                color = Color.White.copy(alpha = 0.48f * progress),
+                style = Stroke(
+                    width = 0.85.dp.toPx(),
+                    cap = StrokeCap.Round,
+                    join = StrokeJoin.Round
+                ),
+                blendMode = BlendMode.Screen
+            )
         }
 
-        Spacer(modifier = Modifier.width(9.dp))
+        Spacer(modifier = Modifier.width(7.dp))
 
         Text(
             text = pill.toolName,
             style = MaterialTheme.typography.labelMedium.copy(
                 fontFamily = JetBrainsMonoFamily,
                 fontWeight = FontWeight.SemiBold,
-                fontSize = 12.sp
+                fontSize = 11.5.sp
             ),
             color = colors.primaryText,
             maxLines = 1,
@@ -796,14 +880,14 @@ private fun DonePulseIslandContent(
             modifier = Modifier.weight(1f, fill = false)
         )
 
-        Spacer(modifier = Modifier.width(8.dp))
+        Spacer(modifier = Modifier.width(7.dp))
 
         Text(
             text = durationLabel,
             style = MaterialTheme.typography.labelSmall.copy(
                 fontFamily = JetBrainsMonoFamily,
                 fontWeight = FontWeight.Medium,
-                fontSize = 10.5.sp,
+                fontSize = 10.sp,
                 fontFeatureSettings = "tnum"
             ),
             color = colors.doneAccent,
@@ -813,12 +897,11 @@ private fun DonePulseIslandContent(
 }
 
 /**
- * Interactive Awaiting-HITL Dynamic Island card: expands downward from the cutout with refined
- * optical spacing, tabular countdown ring, inset monospace args preview, and custom tactile
- * pill action buttons with spring press-scale & haptics.
+ * Tight, clean interactive Awaiting-HITL OLED approval card with tabular countdown ring,
+ * concise summary/args, and tactile `0.95f` spring-scale action buttons.
  */
 @Composable
-private fun AwaitingHitlIslandContent(
+private fun AwaitingHitlCompactCardContent(
     request: HitlRequest,
     colors: PillColors,
     accentColor: Color,
@@ -828,49 +911,47 @@ private fun AwaitingHitlIslandContent(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 14.dp)
+            .padding(horizontal = 14.dp, vertical = 12.dp)
             .testTag("agent_pill_hitl")
     ) {
-        // Header row: emblem + tracked micro-kicker / mono tool name + countdown ring
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
                 modifier = Modifier
-                    .size(30.dp)
+                    .size(28.dp)
                     .clip(CircleShape)
                     .background(accentColor.copy(alpha = 0.14f))
-                    .border(0.75.dp, accentColor.copy(alpha = 0.32f), CircleShape),
+                    .border(0.75.dp, accentColor.copy(alpha = 0.34f), CircleShape),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = Icons.Default.Shield,
                     contentDescription = "Approval Required",
                     tint = accentColor,
-                    modifier = Modifier.size(15.dp)
+                    modifier = Modifier.size(14.dp)
                 )
             }
-            Spacer(modifier = Modifier.width(10.dp))
+            Spacer(modifier = Modifier.width(9.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "APPROVAL REQUIRED",
                     style = MaterialTheme.typography.labelSmall.copy(
                         fontFamily = JetBrainsMonoFamily,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 9.5.sp,
-                        letterSpacing = 1.1.sp
+                        fontSize = 9.sp,
+                        letterSpacing = 1.0.sp
                     ),
                     color = accentColor,
                     maxLines = 1
                 )
-                Spacer(modifier = Modifier.height(1.dp))
                 Text(
                     text = request.toolName,
                     style = MaterialTheme.typography.titleSmall.copy(
                         fontFamily = JetBrainsMonoFamily,
                         fontWeight = FontWeight.SemiBold,
-                        fontSize = 14.sp,
+                        fontSize = 13.5.sp,
                         letterSpacing = (-0.2).sp
                     ),
                     color = colors.primaryText,
@@ -878,7 +959,7 @@ private fun AwaitingHitlIslandContent(
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            Spacer(modifier = Modifier.width(10.dp))
+            Spacer(modifier = Modifier.width(8.dp))
             HitlCountdownRing(
                 requestId = request.requestId,
                 timeoutSec = request.timeoutSec,
@@ -888,14 +969,14 @@ private fun AwaitingHitlIslandContent(
             )
         }
 
-        Spacer(modifier = Modifier.height(11.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
         Text(
             text = request.summary,
             style = MaterialTheme.typography.bodyMedium.copy(
                 fontWeight = FontWeight.Normal,
-                fontSize = 13.5.sp,
-                lineHeight = 18.sp
+                fontSize = 13.sp,
+                lineHeight = 17.sp
             ),
             color = colors.primaryText.copy(alpha = 0.92f),
             maxLines = 2,
@@ -903,32 +984,31 @@ private fun AwaitingHitlIslandContent(
         )
 
         if (request.argsPreview.isNotBlank() && request.argsPreview != "{}") {
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(7.dp))
             Text(
                 text = request.argsPreview,
                 style = MaterialTheme.typography.labelSmall.copy(
                     fontFamily = JetBrainsMonoFamily,
-                    fontSize = 11.sp,
-                    lineHeight = 15.sp
+                    fontSize = 10.5.sp,
+                    lineHeight = 14.sp
                 ),
                 color = colors.codeText,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(RoundedCornerShape(10.dp))
                     .background(colors.codeBackground)
-                    .border(0.75.dp, colors.codeBorder, RoundedCornerShape(12.dp))
-                    .padding(horizontal = 10.dp, vertical = 7.dp)
+                    .border(0.75.dp, colors.codeBorder, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 9.dp, vertical = 6.dp)
             )
         }
 
-        Spacer(modifier = Modifier.height(14.dp))
+        Spacer(modifier = Modifier.height(11.dp))
 
-        // Custom tactile pill action row (clear visual hierarchy, zero chunky Material button slabs)
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
         ) {
             IslandActionPillButton(
                 label = "Deny",
@@ -977,7 +1057,7 @@ private fun AwaitingHitlIslandContent(
 }
 
 /**
- * Custom hardware-native pill button with spring press-scale (`~0.96f`), subtle haptics, ripple
+ * Custom hardware-native pill button with spring press-scale (`0.95f`), subtle haptics, ripple
  * feedback, and guaranteed 48dp minimum interactive height.
  */
 @Composable
@@ -997,11 +1077,11 @@ private fun IslandActionPillButton(
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val scaleState: State<Float> = animateFloatAsState(
-        targetValue = if (isPressed && !reducedMotion) 0.96f else 1f,
-        animationSpec = if (reducedMotion) snap() else spring(dampingRatio = 0.62f, stiffness = 700f),
+        targetValue = if (isPressed && !reducedMotion) 0.95f else 1f,
+        animationSpec = if (reducedMotion) snap() else spring(dampingRatio = 0.60f, stiffness = 720f),
         label = "islandBtnPressScale"
     )
-    val pillShape = remember { RoundedCornerShape(24.dp) }
+    val pillShape = remember { RoundedCornerShape(22.dp) }
 
     Box(
         modifier = modifier
@@ -1031,7 +1111,7 @@ private fun IslandActionPillButton(
                     onClick()
                 }
             )
-            .padding(horizontal = 10.dp),
+            .padding(horizontal = 8.dp),
         contentAlignment = Alignment.Center
     ) {
         Row(
@@ -1042,14 +1122,14 @@ private fun IslandActionPillButton(
                 imageVector = icon,
                 contentDescription = null,
                 tint = contentColor,
-                modifier = Modifier.size(14.dp)
+                modifier = Modifier.size(13.5.dp)
             )
             Spacer(modifier = Modifier.width(4.dp))
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMedium.copy(
                     fontWeight = FontWeight.SemiBold,
-                    fontSize = 12.sp,
+                    fontSize = 11.5.sp,
                     letterSpacing = (-0.1).sp
                 ),
                 color = contentColor,
@@ -1090,12 +1170,12 @@ private fun HitlCountdownRing(
 
     Box(
         modifier = Modifier
-            .size(36.dp)
+            .size(32.dp)
             .testTag("hitl_countdown_ring"),
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val strokePx = 2.5.dp.toPx()
+            val strokePx = 2.4.dp.toPx()
             val inset = strokePx / 2f
             val arcSize = Size(size.width - strokePx, size.height - strokePx)
             drawArc(
@@ -1122,7 +1202,7 @@ private fun HitlCountdownRing(
             style = MaterialTheme.typography.labelSmall.copy(
                 fontFamily = JetBrainsMonoFamily,
                 fontWeight = FontWeight.Bold,
-                fontSize = 10.5.sp,
+                fontSize = 10.sp,
                 fontFeatureSettings = "tnum"
             ),
             textAlign = TextAlign.Center,
@@ -1133,58 +1213,57 @@ private fun HitlCountdownRing(
 }
 
 /**
- * Concise, high-contrast crimson-accented error capsule that surfaces the error code & summary
- * clearly and retracts gracefully back into the camera dot.
+ * Slim `30.dp` single-line crimson-accented error capsule (micro-shake driven by parent graphicsLayer).
  */
 @Composable
-private fun ErrorIslandContent(
+private fun ErrorCompactCapsuleContent(
     pill: AgentPillState.Error,
     colors: PillColors
 ) {
     Row(
         modifier = Modifier
-            .widthIn(min = 220.dp, max = 328.dp)
-            .heightIn(min = 40.dp)
-            .padding(horizontal = 14.dp, vertical = 8.dp)
+            .widthIn(min = 180.dp, max = 304.dp)
+            .height(30.dp)
+            .padding(horizontal = 10.dp)
             .testTag("agent_pill_error"),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
             modifier = Modifier
-                .size(20.dp)
+                .size(16.dp)
                 .clip(CircleShape)
-                .background(colors.errorAccent.copy(alpha = 0.18f)),
+                .background(colors.errorAccent.copy(alpha = 0.20f)),
             contentAlignment = Alignment.Center
         ) {
             Box(
                 modifier = Modifier
-                    .size(7.dp)
+                    .size(6.dp)
                     .clip(CircleShape)
                     .background(colors.errorAccent)
             )
         }
-        Spacer(modifier = Modifier.width(9.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = "ERR ${pill.code}",
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontFamily = JetBrainsMonoFamily,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 10.5.sp,
-                    letterSpacing = 0.4.sp
-                ),
-                color = colors.errorAccent,
-                maxLines = 1
-            )
-            Text(
-                text = pill.message,
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontSize = 11.5.sp
-                ),
-                color = colors.primaryText.copy(alpha = 0.92f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
+        Spacer(modifier = Modifier.width(7.dp))
+        Text(
+            text = "ERR ${pill.code}",
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = JetBrainsMonoFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 10.sp,
+                letterSpacing = 0.3.sp
+            ),
+            color = colors.errorAccent,
+            maxLines = 1
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(
+            text = pill.message,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 11.sp
+            ),
+            color = colors.primaryText.copy(alpha = 0.92f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false)
+        )
     }
 }

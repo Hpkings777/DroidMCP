@@ -80,6 +80,12 @@ enum class ToolCategory(val label: String) {
     SYSTEM("System")
 }
 
+enum class PillAnchorPosition(val label: String) {
+    TOP_CENTER("Center"),
+    TOP_LEFT("Left"),
+    TOP_RIGHT("Right")
+}
+
 data class AgentConfig(
     val mcpBearerToken: String = "",
     val localPort: Int = 8765,
@@ -95,7 +101,9 @@ data class AgentConfig(
     val executionTier: ExecutionTier = ExecutionTier.GUARDED_CONTROL,
     val hitlTimeoutSec: Int = 15,
     val serviceDesiredRunning: Boolean = false,
-    val actionVisualFxEnabled: Boolean = true
+    val actionVisualFxEnabled: Boolean = true,
+    val pillAnchorPosition: PillAnchorPosition = PillAnchorPosition.TOP_CENTER,
+    val pillOffsetYDp: Int = 4
 )
 
 data class McpToolSpec(

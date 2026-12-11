@@ -29,11 +29,21 @@ enum class NavCueKind {
     QUICK_SETTINGS
 }
 
+enum class SystemPulseKind {
+    FLASHLIGHT,
+    VOLUME,
+    BRIGHTNESS,
+    MEDIA,
+    NOTIFICATION_REPLY
+}
+
 /**
  * Timed visual-effect tokens rendered by [ToolActionFxCanvas] inside a permanently
  * non-touchable full-screen hardware overlay.
  *
  * All coordinates are expressed in screen pixels matching Android Accessibility coordinates.
+ * Timings are tuned to ~520–900ms with 3-phase choreography (Impact -> Expressive Mid -> Organic Decay)
+ * so every action registers clearly without adding any latency to MCP tool execution.
  */
 sealed interface ToolActionFx {
     val id: Long
@@ -44,7 +54,7 @@ sealed interface ToolActionFx {
     data class TapRipple(
         override val id: Long,
         override val startedAtNanos: Long,
-        override val durationMs: Long = 380L,
+        override val durationMs: Long = 620L,
         val x: Float,
         val y: Float
     ) : ToolActionFx
@@ -53,17 +63,17 @@ sealed interface ToolActionFx {
     data class DoubleTapRipple(
         override val id: Long,
         override val startedAtNanos: Long,
-        override val durationMs: Long = 460L,
+        override val durationMs: Long = 760L,
         val x: Float,
         val y: Float,
-        val secondRippleDelayMs: Long = 110L
+        val secondRippleDelayMs: Long = 130L
     ) : ToolActionFx
 
     @Immutable
     data class LongPressCharge(
         override val id: Long,
         override val startedAtNanos: Long,
-        override val durationMs: Long = 820L,
+        override val durationMs: Long = 1_000L,
         val holdDurationMs: Long = 650L,
         val x: Float,
         val y: Float
@@ -73,7 +83,7 @@ sealed interface ToolActionFx {
     data class SwipeComet(
         override val id: Long,
         override val startedAtNanos: Long,
-        override val durationMs: Long = 460L,
+        override val durationMs: Long = 680L,
         val startX: Float,
         val startY: Float,
         val controlX: Float,
@@ -86,7 +96,7 @@ sealed interface ToolActionFx {
     data class PerceptionAura(
         override val id: Long,
         override val startedAtNanos: Long,
-        override val durationMs: Long = 400L,
+        override val durationMs: Long = 860L,
         val highlightBounds: List<FxRect> = emptyList()
     ) : ToolActionFx
 
@@ -94,7 +104,7 @@ sealed interface ToolActionFx {
     data class ScreenshotShutter(
         override val id: Long,
         override val startedAtNanos: Long,
-        override val durationMs: Long = 220L,
+        override val durationMs: Long = 520L,
         val cropRect: FxRect? = null
     ) : ToolActionFx
 
@@ -102,7 +112,7 @@ sealed interface ToolActionFx {
     data class InputFieldShimmer(
         override val id: Long,
         override val startedAtNanos: Long,
-        override val durationMs: Long = 440L,
+        override val durationMs: Long = 700L,
         val bounds: FxRect
     ) : ToolActionFx
 
@@ -110,8 +120,17 @@ sealed interface ToolActionFx {
     data class NavGestureCue(
         override val id: Long,
         override val startedAtNanos: Long,
-        override val durationMs: Long = 300L,
+        override val durationMs: Long = 520L,
         val kind: NavCueKind
+    ) : ToolActionFx
+
+    @Immutable
+    data class SystemMicroPulse(
+        override val id: Long,
+        override val startedAtNanos: Long,
+        override val durationMs: Long = 600L,
+        val kind: SystemPulseKind,
+        val intensity: Float = 1f
     ) : ToolActionFx
 }
 
@@ -140,13 +159,13 @@ class ToolActionFxBus internal constructor(
         emit { id, now -> ToolActionFx.TapRipple(id = id, startedAtNanos = now, x = x, y = y) }
     }
 
-    fun emitDoubleTap(x: Float, y: Float, intervalMs: Long = 110L) {
+    fun emitDoubleTap(x: Float, y: Float, intervalMs: Long = 130L) {
         val clampedInterval = intervalMs.coerceIn(50L, 350L)
         emit { id, now ->
             ToolActionFx.DoubleTapRipple(
                 id = id,
                 startedAtNanos = now,
-                durationMs = clampedInterval + 360L,
+                durationMs = clampedInterval + 630L,
                 x = x,
                 y = y,
                 secondRippleDelayMs = clampedInterval
@@ -160,7 +179,7 @@ class ToolActionFxBus internal constructor(
             ToolActionFx.LongPressCharge(
                 id = id,
                 startedAtNanos = now,
-                durationMs = clampedHold + 240L,
+                durationMs = clampedHold + 350L,
                 holdDurationMs = clampedHold,
                 x = x,
                 y = y
@@ -177,7 +196,7 @@ class ToolActionFxBus internal constructor(
         endY: Float,
         gestureDurationMs: Long
     ) {
-        val visualDuration = (gestureDurationMs + 160L).coerceIn(320L, 1_400L)
+        val visualDuration = (gestureDurationMs + 320L).coerceIn(560L, 1_650L)
         emit { id, now ->
             ToolActionFx.SwipeComet(
                 id = id,
@@ -235,6 +254,25 @@ class ToolActionFxBus internal constructor(
                 id = id,
                 startedAtNanos = now,
                 kind = kind
+            )
+        }
+    }
+
+    fun emitSystemPulse(kind: SystemPulseKind, intensity: Float = 1f) {
+        val clamped = intensity.coerceIn(0f, 1f)
+        val duration = when (kind) {
+            SystemPulseKind.FLASHLIGHT -> 600L
+            SystemPulseKind.VOLUME, SystemPulseKind.BRIGHTNESS -> 580L
+            SystemPulseKind.MEDIA -> 640L
+            SystemPulseKind.NOTIFICATION_REPLY -> 600L
+        }
+        emit { id, now ->
+            ToolActionFx.SystemMicroPulse(
+                id = id,
+                startedAtNanos = now,
+                durationMs = duration,
+                kind = kind,
+                intensity = clamped
             )
         }
     }

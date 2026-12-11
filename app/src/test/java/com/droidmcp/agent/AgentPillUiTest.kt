@@ -1,6 +1,7 @@
 package com.droidmcp.agent
 
 import android.graphics.Rect
+import android.view.Gravity
 import android.view.WindowManager
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -16,6 +17,7 @@ import androidx.compose.ui.test.performClick
 import com.droidmcp.agent.domain.AgentPillState
 import com.droidmcp.agent.domain.HitlDecision
 import com.droidmcp.agent.domain.HitlRequest
+import com.droidmcp.agent.domain.PillAnchorPosition
 import com.droidmcp.agent.domain.TunnelProviderType
 import com.droidmcp.agent.domain.TunnelState
 import com.droidmcp.agent.security.AgentActivityBus
@@ -312,47 +314,54 @@ class AgentPillUiTest {
         )
         assertTrue((interactiveFlags and WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL) != 0)
 
-        // 2. Centered front-camera punch-hole anchors pill vertically around the cutout
+        // 2. Below-status-bar anchoring prevents clipping behind the system status bar / display cutout
         val centeredCutoutRect = Rect(504, 24, 576, 96) // 1080px wide, 3x density, center punch-hole
         val cutoutAnchor = DynamicAgentOverlayController.computeCutoutAnchor(
             screenWidthPx = 1080,
             statusBarHeightPx = 114,
             topCutoutRect = centeredCutoutRect,
-            density = 3f
+            density = 3f,
+            anchorPosition = PillAnchorPosition.TOP_CENTER,
+            offsetYDp = 4
         )
-        assertTrue(cutoutAnchor.hasCenterCutout)
-        assertTrue("Pill must sit inside status bar rather than below it", cutoutAnchor.topOffsetPx < 40)
+        assertFalse(cutoutAnchor.hasCenterCutout)
+        assertEquals("Pill must sit cleanly below status bar (+4dp = +12px)", 126, cutoutAnchor.topOffsetPx)
         assertEquals(0, cutoutAnchor.horizontalOffsetPx)
-        assertTrue(cutoutAnchor.idleCapsuleWidthDp > 56f)
+        assertEquals(22f, cutoutAnchor.idleCapsuleHeightDp, 0.01f)
+        assertEquals(PillAnchorPosition.TOP_CENTER, cutoutAnchor.anchorPosition)
 
-        // 3. Corner punch-hole or no cutout falls back cleanly to centered inside the status bar
-        val cornerCutoutRect = Rect(32, 24, 104, 96)
-        val cornerFallback = DynamicAgentOverlayController.computeCutoutAnchor(
+        // 3. Deeper cutout than status bar is respected without overlap, plus Top-Left / Top-Right gravity & edge margin
+        val deepCutoutAnchor = DynamicAgentOverlayController.computeBelowStatusBarAnchor(
             screenWidthPx = 1080,
-            statusBarHeightPx = 108,
-            topCutoutRect = cornerCutoutRect,
-            density = 3f
+            statusBarHeightPx = 96,
+            topCutoutSafeInsetPx = 132,
+            density = 3f,
+            anchorPosition = PillAnchorPosition.TOP_LEFT,
+            offsetYDp = 8
         )
-        assertFalse(cornerFallback.hasCenterCutout)
-        assertEquals(0, cornerFallback.horizontalOffsetPx)
-        assertTrue(
-            "Fallback pill must be vertically centered inside status bar",
-            cornerFallback.topOffsetPx in 12..30
-        )
+        assertEquals("Pill must clear deeper cutout inset + offsetYDp", 132 + 24, deepCutoutAnchor.topOffsetPx)
+        assertEquals("Non-center positions apply 10dp horizontal margin", 30, deepCutoutAnchor.horizontalOffsetPx)
+        assertEquals(PillAnchorPosition.TOP_LEFT, deepCutoutAnchor.anchorPosition)
+        assertEquals(Gravity.TOP or Gravity.START, DynamicAgentOverlayController.gravityForPosition(PillAnchorPosition.TOP_LEFT))
+        assertEquals(Gravity.TOP or Gravity.CENTER_HORIZONTAL, DynamicAgentOverlayController.gravityForPosition(PillAnchorPosition.TOP_CENTER))
+        assertEquals(Gravity.TOP or Gravity.END, DynamicAgentOverlayController.gravityForPosition(PillAnchorPosition.TOP_RIGHT))
 
         val noCutoutFallback = DynamicAgentOverlayController.computeCutoutAnchor(
             screenWidthPx = 1080,
             statusBarHeightPx = 96,
             topCutoutRect = null,
-            density = 3f
+            density = 3f,
+            anchorPosition = PillAnchorPosition.TOP_RIGHT,
+            offsetYDp = 0
         )
-        assertFalse(noCutoutFallback.hasCenterCutout)
-        assertTrue(noCutoutFallback.topOffsetPx in 12..24)
+        assertEquals(96, noCutoutFallback.topOffsetPx)
+        assertEquals(30, noCutoutFallback.horizontalOffsetPx)
+        assertEquals(PillAnchorPosition.TOP_RIGHT, noCutoutFallback.anchorPosition)
     }
 
     @Test
     fun activityBusDonePulseAutoRetractsToIdleAndCancelsWhenNewToolStarts() = runBlocking {
-        val bus = AgentActivityBus()
+        val bus = AgentActivityBus(minExecutingDwellMs = 0L, clockMs = { System.currentTimeMillis() })
         bus.setDone(toolName = "tap", summary = "Tapped", durationMs = 120L, holdMs = 80L)
         assertTrue(bus.pillState.value is AgentPillState.Done)
 
@@ -369,5 +378,33 @@ class AgentPillUiTest {
             bus.pillState.value is AgentPillState.Executing
         )
         bus.setIdle()
+    }
+
+    @Test
+    fun activityBusEnforcesMinimumExecutingDwellAndSupportsTemporaryScreenshotHide() = runBlocking {
+        val bus = AgentActivityBus(minExecutingDwellMs = 120L, clockMs = { System.currentTimeMillis() })
+        bus.setExecuting(toolName = "tap", summary = "Tapping")
+        // Fast tool finishes immediately — Executing must dwell visibly before transitioning to Done
+        bus.setDone(toolName = "tap", summary = "Tapped", durationMs = 18L, holdMs = 80L)
+        assertTrue(
+            "Fast tool completion should dwell in Executing before transitioning to Done",
+            bus.pillState.value is AgentPillState.Executing
+        )
+
+        delay(150L)
+        assertTrue(
+            "After minimum dwell, pill should transition to Done",
+            bus.pillState.value is AgentPillState.Done
+        )
+
+        delay(130L)
+        assertEquals(AgentPillState.Idle, bus.pillState.value)
+
+        // Screenshot capture temporarily hides pill without altering logical pillState
+        assertFalse(bus.temporarilyHidden.value)
+        bus.setTemporarilyHidden(true)
+        assertTrue(bus.temporarilyHidden.value)
+        bus.setTemporarilyHidden(false)
+        assertFalse(bus.temporarilyHidden.value)
     }
 }

@@ -49,13 +49,16 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.droidmcp.agent.domain.AgentPillState
+import com.droidmcp.agent.domain.PillAnchorPosition
 import com.droidmcp.agent.mcp.McpToolCatalog
 import com.droidmcp.agent.ui.DroidMcpViewModel
+import com.droidmcp.agent.ui.fx.ToolActionFxCanvas
 import com.droidmcp.agent.ui.screens.AuditInspectorScreen
 import com.droidmcp.agent.ui.screens.DashboardScreen
 import com.droidmcp.agent.ui.screens.SurvivalScreen
 import com.droidmcp.agent.ui.screens.ToolsAclScreen
 import com.droidmcp.agent.ui.theme.AgentPill
+import com.droidmcp.agent.ui.theme.CutoutAnchorGeometry
 import com.droidmcp.agent.ui.theme.LiquidAmbientBackdrop
 import com.droidmcp.agent.ui.theme.LiquidGlassBottomPillBar
 import com.droidmcp.agent.ui.theme.NavTabItem
@@ -212,9 +215,7 @@ fun DroidMcpRootApp(
                     // Isolated fallback pill host so pill changes never recompose the active route
                     FallbackAgentPillHost(
                         viewModel = viewModel,
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .padding(top = 6.dp)
+                        modifier = Modifier.fillMaxSize()
                     )
 
                     if (!useRail) {
@@ -227,7 +228,21 @@ fun DroidMcpRootApp(
                     }
                 }
             }
+
+            // Full-bleed in-app FX fallback when system overlay isn't attached yet (0% idle CPU)
+            FallbackActionFxHost(viewModel = viewModel)
         }
+    }
+}
+
+@Composable
+private fun FallbackActionFxHost(viewModel: DroidMcpViewModel) {
+    val isFxOverlayAttached by viewModel.isActionFxOverlayAttached.collectAsStateWithLifecycle()
+    if (!isFxOverlayAttached) {
+        ToolActionFxCanvas(
+            fxBus = viewModel.getActionFxBus(),
+            modifier = Modifier.fillMaxSize()
+        )
     }
 }
 
@@ -237,16 +252,26 @@ private fun FallbackAgentPillHost(
     modifier: Modifier = Modifier
 ) {
     val pillState by viewModel.pillState.collectAsStateWithLifecycle()
+    val temporarilyHidden by viewModel.pillTemporarilyHidden.collectAsStateWithLifecycle()
     val isOverlayAttached by viewModel.isOverlayAttached.collectAsStateWithLifecycle()
-    if (!isOverlayAttached && pillState !is AgentPillState.Idle) {
+    if (!isOverlayAttached && !temporarilyHidden && pillState !is AgentPillState.Idle) {
         val tunnelState by viewModel.tunnelState.collectAsStateWithLifecycle()
         val config by viewModel.config.collectAsStateWithLifecycle()
-        Box(modifier = modifier) {
+        val alignment = when (config.pillAnchorPosition) {
+            PillAnchorPosition.TOP_LEFT -> Alignment.TopStart
+            PillAnchorPosition.TOP_RIGHT -> Alignment.TopEnd
+            PillAnchorPosition.TOP_CENTER -> Alignment.TopCenter
+        }
+        Box(
+            modifier = modifier.padding(top = config.pillOffsetYDp.dp),
+            contentAlignment = alignment
+        ) {
             AgentPill(
                 state = pillState,
                 tunnelState = tunnelState,
                 tunnelProvider = config.tunnelProvider,
-                isVisible = true
+                isVisible = true,
+                cutoutGeometry = CutoutAnchorGeometry(anchorPosition = config.pillAnchorPosition)
             )
         }
     }
@@ -303,6 +328,9 @@ private fun DashboardRoute(
         onBuildMcpConfig = viewModel::buildMcpClientConfigJson,
         onBuildQrPayload = viewModel::buildQrPairingPayload,
         onToggleActionVisualFx = viewModel::updateActionVisualFxEnabled,
+        onUpdatePillPosition = viewModel::updatePillPosition,
+        onPreviewFx = viewModel::previewFx,
+        onPreviewPillState = viewModel::previewPillState,
         onSaveSettings = viewModel::saveServerAndTunnelSettings
     )
 }

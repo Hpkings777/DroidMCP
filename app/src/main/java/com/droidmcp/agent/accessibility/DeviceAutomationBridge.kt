@@ -28,9 +28,11 @@ import android.util.DisplayMetrics
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import com.droidmcp.agent.security.AgentActivityBus
 import com.droidmcp.agent.service.McpNotificationListenerService
 import com.droidmcp.agent.ui.fx.FxRect
 import com.droidmcp.agent.ui.fx.NavCueKind
+import com.droidmcp.agent.ui.fx.SystemPulseKind
 import com.droidmcp.agent.ui.fx.ToolActionFxBus
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
@@ -77,7 +79,8 @@ class DeviceAutomationBridge @Inject constructor(
     @ApplicationContext private val context: Context,
     private val treeSerializer: AccessibilityTreeSerializer,
     private val systemDeviceTools: SystemDeviceTools,
-    private val actionFxBus: ToolActionFxBus
+    private val actionFxBus: ToolActionFxBus,
+    private val activityBus: AgentActivityBus
 ) : DeviceToolExecutor {
 
     private val json = Json {
@@ -117,15 +120,45 @@ class DeviceAutomationBridge @Inject constructor(
                 if (!it.isError) invalidateUiTreeState()
             }
             "open_panel" -> performOpenPanel(args)
-            "media_control" -> systemDeviceTools.mediaControl(args)
-            "set_volume" -> systemDeviceTools.setVolume(args)
-            "toggle_flashlight" -> systemDeviceTools.toggleFlashlight(args)
-            "set_brightness" -> systemDeviceTools.setBrightness(args)
+            "media_control" -> systemDeviceTools.mediaControl(args).also {
+                if (!it.isError) actionFxBus.emitSystemPulse(SystemPulseKind.MEDIA)
+            }
+            "set_volume" -> systemDeviceTools.setVolume(args).also {
+                if (!it.isError) {
+                    val pct = args.intArgOrNull("level_percent")
+                    val muted = args.boolArgOrNull("mute") == true
+                    val fraction = when {
+                        muted -> 0.08f
+                        pct != null -> (pct.coerceIn(0, 100) / 100f)
+                        else -> 0.55f
+                    }
+                    actionFxBus.emitSystemPulse(SystemPulseKind.VOLUME, fraction)
+                }
+            }
+            "toggle_flashlight" -> systemDeviceTools.toggleFlashlight(args).also {
+                if (!it.isError) {
+                    val requestedOn = args.boolArgOrNull("enabled")
+                        ?: (it.summary.contains("ON", ignoreCase = true))
+                    actionFxBus.emitSystemPulse(
+                        SystemPulseKind.FLASHLIGHT,
+                        if (requestedOn) 1f else 0.35f
+                    )
+                }
+            }
+            "set_brightness" -> systemDeviceTools.setBrightness(args).also {
+                if (!it.isError) {
+                    val pct = args.intArgOrNull("level_percent")
+                    val fraction = if (pct != null) (pct.coerceIn(0, 100) / 100f) else 0.65f
+                    actionFxBus.emitSystemPulse(SystemPulseKind.BRIGHTNESS, fraction)
+                }
+            }
             "wake_screen" -> systemDeviceTools.wakeScreen(args)
             "get_device_state" -> getDeviceState()
             "read_notifications" -> readNotifications(args)
             "dismiss_notification" -> systemDeviceTools.dismissNotification(args)
-            "reply_notification" -> systemDeviceTools.replyNotification(args)
+            "reply_notification" -> systemDeviceTools.replyNotification(args).also {
+                if (!it.isError) actionFxBus.emitSystemPulse(SystemPulseKind.NOTIFICATION_REPLY)
+            }
             "set_alarm_or_timer" -> systemDeviceTools.setAlarmOrTimer(args)
             "share_content" -> systemDeviceTools.shareContent(args)
             "haptic_feedback" -> systemDeviceTools.hapticFeedback(args)
@@ -383,7 +416,14 @@ class DeviceAutomationBridge @Inject constructor(
         val crop = parseCropRect(args)
         val maxDimension = args.intArgOrNull("max_dimension")?.coerceIn(128, 4096)
 
-        val captureResult = svc.captureScreenshotBitmap()
+        // Temporarily hide AgentPill (alpha = 0f) during capture so it never obscures top UI elements
+        activityBus.setTemporarilyHidden(true)
+        val captureResult = try {
+            delay(24L)
+            svc.captureScreenshotBitmap()
+        } finally {
+            activityBus.setTemporarilyHidden(false)
+        }
         val rawBitmap = captureResult.getOrElse { err ->
             return errorResult("ERR_SCREENSHOT_FAILED: ${err.message}")
         }
@@ -1267,6 +1307,9 @@ class DeviceAutomationBridge @Inject constructor(
 
     private fun JsonObject.boolArg(key: String, default: Boolean): Boolean =
         this[key]?.jsonPrimitive?.booleanOrNull ?: default
+
+    private fun JsonObject.boolArgOrNull(key: String): Boolean? =
+        this[key]?.jsonPrimitive?.booleanOrNull
 
     private fun JsonObject.intArg(key: String, default: Int): Int =
         this[key]?.jsonPrimitive?.intOrNull ?: default

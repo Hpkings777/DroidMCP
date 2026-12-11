@@ -65,21 +65,43 @@ interface AuditSink {
 }
 
 @Singleton
-class AgentActivityBus @Inject constructor() {
+class AgentActivityBus internal constructor(
+    private val minExecutingDwellMs: Long,
+    private val clockMs: () -> Long
+) {
+    @Inject
+    constructor() : this(
+        minExecutingDwellMs = DEFAULT_MIN_EXECUTING_DWELL_MS,
+        clockMs = { System.currentTimeMillis() }
+    )
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val _pillState = MutableStateFlow<AgentPillState>(AgentPillState.Idle)
     val pillState: StateFlow<AgentPillState> = _pillState.asStateFlow()
 
+    private val _temporarilyHidden = MutableStateFlow(false)
+    val temporarilyHidden: StateFlow<Boolean> = _temporarilyHidden.asStateFlow()
+
     @Volatile
     private var autoClearJob: Job? = null
+
+    @Volatile
+    private var executingStartedMs: Long = 0L
+
+    fun setTemporarilyHidden(hidden: Boolean) {
+        _temporarilyHidden.value = hidden
+    }
 
     fun setExecuting(toolName: String, summary: String, argsOneLiner: String = "") {
         autoClearJob?.cancel()
         autoClearJob = null
+        val now = clockMs()
+        executingStartedMs = now
         _pillState.value = AgentPillState.Executing(
             toolName = toolName,
             summary = summary,
-            argsOneLiner = argsOneLiner
+            argsOneLiner = argsOneLiner,
+            startedAtMs = now
         )
     }
 
@@ -90,17 +112,43 @@ class AgentActivityBus @Inject constructor() {
         holdMs: Long = DEFAULT_DONE_HOLD_MS
     ) {
         autoClearJob?.cancel()
+        autoClearJob = null
+
+        val current = _pillState.value
         val doneState = AgentPillState.Done(
             toolName = toolName,
             summary = summary,
-            durationMs = durationMs
+            durationMs = durationMs,
+            timestampMs = clockMs()
         )
-        _pillState.value = doneState
-        if (holdMs > 0L) {
+
+        val remainingExecDwell = if (current is AgentPillState.Executing && minExecutingDwellMs > 0L) {
+            (minExecutingDwellMs - (clockMs() - executingStartedMs).coerceAtLeast(0L)).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+
+        if (remainingExecDwell > 0L) {
+            val expectedExecuting = current
             autoClearJob = scope.launch {
-                delay(holdMs)
-                if (_pillState.value === doneState) {
-                    _pillState.value = AgentPillState.Idle
+                delay(remainingExecDwell)
+                if (_pillState.value !== expectedExecuting) return@launch
+                _pillState.value = doneState
+                if (holdMs > 0L) {
+                    delay(holdMs)
+                    if (_pillState.value === doneState) {
+                        _pillState.value = AgentPillState.Idle
+                    }
+                }
+            }
+        } else {
+            _pillState.value = doneState
+            if (holdMs > 0L) {
+                autoClearJob = scope.launch {
+                    delay(holdMs)
+                    if (_pillState.value === doneState) {
+                        _pillState.value = AgentPillState.Idle
+                    }
                 }
             }
         }
@@ -118,7 +166,8 @@ class AgentActivityBus @Inject constructor() {
         holdMs: Long = DEFAULT_ERROR_HOLD_MS
     ) {
         autoClearJob?.cancel()
-        val errorState = AgentPillState.Error(code = code, message = message)
+        autoClearJob = null
+        val errorState = AgentPillState.Error(code = code, message = message, timestampMs = clockMs())
         _pillState.value = errorState
         if (holdMs > 0L) {
             autoClearJob = scope.launch {
@@ -137,8 +186,9 @@ class AgentActivityBus @Inject constructor() {
     }
 
     companion object {
-        const val DEFAULT_DONE_HOLD_MS = 720L
-        const val DEFAULT_ERROR_HOLD_MS = 2_400L
+        const val DEFAULT_MIN_EXECUTING_DWELL_MS = 350L
+        const val DEFAULT_DONE_HOLD_MS = 900L
+        const val DEFAULT_ERROR_HOLD_MS = 2_600L
     }
 }
 

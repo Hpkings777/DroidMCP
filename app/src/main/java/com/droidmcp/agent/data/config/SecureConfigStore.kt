@@ -12,6 +12,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.droidmcp.agent.domain.AgentConfig
 import com.droidmcp.agent.domain.ExecutionTier
+import com.droidmcp.agent.domain.PillAnchorPosition
 import com.droidmcp.agent.domain.TunnelProviderType
 import com.droidmcp.agent.domain.WakeLockMode
 import com.google.crypto.tink.Aead
@@ -108,7 +109,11 @@ class SecureConfigStore internal constructor(
                 ?: ExecutionTier.GUARDED_CONTROL,
             hitlTimeoutSec = prefs[KEY_HITL_TIMEOUT_SEC] ?: DEFAULT_HITL_TIMEOUT_SEC,
             serviceDesiredRunning = prefs[KEY_SERVICE_DESIRED_RUNNING] ?: false,
-            actionVisualFxEnabled = prefs[KEY_ACTION_VISUAL_FX] ?: true
+            actionVisualFxEnabled = prefs[KEY_ACTION_VISUAL_FX] ?: true,
+            pillAnchorPosition = prefs[KEY_PILL_ANCHOR_POSITION]
+                ?.let { runCatching { PillAnchorPosition.valueOf(it) }.getOrNull() }
+                ?: PillAnchorPosition.TOP_CENTER,
+            pillOffsetYDp = (prefs[KEY_PILL_OFFSET_Y_DP] ?: DEFAULT_PILL_OFFSET_Y_DP).coerceIn(0, 48)
         )
     }
 
@@ -244,6 +249,14 @@ class SecureConfigStore internal constructor(
         }
     }
 
+    suspend fun updatePillPosition(position: PillAnchorPosition, offsetYDp: Int) {
+        val clampedY = offsetYDp.coerceIn(0, 48)
+        dataStore.edit { prefs ->
+            prefs[KEY_PILL_ANCHOR_POSITION] = position.name
+            prefs[KEY_PILL_OFFSET_Y_DP] = clampedY
+        }
+    }
+
     private fun encrypt(plaintext: String, aad: ByteArray): String {
         val cipherBytes = aead.encrypt(plaintext.toByteArray(Charsets.UTF_8), aad)
         return Base64.encodeToString(cipherBytes, Base64.NO_WRAP)
@@ -270,6 +283,7 @@ class SecureConfigStore internal constructor(
         const val DEFAULT_PORT = 8765
         const val DEFAULT_HITL_TIMEOUT_SEC = 15
         const val DEFAULT_RATE_LIMIT_RPM = 120
+        const val DEFAULT_PILL_OFFSET_Y_DP = 4
         val ALLOWED_RATE_LIMIT_PRESETS = listOf(60, 120, 300, 0)
 
         fun sanitizeRateLimitRpm(rpm: Int): Int = when {
@@ -292,5 +306,7 @@ class SecureConfigStore internal constructor(
         private val KEY_HITL_TIMEOUT_SEC = intPreferencesKey("hitl_timeout_sec")
         private val KEY_SERVICE_DESIRED_RUNNING = booleanPreferencesKey("service_desired_running")
         private val KEY_ACTION_VISUAL_FX = booleanPreferencesKey("action_visual_fx_enabled")
+        private val KEY_PILL_ANCHOR_POSITION = stringPreferencesKey("pill_anchor_position")
+        private val KEY_PILL_OFFSET_Y_DP = intPreferencesKey("pill_offset_y_dp")
     }
 }

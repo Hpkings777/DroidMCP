@@ -25,8 +25,10 @@ import com.droidmcp.agent.security.AccessControlEngine
 import com.droidmcp.agent.security.AuditSink
 import com.droidmcp.agent.security.HitlPrompter
 import com.droidmcp.agent.security.PolicyProvider
+import androidx.compose.ui.geometry.Offset
 import com.droidmcp.agent.ui.fx.FxRect
 import com.droidmcp.agent.ui.fx.NavCueKind
+import com.droidmcp.agent.ui.fx.SystemPulseKind
 import com.droidmcp.agent.ui.fx.ToolActionFxBus
 import com.droidmcp.agent.ui.fx.ToolActionFxCanvas
 import com.droidmcp.agent.ui.fx.ToolActionFxOverlayController
@@ -347,8 +349,22 @@ class SkillsToolsAndFxTest {
         val aura = bus.activeEffects.value.first() as com.droidmcp.agent.ui.fx.ToolActionFx.PerceptionAura
         assertEquals(ToolActionFxBus.MAX_HIGHLIGHT_BOXES, aura.highlightBounds.size)
 
-        // Pruning after expiry empties activeEffects so canvas stops frame loop (0% CPU idle)
-        fakeNowNanos += 600_000_000L // +600ms > 400ms aura duration
+        // Exact OEM coordinate subtraction aligns physical screen coordinates to canvas origin
+        assertEquals(
+            Offset(500f, 704f),
+            ToolActionFxOverlayController.mapScreenPointToCanvas(500f, 800f, viewOriginX = 0, viewOriginY = 96)
+        )
+        assertEquals(
+            Offset(420f, 680f),
+            ToolActionFxOverlayController.mapScreenPointToCanvas(500f, 800f, viewOriginX = 80, viewOriginY = 120)
+        )
+
+        // PerceptionAura uses 860ms expressive choreography: still active at +600ms, expired by +950ms
+        fakeNowNanos += 600_000_000L
+        bus.pruneExpired(fakeNowNanos)
+        assertEquals(1, bus.activeEffects.value.size)
+
+        fakeNowNanos += 350_000_000L // +950ms total > 860ms aura duration
         bus.pruneExpired(fakeNowNanos)
         assertTrue(bus.activeEffects.value.isEmpty())
 
@@ -380,7 +396,7 @@ class SkillsToolsAndFxTest {
         composeRule.waitForIdle()
         composeRule.onAllNodesWithTag("tool_action_fx_canvas").assertCountEquals(0)
 
-        // Emit all 8 FX types and confirm clean draw-phase rendering mid-animation
+        // Emit all 9 FX types including SystemMicroPulse variants and confirm clean draw-phase rendering
         bus.emitTap(300f, 400f)
         bus.emitDoubleTap(420f, 520f, 100L)
         bus.emitLongPress(500f, 600f, 500L)
@@ -391,8 +407,13 @@ class SkillsToolsAndFxTest {
         bus.emitNavCue(NavCueKind.BACK)
         bus.emitNavCue(NavCueKind.HOME)
         bus.emitNavCue(NavCueKind.QUICK_SETTINGS)
+        bus.emitSystemPulse(SystemPulseKind.FLASHLIGHT, 1f)
+        bus.emitSystemPulse(SystemPulseKind.VOLUME, 0.72f)
+        bus.emitSystemPulse(SystemPulseKind.BRIGHTNESS, 0.55f)
+        bus.emitSystemPulse(SystemPulseKind.MEDIA, 1f)
+        bus.emitSystemPulse(SystemPulseKind.NOTIFICATION_REPLY, 1f)
 
-        fakeNowNanos += 90_000_000L // +90ms mid-animation
+        fakeNowNanos += 180_000_000L // +180ms mid-animation
         composeRule.waitForIdle()
         composeRule.onAllNodesWithTag("tool_action_fx_canvas").assertCountEquals(1)
 

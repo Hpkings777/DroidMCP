@@ -13,7 +13,9 @@ import com.droidmcp.agent.data.db.ToolPolicyEntity
 import com.droidmcp.agent.domain.AgentConfig
 import com.droidmcp.agent.domain.AgentPillState
 import com.droidmcp.agent.domain.ExecutionTier
+import com.droidmcp.agent.domain.HitlRequest
 import com.droidmcp.agent.domain.PermissionSnapshot
+import com.droidmcp.agent.domain.PillAnchorPosition
 import com.droidmcp.agent.domain.ServerMetrics
 import com.droidmcp.agent.domain.SurvivalDiagnosticResult
 import com.droidmcp.agent.domain.TunnelProviderType
@@ -32,10 +34,13 @@ import com.droidmcp.agent.service.McpHostForegroundService
 import com.droidmcp.agent.service.PermissionInspector
 import com.droidmcp.agent.service.WatchdogWorker
 import com.droidmcp.agent.tunnel.TunnelManager
+import com.droidmcp.agent.ui.fx.FxRect
 import com.droidmcp.agent.ui.fx.ToolActionFxBus
+import com.droidmcp.agent.ui.fx.ToolActionFxOverlayController
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -75,6 +80,7 @@ class DroidMcpViewModel @Inject constructor(
     private val mcpHttpServer: McpHttpServer,
     private val tunnelManager: TunnelManager,
     private val overlayController: DynamicAgentOverlayController,
+    private val actionFxOverlayController: ToolActionFxOverlayController,
     private val accessControlEngine: AccessControlEngine,
     private val activityBus: AgentActivityBus,
     private val trafficBus: McpTrafficBus,
@@ -90,7 +96,9 @@ class DroidMcpViewModel @Inject constructor(
     val tunnelLogs: StateFlow<List<String>> = tunnelManager.logs
     val permissions: StateFlow<PermissionSnapshot> = permissionInspector.snapshot
     val pillState: StateFlow<AgentPillState> = activityBus.pillState
+    val pillTemporarilyHidden: StateFlow<Boolean> = activityBus.temporarilyHidden
     val isOverlayAttached: StateFlow<Boolean> = overlayController.isOverlayAttached
+    val isActionFxOverlayAttached: StateFlow<Boolean> = actionFxOverlayController.isAttached
     val trafficEvents: StateFlow<List<McpTrafficEvent>> = trafficBus.events
 
     val toolPolicies: StateFlow<List<ToolPolicyEntity>> = policyRepository.toolPolicies
@@ -139,9 +147,20 @@ class DroidMcpViewModel @Inject constructor(
             _localLanIp.value = lanIp
             _tailscaleIp.value = tsIp
         }
+        // Auto-attach system overlays as soon as overlay permission is granted while server is running
+        if (permissionInspector.snapshot.value.overlayGranted && serverMetrics.value.isRunning) {
+            viewModelScope.launch {
+                overlayController.attachIfPermitted()
+                if (config.value.actionVisualFxEnabled) {
+                    actionFxOverlayController.attachIfPermitted()
+                }
+            }
+        }
     }
 
     fun getPermissionInspector(): PermissionInspector = permissionInspector
+
+    fun getActionFxBus(): ToolActionFxBus = actionFxBus
 
     fun toggleServer() {
         if (serverMetrics.value.isRunning) {
@@ -202,6 +221,98 @@ class DroidMcpViewModel @Inject constructor(
         }
         viewModelScope.launch {
             configStore.updateActionVisualFxEnabled(enabled)
+            if (enabled && permissionInspector.snapshot.value.overlayGranted) {
+                actionFxOverlayController.attachIfPermitted()
+            }
+        }
+    }
+
+    fun updatePillPosition(position: PillAnchorPosition, offsetYDp: Int) {
+        viewModelScope.launch {
+            configStore.updatePillPosition(position, offsetYDp)
+            if (permissionInspector.snapshot.value.overlayGranted && serverMetrics.value.isRunning) {
+                overlayController.attachIfPermitted()
+            }
+        }
+    }
+
+    fun previewFx(kind: String) {
+        viewModelScope.launch {
+            if (permissionInspector.snapshot.value.overlayGranted) {
+                actionFxOverlayController.attachIfPermitted()
+            }
+            val dm = context.resources.displayMetrics
+            val w = dm.widthPixels.toFloat().coerceAtLeast(720f)
+            val h = dm.heightPixels.toFloat().coerceAtLeast(1280f)
+            when (kind) {
+                "tap" -> actionFxBus.emitTap(w * 0.50f, h * 0.42f)
+                "swipe" -> actionFxBus.emitSwipe(
+                    startX = w * 0.50f,
+                    startY = h * 0.68f,
+                    controlX = w * 0.55f,
+                    controlY = h * 0.46f,
+                    endX = w * 0.50f,
+                    endY = h * 0.24f,
+                    gestureDurationMs = 340L
+                )
+                "scan" -> actionFxBus.emitPerceptionAura(
+                    listOf(
+                        FxRect(w * 0.10f, h * 0.16f, w * 0.90f, h * 0.25f),
+                        FxRect(w * 0.10f, h * 0.29f, w * 0.54f, h * 0.37f),
+                        FxRect(w * 0.58f, h * 0.29f, w * 0.90f, h * 0.37f)
+                    )
+                )
+                "shutter" -> actionFxBus.emitScreenshotShutter()
+            }
+        }
+    }
+
+    fun previewPillState(kind: String) {
+        viewModelScope.launch {
+            if (permissionInspector.snapshot.value.overlayGranted) {
+                overlayController.attachIfPermitted()
+            }
+            when (kind) {
+                "exec" -> {
+                    activityBus.setExecuting(
+                        toolName = "scroll_to",
+                        summary = "Scrolling to Wi-Fi",
+                        argsOneLiner = "query:Wi-Fi"
+                    )
+                    delay(1_150L)
+                    activityBus.setDone(
+                        toolName = "scroll_to",
+                        summary = "Found Wi-Fi",
+                        durationMs = 240L
+                    )
+                }
+                "done" -> activityBus.setDone(
+                    toolName = "click_node",
+                    summary = "Clicked Allow",
+                    durationMs = 145L
+                )
+                "error" -> activityBus.setError(
+                    code = -32004,
+                    message = "Blocked by Privacy Shield"
+                )
+                "hitl" -> {
+                    val req = HitlRequest(
+                        requestId = "preview-${System.currentTimeMillis()}",
+                        toolName = "click_node",
+                        summary = "Preview: Approve tapping 'Confirm Transfer'",
+                        argsPreview = """{"text":"Confirm Transfer"}""",
+                        timeoutSec = 10
+                    )
+                    activityBus.setAwaitingHitl(req) { decision ->
+                        when (decision) {
+                            com.droidmcp.agent.domain.HitlDecision.ALLOW_ONCE,
+                            com.droidmcp.agent.domain.HitlDecision.ALLOW_5_MIN ->
+                                activityBus.setDone("click_node", "Approved", 120L)
+                            else -> activityBus.setIdle()
+                        }
+                    }
+                }
+            }
         }
     }
 

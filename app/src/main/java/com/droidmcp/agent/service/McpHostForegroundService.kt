@@ -188,12 +188,18 @@ class McpHostForegroundService : Service() {
             }
         }
 
-        // React to WakeLockMode & rate limit changes dynamically while running
+        // React to WakeLockMode, rate limit & Action Visual FX toggle dynamically while running
         serviceScope.launch {
             configStore.config.collect { cfg ->
                 if (mcpHttpServer.metrics.value.isRunning) {
                     applyWakeLockPolicy(cfg.wakeLockMode)
                     mcpHttpServer.updateRateLimitRpm(cfg.rateLimitRpm)
+                    if (!overlayController.isOverlayAttached.value) {
+                        overlayController.attachIfPermitted()
+                    }
+                    if (cfg.actionVisualFxEnabled && !actionFxOverlayController.isAttached.value) {
+                        actionFxOverlayController.attachIfPermitted()
+                    }
                 }
             }
         }
