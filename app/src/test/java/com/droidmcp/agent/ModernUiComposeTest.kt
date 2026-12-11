@@ -226,7 +226,7 @@ class ModernUiComposeTest {
                     onPreviewFx = {},
                     onPreviewPillState = {},
                     onRotateToken = {},
-                    onSaveSettings = { _, _, _, _, _, _, _, _, _, _ -> }
+                    onSaveSettings = { _, _, _, _, _, _, _, _, _, _, _ -> }
                 )
             }
         }

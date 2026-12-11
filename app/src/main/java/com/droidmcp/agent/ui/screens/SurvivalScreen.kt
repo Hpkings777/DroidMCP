@@ -124,7 +124,7 @@ fun SurvivalScreen(
     onPreviewFx: (String) -> Unit,
     onPreviewPillState: (String) -> Unit,
     onRotateToken: () -> Unit,
-    onSaveSettings: (Int, Boolean, TunnelProviderType, String, String, String, String, Boolean, Int, Int) -> Unit,
+    onSaveSettings: (Int, Boolean, TunnelProviderType, String, String, String, String, Boolean, Int, Int, Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -700,8 +700,8 @@ fun SurvivalScreen(
         ServerConfigSheet(
             config = config,
             onDismiss = { showServerConfigSheet = false },
-            onSave = { port, bindAll, provider, ngrokToken, ngrokDomain, cfToken, cfHost, autoStart, timeout, rateLimitRpm ->
-                onSaveSettings(port, bindAll, provider, ngrokToken, ngrokDomain, cfToken, cfHost, autoStart, timeout, rateLimitRpm)
+            onSave = { port, bindAll, provider, ngrokToken, ngrokDomain, cfToken, cfHost, autoStart, timeout, rateLimitRpm, poolingEnabled ->
+                onSaveSettings(port, bindAll, provider, ngrokToken, ngrokDomain, cfToken, cfHost, autoStart, timeout, rateLimitRpm, poolingEnabled)
                 showServerConfigSheet = false
                 Toast.makeText(context, "Configuration saved securely", Toast.LENGTH_SHORT).show()
             }

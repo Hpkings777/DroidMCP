@@ -97,6 +97,7 @@ class SecureConfigStore internal constructor(
             tunnelProvider = provider,
             ngrokAuthToken = ngrokToken,
             ngrokCustomDomain = prefs[KEY_NGROK_CUSTOM_DOMAIN].orEmpty(),
+            ngrokPoolingEnabled = prefs[KEY_NGROK_POOLING_ENABLED] ?: false,
             cloudflareTunnelToken = cloudflareToken,
             cloudflareHostname = prefs[KEY_CLOUDFLARE_HOSTNAME].orEmpty(),
             ngrokAutoStart = prefs[KEY_NGROK_AUTO_START] ?: false,
@@ -182,13 +183,11 @@ class SecureConfigStore internal constructor(
     suspend fun updateNgrokSettings(
         authToken: String,
         customDomain: String,
-        autoStart: Boolean
+        autoStart: Boolean,
+        poolingEnabled: Boolean = false
     ) {
         val cleanToken = authToken.trim()
-        val cleanDomain = customDomain.trim()
-            .removePrefix("https://")
-            .removePrefix("http://")
-            .trimEnd('/')
+        val cleanDomain = sanitizeDomainHost(customDomain)
         dataStore.edit { prefs ->
             if (cleanToken.isBlank()) {
                 prefs.remove(KEY_NGROK_TOKEN_ENC)
@@ -197,6 +196,13 @@ class SecureConfigStore internal constructor(
             }
             prefs[KEY_NGROK_CUSTOM_DOMAIN] = cleanDomain
             prefs[KEY_NGROK_AUTO_START] = autoStart
+            prefs[KEY_NGROK_POOLING_ENABLED] = poolingEnabled
+        }
+    }
+
+    suspend fun updateNgrokPoolingEnabled(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_NGROK_POOLING_ENABLED] = enabled
         }
     }
 
@@ -298,12 +304,28 @@ class SecureConfigStore internal constructor(
             else -> rpm.coerceIn(10, 10_000)
         }
 
+        fun sanitizeDomainHost(raw: String): String {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return ""
+            val withoutScheme = trimmed
+                .replace(Regex("^https?://", RegexOption.IGNORE_CASE), "")
+                .trim()
+            val hostOnly = withoutScheme
+                .substringBefore('/')
+                .substringBefore('?')
+                .substringBefore('#')
+                .trim()
+                .trimEnd('.', '/')
+            return hostOnly.filterNot { it.isWhitespace() }
+        }
+
         private val KEY_BEARER_TOKEN_ENC = stringPreferencesKey("mcp_bearer_token_enc")
         private val KEY_LOCAL_PORT = intPreferencesKey("local_port")
         private val KEY_BIND_ALL_INTERFACES = booleanPreferencesKey("bind_all_interfaces")
         private val KEY_TUNNEL_PROVIDER = stringPreferencesKey("tunnel_provider")
         private val KEY_NGROK_TOKEN_ENC = stringPreferencesKey("ngrok_auth_token_enc")
         private val KEY_NGROK_CUSTOM_DOMAIN = stringPreferencesKey("ngrok_custom_domain")
+        private val KEY_NGROK_POOLING_ENABLED = booleanPreferencesKey("ngrok_pooling_enabled")
         private val KEY_CLOUDFLARE_TOKEN_ENC = stringPreferencesKey("cloudflare_tunnel_token_enc")
         private val KEY_CLOUDFLARE_HOSTNAME = stringPreferencesKey("cloudflare_hostname")
         private val KEY_NGROK_AUTO_START = booleanPreferencesKey("ngrok_auto_start")

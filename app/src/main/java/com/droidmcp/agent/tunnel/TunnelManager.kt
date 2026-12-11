@@ -2,9 +2,11 @@ package com.droidmcp.agent.tunnel
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import java.net.Inet4Address
 import com.droidmcp.agent.domain.TunnelProviderType
 import com.droidmcp.agent.domain.TunnelState
 import com.droidmcp.agent.mcp.McpSecurityValidator
@@ -90,6 +92,10 @@ class TunnelManager @Inject constructor(
 
     @Volatile
     private var desiredRunning = false
+    @Volatile
+    private var lastObservedNetwork: Network? = null
+    @Volatile
+    private var lastObservedDns: List<String> = emptyList()
 
     private val connectivityManager: ConnectivityManager? by lazy {
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -97,13 +103,67 @@ class TunnelManager @Inject constructor(
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            if (!desiredRunning || _state.value is TunnelState.Online) return
-            logBuffer.append(LOG_SOURCE, "Network available; nudging ${_activeProviderType.value}")
+            if (!desiredRunning) return
+            val switchedNetwork = lastObservedNetwork != null && lastObservedNetwork != network
+            lastObservedNetwork = network
             when (val current = providers[_activeProviderType.value]) {
-                is NgrokTunnelManager -> current.reconnectIfNeeded()
-                is CloudflareTunnelProvider -> current.reconnectIfNeeded()
-                is SshTunnelProvider -> current.reconnectIfNeeded()
+                is NgrokTunnelManager -> {
+                    if (switchedNetwork || _state.value !is TunnelState.Online) {
+                        logBuffer.append(
+                            LOG_SOURCE,
+                            if (switchedNetwork) "Network interface switched; verifying Ngrok tunnel" else "Network available; nudging NGROK"
+                        )
+                        current.onNetworkChanged(networkLost = false)
+                    }
+                }
+                is CloudflareTunnelProvider -> {
+                    if (_state.value !is TunnelState.Online) {
+                        logBuffer.append(LOG_SOURCE, "Network available; nudging CLOUDFLARE")
+                        current.reconnectIfNeeded()
+                    }
+                }
+                is SshTunnelProvider -> {
+                    if (_state.value !is TunnelState.Online) {
+                        logBuffer.append(LOG_SOURCE, "Network available; nudging ${_activeProviderType.value}")
+                        current.reconnectIfNeeded()
+                    }
+                }
                 else -> Unit
+            }
+        }
+
+        override fun onLost(network: Network) {
+            if (!desiredRunning) return
+            val wasActive = lastObservedNetwork == null || lastObservedNetwork == network
+            if (wasActive) {
+                lastObservedNetwork = connectivityManager?.activeNetwork
+                logBuffer.append(LOG_SOURCE, "Active network lost; notifying ${_activeProviderType.value}")
+                when (val current = providers[_activeProviderType.value]) {
+                    is NgrokTunnelManager -> current.onNetworkChanged(networkLost = true)
+                    is CloudflareTunnelProvider -> current.reconnectIfNeeded()
+                    is SshTunnelProvider -> current.reconnectIfNeeded()
+                    else -> Unit
+                }
+            }
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            if (!desiredRunning) return
+            val dnsIps = linkProperties.dnsServers
+                .filterIsInstance<Inet4Address>()
+                .filter { !it.isLoopbackAddress && !it.isLinkLocalAddress }
+                .mapNotNull { it.hostAddress }
+                .distinct()
+            val dnsChanged = dnsIps.isNotEmpty() && lastObservedDns.isNotEmpty() && dnsIps != lastObservedDns
+            if (dnsIps.isNotEmpty()) {
+                lastObservedDns = dnsIps
+            }
+            if (dnsChanged) {
+                logBuffer.append(LOG_SOURCE, "Link DNS changed (${dnsIps.joinToString(",")}); refreshing ${_activeProviderType.value}")
+                when (val current = providers[_activeProviderType.value]) {
+                    is NgrokTunnelManager -> current.onNetworkChanged(networkLost = false)
+                    else -> Unit
+                }
             }
         }
     }
@@ -128,7 +188,8 @@ class TunnelManager @Inject constructor(
         port: Int,
         authToken: String = "",
         customDomain: String = "",
-        mcpBearerToken: String = ""
+        mcpBearerToken: String = "",
+        poolingEnabled: Boolean = false
     ) {
         if (_activeProviderType.value != providerType) {
             providers[_activeProviderType.value]?.stop()
@@ -161,6 +222,7 @@ class TunnelManager @Inject constructor(
 
         _guardrailError.value = null
         desiredRunning = true
+        lastObservedNetwork = runCatching { connectivityManager?.activeNetwork }.getOrNull()
         registerNetworkCallbackIfNeeded()
         logBuffer.append(LOG_SOURCE, "Starting ${providerType.displayName} for 127.0.0.1:$port")
         providers[providerType]?.start(
@@ -168,13 +230,16 @@ class TunnelManager @Inject constructor(
                 localPort = port,
                 authToken = authToken,
                 customDomain = customDomain,
-                mcpBearerToken = mcpBearerToken
+                mcpBearerToken = mcpBearerToken,
+                poolingEnabled = poolingEnabled
             )
         )
     }
 
     fun stop() {
         desiredRunning = false
+        lastObservedNetwork = null
+        lastObservedDns = emptyList()
         _guardrailError.value = null
         providers.values.forEach { it.stop() }
         unregisterNetworkCallbackIfNeeded()

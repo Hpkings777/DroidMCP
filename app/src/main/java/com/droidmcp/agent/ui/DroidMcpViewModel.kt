@@ -182,7 +182,8 @@ class DroidMcpViewModel @Inject constructor(
                 port = cfg.localPort,
                 authToken = providerToken,
                 customDomain = providerDomain,
-                mcpBearerToken = cfg.mcpBearerToken
+                mcpBearerToken = cfg.mcpBearerToken,
+                poolingEnabled = cfg.ngrokPoolingEnabled
             )
         }
     }
@@ -337,17 +338,19 @@ class DroidMcpViewModel @Inject constructor(
         cloudflareHostname: String,
         ngrokAutoStart: Boolean,
         hitlTimeoutSec: Int,
-        rateLimitRpm: Int
+        rateLimitRpm: Int,
+        ngrokPoolingEnabled: Boolean = false
     ) {
         viewModelScope.launch {
             val wasRunning = serverMetrics.value.isRunning
             val wasTunnelRunning = tunnelState.value is TunnelState.Online || tunnelState.value is TunnelState.Connecting
             val prevCfg = config.value
             val clampedPort = port.coerceIn(1024, 65535)
+            val sanitizedNgrokDomain = SecureConfigStore.sanitizeDomainHost(ngrokCustomDomain)
 
             configStore.updateNetworkSettings(clampedPort, bindAllInterfaces)
             configStore.updateTunnelProvider(tunnelProvider)
-            configStore.updateNgrokSettings(ngrokAuthToken, ngrokCustomDomain, ngrokAutoStart)
+            configStore.updateNgrokSettings(ngrokAuthToken, sanitizedNgrokDomain, ngrokAutoStart, ngrokPoolingEnabled)
             configStore.updateCloudflareSettings(cloudflareTunnelToken, cloudflareHostname)
             configStore.updateHitlTimeoutSec(hitlTimeoutSec)
             configStore.updateRateLimitRpm(rateLimitRpm)
@@ -363,13 +366,13 @@ class DroidMcpViewModel @Inject constructor(
 
             val tunnelConfigChanged = prevCfg.tunnelProvider != tunnelProvider ||
                 prevCfg.localPort != clampedPort ||
-                prevCfg.ngrokCustomDomain != ngrokCustomDomain.trim() ||
+                prevCfg.ngrokCustomDomain != sanitizedNgrokDomain ||
                 prevCfg.ngrokAuthToken != ngrokAuthToken.trim() ||
+                prevCfg.ngrokPoolingEnabled != ngrokPoolingEnabled ||
                 prevCfg.cloudflareTunnelToken != cloudflareTunnelToken.trim() ||
                 prevCfg.cloudflareHostname != cloudflareHostname.trim()
 
             if (wasTunnelRunning && tunnelConfigChanged) {
-                tunnelManager.stop()
                 val canRestart = when (tunnelProvider) {
                     TunnelProviderType.NGROK -> ngrokAuthToken.isNotBlank()
                     TunnelProviderType.SSH_PINGGY,
@@ -378,10 +381,12 @@ class DroidMcpViewModel @Inject constructor(
                     TunnelProviderType.CLOUDFLARE -> true
                     TunnelProviderType.LOCALHOST_ONLY -> false
                 }
-                if (canRestart) {
+                if (!canRestart) {
+                    tunnelManager.stop()
+                } else {
                     val (providerToken, providerDomain) = when (tunnelProvider) {
                         TunnelProviderType.CLOUDFLARE -> cloudflareTunnelToken to cloudflareHostname
-                        else -> ngrokAuthToken to ngrokCustomDomain
+                        else -> ngrokAuthToken to sanitizedNgrokDomain
                     }
                     val latestCfg = configStore.awaitLoadedConfig()
                     tunnelManager.start(
@@ -389,7 +394,8 @@ class DroidMcpViewModel @Inject constructor(
                         port = clampedPort,
                         authToken = providerToken,
                         customDomain = providerDomain,
-                        mcpBearerToken = latestCfg.mcpBearerToken
+                        mcpBearerToken = latestCfg.mcpBearerToken,
+                        poolingEnabled = ngrokPoolingEnabled
                     )
                 }
             }

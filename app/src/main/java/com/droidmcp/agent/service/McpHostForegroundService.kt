@@ -126,7 +126,8 @@ class McpHostForegroundService : Service() {
                             port = cfg.localPort,
                             authToken = providerToken,
                             customDomain = providerDomain,
-                            mcpBearerToken = cfg.mcpBearerToken
+                            mcpBearerToken = cfg.mcpBearerToken,
+                            poolingEnabled = cfg.ngrokPoolingEnabled
                         )
                     }
                     updateOngoingNotification()

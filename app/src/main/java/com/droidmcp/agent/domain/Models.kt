@@ -93,6 +93,7 @@ data class AgentConfig(
     val tunnelProvider: TunnelProviderType = TunnelProviderType.NGROK,
     val ngrokAuthToken: String = "",
     val ngrokCustomDomain: String = "",
+    val ngrokPoolingEnabled: Boolean = false,
     val cloudflareTunnelToken: String = "",
     val cloudflareHostname: String = "",
     val ngrokAutoStart: Boolean = false,

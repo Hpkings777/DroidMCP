@@ -59,7 +59,7 @@ import com.example.ui.theme.LocalLiquidGlass
 fun ServerConfigSheet(
     config: AgentConfig,
     onDismiss: () -> Unit,
-    onSave: (Int, Boolean, TunnelProviderType, String, String, String, String, Boolean, Int, Int) -> Unit
+    onSave: (Int, Boolean, TunnelProviderType, String, String, String, String, Boolean, Int, Int, Boolean) -> Unit
 ) {
     val palette = LocalLiquidGlass.current
     var portText by remember(config.localPort) { mutableStateOf(config.localPort.toString()) }
@@ -68,6 +68,7 @@ fun ServerConfigSheet(
     var providerMenuExpanded by remember { mutableStateOf(false) }
     var ngrokToken by remember(config.ngrokAuthToken) { mutableStateOf(config.ngrokAuthToken) }
     var ngrokDomain by remember(config.ngrokCustomDomain) { mutableStateOf(config.ngrokCustomDomain) }
+    var ngrokPooling by remember(config.ngrokPoolingEnabled) { mutableStateOf(config.ngrokPoolingEnabled) }
     var cfToken by remember(config.cloudflareTunnelToken) { mutableStateOf(config.cloudflareTunnelToken) }
     var cfHostname by remember(config.cloudflareHostname) { mutableStateOf(config.cloudflareHostname) }
     var ngrokAuto by remember(config.ngrokAutoStart) { mutableStateOf(config.ngrokAutoStart) }
@@ -279,6 +280,30 @@ fun ServerConfigSheet(
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth()
                 )
+                DeckGroupedList {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text("Endpoint Pooling", style = MaterialTheme.typography.titleSmall, color = palette.primaryText)
+                            Text(
+                                "Enables --pooling-enabled for zero-downtime restarts (auto-disables if unsupported by plan)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.mutedText
+                            )
+                        }
+                        Switch(
+                            checked = ngrokPooling,
+                            onCheckedChange = { ngrokPooling = it },
+                            colors = liquidSwitchColors(palette.emerald),
+                            modifier = Modifier.testTag("ngrok_pooling_switch")
+                        )
+                    }
+                }
             }
 
             if (selectedProvider == TunnelProviderType.CLOUDFLARE) {
@@ -344,7 +369,8 @@ fun ServerConfigSheet(
                         cfHostname,
                         ngrokAuto,
                         timeout,
-                        selectedRateLimitRpm
+                        selectedRateLimitRpm,
+                        ngrokPooling
                     )
                 },
                 modifier = Modifier
