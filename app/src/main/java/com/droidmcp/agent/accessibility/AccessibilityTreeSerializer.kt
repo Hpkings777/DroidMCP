@@ -289,23 +289,140 @@ class AccessibilityTreeSerializer @Inject constructor() {
         if (needle.isBlank()) return emptyList()
         val matches = mutableListOf<SerializedUiNode>()
         fun walk(node: SerializedUiNode) {
-            val matched = when (matchBy.lowercase()) {
-                "text" -> node.text?.lowercase()?.contains(needle) == true
-                "id" -> node.viewIdResourceName?.lowercase()?.contains(needle) == true
-                "desc", "description" -> node.contentDescription?.lowercase()?.contains(needle) == true
-                "class" -> node.className.lowercase().contains(needle)
-                else -> node.text?.lowercase()?.contains(needle) == true ||
-                    node.contentDescription?.lowercase()?.contains(needle) == true ||
-                    node.viewIdResourceName?.lowercase()?.contains(needle) == true ||
-                    node.className.lowercase().contains(needle)
-            }
-            if (matched) {
+            if (matchesNode(node, needle, matchBy)) {
                 matches.add(node.copy(children = emptyList()))
             }
             node.children.forEach { walk(it) }
         }
         payload.roots.forEach { walk(it) }
         return matches
+    }
+
+    /**
+     * Resolves a semantic match (by text, desc, id, class, or any) and automatically walks up
+     * to the nearest clickable ancestor with non-zero bounds so `click_node` succeeds even when
+     * the label sits inside a clickable row/card container.
+     *
+     * Returns `(matchedNode, tapTargetNode)` where `tapTargetNode` is either the matched node
+     * itself (if clickable or no clickable ancestor exists) or its nearest clickable ancestor.
+     */
+    fun findClickableTarget(
+        payload: AccessibilityTreePayload,
+        query: String,
+        matchBy: String = "any",
+        index: Int = 0
+    ): Pair<SerializedUiNode, SerializedUiNode>? {
+        val needle = query.trim().lowercase()
+        if (needle.isBlank()) return null
+        val candidates = mutableListOf<Pair<SerializedUiNode, SerializedUiNode>>()
+
+        fun walk(node: SerializedUiNode, nearestClickableAncestor: SerializedUiNode?) {
+            val hasValidBounds = node.bounds.width > 0 && node.bounds.height > 0
+            val nextClickable = if (node.clickable && hasValidBounds) node else nearestClickableAncestor
+            if (matchesNode(node, needle, matchBy)) {
+                val target = when {
+                    node.clickable && hasValidBounds -> node
+                    nearestClickableAncestor != null -> nearestClickableAncestor
+                    hasValidBounds -> node
+                    else -> null
+                }
+                if (target != null) {
+                    candidates.add(node.copy(children = emptyList()) to target.copy(children = emptyList()))
+                }
+            }
+            node.children.forEach { walk(it, nextClickable) }
+        }
+
+        payload.roots.forEach { walk(it, null) }
+        if (candidates.isEmpty()) return null
+        val safeIdx = index.coerceIn(0, candidates.lastIndex)
+        return candidates[safeIdx]
+    }
+
+    /**
+     * Produces a clean, deduplicated, reading-order digest of visible screen text to keep
+     * LLM perception prompts ultra-low-token.
+     */
+    fun extractScreenTextLines(
+        payload: AccessibilityTreePayload,
+        maxLines: Int = 120
+    ): List<String> {
+        val limit = maxLines.coerceIn(1, 300)
+        val seen = LinkedHashSet<String>()
+        fun walk(node: SerializedUiNode) {
+            if (seen.size >= limit) return
+            val label = node.text?.trim()?.takeIf { it.isNotBlank() }
+                ?: node.contentDescription?.trim()?.takeIf { it.isNotBlank() }
+            if (label != null) {
+                val normalized = label.replace(Regex("\\s+"), " ").take(240)
+                if (normalized.isNotBlank()) {
+                    seen.add(normalized)
+                }
+            }
+            for (child in node.children) {
+                if (seen.size >= limit) break
+                walk(child)
+            }
+        }
+        payload.roots.forEach { walk(it) }
+        return seen.toList()
+    }
+
+    /**
+     * Collects up to [limit] visible labeled clickable nodes on the active screen for actionable
+     * failure recovery payloads when a target lookup misses.
+     */
+    fun collectNearbyClickableNodes(
+        payload: AccessibilityTreePayload,
+        limit: Int = 8
+    ): List<SerializedUiNode> {
+        val cap = limit.coerceIn(1, 20)
+        val result = mutableListOf<SerializedUiNode>()
+        val seenLabels = HashSet<String>()
+
+        fun firstDescendantLabel(node: SerializedUiNode): String? {
+            node.text?.trim()?.takeIf { it.isNotBlank() }?.let { return it }
+            node.contentDescription?.trim()?.takeIf { it.isNotBlank() }?.let { return it }
+            for (child in node.children) {
+                firstDescendantLabel(child)?.let { return it }
+            }
+            return null
+        }
+
+        fun walk(node: SerializedUiNode) {
+            if (result.size >= cap) return
+            val hasBounds = node.bounds.width > 0 && node.bounds.height > 0
+            if (node.clickable && hasBounds) {
+                val label = firstDescendantLabel(node)
+                if (!label.isNullOrBlank() && seenLabels.add(label.lowercase())) {
+                    result.add(
+                        node.copy(
+                            text = node.text ?: label,
+                            children = emptyList()
+                        )
+                    )
+                }
+            }
+            for (child in node.children) {
+                if (result.size >= cap) break
+                walk(child)
+            }
+        }
+        payload.roots.forEach { walk(it) }
+        return result
+    }
+
+    private fun matchesNode(node: SerializedUiNode, needle: String, matchBy: String): Boolean {
+        return when (matchBy.lowercase()) {
+            "text" -> node.text?.lowercase()?.contains(needle) == true
+            "id" -> node.viewIdResourceName?.lowercase()?.contains(needle) == true
+            "desc", "description" -> node.contentDescription?.lowercase()?.contains(needle) == true
+            "class" -> node.className.lowercase().contains(needle)
+            else -> node.text?.lowercase()?.contains(needle) == true ||
+                node.contentDescription?.lowercase()?.contains(needle) == true ||
+                node.viewIdResourceName?.lowercase()?.contains(needle) == true ||
+                node.className.lowercase().contains(needle)
+        }
     }
 
     companion object {

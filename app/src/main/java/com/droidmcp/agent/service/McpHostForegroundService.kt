@@ -25,6 +25,7 @@ import com.droidmcp.agent.domain.WakeLockMode
 import com.droidmcp.agent.mcp.McpHttpServer
 import com.droidmcp.agent.mcp.McpToolCatalog
 import com.droidmcp.agent.tunnel.TunnelManager
+import com.droidmcp.agent.ui.fx.ToolActionFxOverlayController
 import com.example.MainActivity
 import com.example.R
 import dagger.hilt.android.AndroidEntryPoint
@@ -44,6 +45,7 @@ class McpHostForegroundService : Service() {
     @Inject lateinit var mcpHttpServer: McpHttpServer
     @Inject lateinit var tunnelManager: TunnelManager
     @Inject lateinit var overlayController: DynamicAgentOverlayController
+    @Inject lateinit var actionFxOverlayController: ToolActionFxOverlayController
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -99,6 +101,7 @@ class McpHostForegroundService : Service() {
                     applyWakeLockPolicy(cfg.wakeLockMode)
                     mcpHttpServer.start(cfg.localPort, cfg.bindAllInterfaces, cfg.rateLimitRpm)
                     overlayController.attachIfPermitted()
+                    actionFxOverlayController.attachIfPermitted()
                     WatchdogWorker.schedulePeriodic(applicationContext)
 
                     val canAutoStartTunnel = cfg.ngrokAutoStart &&
@@ -154,6 +157,7 @@ class McpHostForegroundService : Service() {
         mcpHttpServer.stop()
         tunnelManager.stop()
         overlayController.detach()
+        actionFxOverlayController.detach()
         releaseLocks()
         DroidMcpTileService.requestTileSync(applicationContext)
     }

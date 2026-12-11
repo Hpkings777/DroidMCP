@@ -94,7 +94,8 @@ data class AgentConfig(
     val wakeLockMode: WakeLockMode = WakeLockMode.ACTIVE_SESSION,
     val executionTier: ExecutionTier = ExecutionTier.GUARDED_CONTROL,
     val hitlTimeoutSec: Int = 15,
-    val serviceDesiredRunning: Boolean = false
+    val serviceDesiredRunning: Boolean = false,
+    val actionVisualFxEnabled: Boolean = true
 )
 
 data class McpToolSpec(
@@ -217,5 +218,6 @@ data class NotificationSnapshot(
     val subText: String = "",
     val postTimeMs: Long,
     val isOngoing: Boolean,
-    val isClearable: Boolean
+    val isClearable: Boolean,
+    val canReply: Boolean = false
 )

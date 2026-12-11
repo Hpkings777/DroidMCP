@@ -32,6 +32,7 @@ import com.droidmcp.agent.service.McpHostForegroundService
 import com.droidmcp.agent.service.PermissionInspector
 import com.droidmcp.agent.service.WatchdogWorker
 import com.droidmcp.agent.tunnel.TunnelManager
+import com.droidmcp.agent.ui.fx.ToolActionFxBus
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
@@ -77,6 +78,7 @@ class DroidMcpViewModel @Inject constructor(
     private val accessControlEngine: AccessControlEngine,
     private val activityBus: AgentActivityBus,
     private val trafficBus: McpTrafficBus,
+    private val actionFxBus: ToolActionFxBus,
     private val okHttpClient: OkHttpClient
 ) : ViewModel() {
 
@@ -191,6 +193,15 @@ class DroidMcpViewModel @Inject constructor(
     fun updateWakeLockMode(mode: WakeLockMode) {
         viewModelScope.launch {
             configStore.updateWakeLockMode(mode)
+        }
+    }
+
+    fun updateActionVisualFxEnabled(enabled: Boolean) {
+        if (!enabled) {
+            actionFxBus.clear()
+        }
+        viewModelScope.launch {
+            configStore.updateActionVisualFxEnabled(enabled)
         }
     }
 

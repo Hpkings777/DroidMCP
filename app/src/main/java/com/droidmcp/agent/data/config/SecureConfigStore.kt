@@ -107,7 +107,8 @@ class SecureConfigStore internal constructor(
                 ?.let { runCatching { ExecutionTier.valueOf(it) }.getOrNull() }
                 ?: ExecutionTier.GUARDED_CONTROL,
             hitlTimeoutSec = prefs[KEY_HITL_TIMEOUT_SEC] ?: DEFAULT_HITL_TIMEOUT_SEC,
-            serviceDesiredRunning = prefs[KEY_SERVICE_DESIRED_RUNNING] ?: false
+            serviceDesiredRunning = prefs[KEY_SERVICE_DESIRED_RUNNING] ?: false,
+            actionVisualFxEnabled = prefs[KEY_ACTION_VISUAL_FX] ?: true
         )
     }
 
@@ -237,6 +238,12 @@ class SecureConfigStore internal constructor(
         }
     }
 
+    suspend fun updateActionVisualFxEnabled(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_ACTION_VISUAL_FX] = enabled
+        }
+    }
+
     private fun encrypt(plaintext: String, aad: ByteArray): String {
         val cipherBytes = aead.encrypt(plaintext.toByteArray(Charsets.UTF_8), aad)
         return Base64.encodeToString(cipherBytes, Base64.NO_WRAP)
@@ -284,5 +291,6 @@ class SecureConfigStore internal constructor(
         private val KEY_EXECUTION_TIER = stringPreferencesKey("execution_tier")
         private val KEY_HITL_TIMEOUT_SEC = intPreferencesKey("hitl_timeout_sec")
         private val KEY_SERVICE_DESIRED_RUNNING = booleanPreferencesKey("service_desired_running")
+        private val KEY_ACTION_VISUAL_FX = booleanPreferencesKey("action_visual_fx_enabled")
     }
 }

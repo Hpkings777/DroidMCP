@@ -49,8 +49,14 @@ class McpJsonRpcHandler(
             "ping" -> successResponse(id, buildJsonObject {})
             "tools/list" -> handleToolsList(id)
             "tools/call" -> handleToolsCall(id, params, clientIp, onToolEvent)
-            "resources/list" -> successResponse(id, buildJsonObject { putJsonArray("resources") {} })
-            "prompts/list" -> successResponse(id, buildJsonObject { putJsonArray("prompts") {} })
+            "resources/list" -> successResponse(id, buildJsonObject {
+                put("resources", McpPromptCatalog.listResourcesJson())
+            })
+            "resources/read" -> handleResourceRead(id, params)
+            "prompts/list" -> successResponse(id, buildJsonObject {
+                put("prompts", McpPromptCatalog.listPromptsJson())
+            })
+            "prompts/get" -> handlePromptGet(id, params)
             else -> errorResponse(id, -32601, "Method not found: $method")
         }
     }
@@ -67,17 +73,42 @@ class McpJsonRpcHandler(
                 putJsonObject("tools") {
                     put("listChanged", true)
                 }
+                putJsonObject("prompts") {
+                    put("listChanged", false)
+                }
+                putJsonObject("resources") {
+                    put("subscribe", false)
+                    put("listChanged", false)
+                }
             }
             putJsonObject("serverInfo") {
                 put("name", "DroidMCP")
-                put("version", "1.0.0")
+                put("version", "1.1.0")
             }
-            put(
-                "instructions",
-                "DroidMCP exposes native Android Accessibility UI inspection, gestures, zero-prompt screenshots, and system utilities protected by per-tool ACLs and Sensitive App Privacy Shield."
-            )
+            put("instructions", McpPromptCatalog.SERVER_INSTRUCTIONS)
         }
         return successResponse(id, result)
+    }
+
+    private fun handlePromptGet(id: JsonElement, params: JsonObject): JsonObject {
+        val name = params["name"]?.jsonPrimitive?.content?.trim().orEmpty()
+        if (name.isBlank()) {
+            return errorResponse(id, -32602, "Invalid params: missing prompt 'name'")
+        }
+        val arguments = params["arguments"]?.let { runCatching { it.jsonObject }.getOrNull() }
+        val payload = McpPromptCatalog.getPromptJson(name, arguments)
+            ?: return errorResponse(id, -32602, "Unknown MCP prompt: $name")
+        return successResponse(id, payload)
+    }
+
+    private fun handleResourceRead(id: JsonElement, params: JsonObject): JsonObject {
+        val uri = params["uri"]?.jsonPrimitive?.content?.trim().orEmpty()
+        if (uri.isBlank()) {
+            return errorResponse(id, -32602, "Invalid params: missing resource 'uri'")
+        }
+        val payload = McpPromptCatalog.readResourceJson(uri)
+            ?: return errorResponse(id, -32602, "Unknown MCP resource: $uri")
+        return successResponse(id, payload)
     }
 
     private suspend fun handleToolsList(id: JsonElement): JsonObject {

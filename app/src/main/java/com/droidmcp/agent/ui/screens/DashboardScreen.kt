@@ -141,6 +141,7 @@ fun DashboardScreen(
     onSelectTier: (ExecutionTier) -> Unit,
     onBuildMcpConfig: (McpClientPreset) -> String,
     onBuildQrPayload: (Boolean) -> String = { "" },
+    onToggleActionVisualFx: (Boolean) -> Unit = {},
     onSaveSettings: (Int, Boolean, TunnelProviderType, String, String, String, String, Boolean, Int, Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -848,6 +849,7 @@ fun DashboardScreen(
     if (showSettingsSheet) {
         ServerNgrokSettingsSheet(
             config = config,
+            onToggleActionVisualFx = onToggleActionVisualFx,
             onDismiss = { showSettingsSheet = false },
             onSave = { port, bindAll, provider, ngrokToken, ngrokDomain, cfToken, cfHost, autoStart, timeout, rateLimitRpm ->
                 onSaveSettings(port, bindAll, provider, ngrokToken, ngrokDomain, cfToken, cfHost, autoStart, timeout, rateLimitRpm)
@@ -1138,6 +1140,7 @@ private fun TactileIconButton(
 @Composable
 private fun ServerNgrokSettingsSheet(
     config: AgentConfig,
+    onToggleActionVisualFx: (Boolean) -> Unit,
     onDismiss: () -> Unit,
     onSave: (Int, Boolean, TunnelProviderType, String, String, String, String, Boolean, Int, Int) -> Unit
 ) {
@@ -1423,6 +1426,31 @@ private fun ServerNgrokSettingsSheet(
                         colors = liquidSwitchColors(palette.emerald)
                     )
                 }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text(
+                        "Action Visual FX",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = palette.primaryText
+                    )
+                    Text(
+                        "Show luminous non-touch-blocking tap ripples, swipe comets, scan edge glow, and shutter cues",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.mutedText
+                    )
+                }
+                Switch(
+                    checked = config.actionVisualFxEnabled,
+                    onCheckedChange = onToggleActionVisualFx,
+                    colors = liquidSwitchColors(palette.emerald),
+                    modifier = Modifier.testTag("action_visual_fx_switch")
+                )
             }
 
             Button(

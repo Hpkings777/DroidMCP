@@ -302,6 +302,7 @@ private fun DashboardRoute(
         onSelectTier = viewModel::updateExecutionTier,
         onBuildMcpConfig = viewModel::buildMcpClientConfigJson,
         onBuildQrPayload = viewModel::buildQrPairingPayload,
+        onToggleActionVisualFx = viewModel::updateActionVisualFxEnabled,
         onSaveSettings = viewModel::saveServerAndTunnelSettings
     )
 }

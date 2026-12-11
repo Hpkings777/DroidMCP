@@ -825,6 +825,17 @@ class AccessControlEngine(
 
         fun buildHumanSummary(toolName: String, args: JsonObject): String {
             return when (toolName) {
+                "get_current_activity" -> "Checking foreground screen"
+                "extract_screen_text" -> "Reading visible screen text"
+                "click_node" -> {
+                    val target = args["text"]?.jsonPrimitive?.content
+                        ?: args["desc"]?.jsonPrimitive?.content
+                        ?: args["id"]?.jsonPrimitive?.content
+                        ?: args["node_id"]?.jsonPrimitive?.content
+                        ?: "target"
+                    "Clicking '$target'"
+                }
+                "clear_and_type" -> "Replacing text in input field"
                 "tap" -> {
                     val nid = args["node_id"]?.jsonPrimitive?.content
                     if (!nid.isNullOrBlank()) "Agent tapping node $nid"
@@ -843,6 +854,19 @@ class AccessControlEngine(
                 "wait_for_idle" -> "Agent waiting for UI to settle"
                 "launch_app" -> "Agent launching ${args["package_name"]?.jsonPrimitive?.content ?: "app"}"
                 "open_url" -> "Agent opening URL"
+                "open_system_settings" -> "Opening ${args["panel"]?.jsonPrimitive?.content ?: "system"} settings"
+                "open_panel" -> "Opening ${args["panel"]?.jsonPrimitive?.content ?: "system"} shade"
+                "media_control" -> "Media: ${args["action"]?.jsonPrimitive?.content ?: "control"}"
+                "set_volume" -> "Adjusting ${args["stream"]?.jsonPrimitive?.content ?: "media"} volume"
+                "toggle_flashlight" -> "Toggling flashlight"
+                "set_brightness" -> "Adjusting screen brightness"
+                "wake_screen" -> "Waking screen"
+                "dismiss_notification" -> "Dismissing notification"
+                "reply_notification" -> "Replying to notification"
+                "set_alarm_or_timer" -> "Setting ${args["type"]?.jsonPrimitive?.content ?: "alarm/timer"}"
+                "share_content" -> "Sharing text content"
+                "haptic_feedback" -> "Triggering haptic cue"
+                "show_toast" -> "Showing on-screen toast"
                 "batch_actions" -> {
                     val count = (args["steps"] as? JsonArray)?.size ?: 0
                     "Agent running $count-step batch"
