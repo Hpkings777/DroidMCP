@@ -15,9 +15,15 @@ import com.droidmcp.agent.domain.McpToolSpec
 import com.droidmcp.agent.mcp.McpToolCatalog
 import com.droidmcp.agent.mcp.McpTrafficBus
 import com.droidmcp.agent.mcp.TrafficStatus
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -60,10 +66,16 @@ interface AuditSink {
 
 @Singleton
 class AgentActivityBus @Inject constructor() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val _pillState = MutableStateFlow<AgentPillState>(AgentPillState.Idle)
     val pillState: StateFlow<AgentPillState> = _pillState.asStateFlow()
 
+    @Volatile
+    private var autoClearJob: Job? = null
+
     fun setExecuting(toolName: String, summary: String, argsOneLiner: String = "") {
+        autoClearJob?.cancel()
+        autoClearJob = null
         _pillState.value = AgentPillState.Executing(
             toolName = toolName,
             summary = summary,
@@ -71,16 +83,62 @@ class AgentActivityBus @Inject constructor() {
         )
     }
 
+    fun setDone(
+        toolName: String,
+        summary: String = "",
+        durationMs: Long = 0L,
+        holdMs: Long = DEFAULT_DONE_HOLD_MS
+    ) {
+        autoClearJob?.cancel()
+        val doneState = AgentPillState.Done(
+            toolName = toolName,
+            summary = summary,
+            durationMs = durationMs
+        )
+        _pillState.value = doneState
+        if (holdMs > 0L) {
+            autoClearJob = scope.launch {
+                delay(holdMs)
+                if (_pillState.value === doneState) {
+                    _pillState.value = AgentPillState.Idle
+                }
+            }
+        }
+    }
+
     fun setAwaitingHitl(request: HitlRequest, onDecision: (HitlDecision) -> Unit) {
+        autoClearJob?.cancel()
+        autoClearJob = null
         _pillState.value = AgentPillState.AwaitingHitl(request, onDecision)
     }
 
-    fun setError(code: Int, message: String) {
-        _pillState.value = AgentPillState.Error(code = code, message = message)
+    fun setError(
+        code: Int,
+        message: String,
+        holdMs: Long = DEFAULT_ERROR_HOLD_MS
+    ) {
+        autoClearJob?.cancel()
+        val errorState = AgentPillState.Error(code = code, message = message)
+        _pillState.value = errorState
+        if (holdMs > 0L) {
+            autoClearJob = scope.launch {
+                delay(holdMs)
+                if (_pillState.value === errorState) {
+                    _pillState.value = AgentPillState.Idle
+                }
+            }
+        }
     }
 
     fun setIdle() {
+        autoClearJob?.cancel()
+        autoClearJob = null
         _pillState.value = AgentPillState.Idle
+    }
+
+    companion object {
+        const val DEFAULT_DONE_HOLD_MS = 720L
+        const val DEFAULT_ERROR_HOLD_MS = 2_400L
     }
 }
 
@@ -276,11 +334,18 @@ class AccessControlEngine(
                 summary = result.summary,
                 durationMs = duration
             )
+            if (result.isError) {
+                activityBus.setError(ERR_INTERNAL, result.summary.ifBlank { "$toolName failed" })
+            } else {
+                activityBus.setDone(toolName = toolName, summary = result.summary, durationMs = duration)
+            }
             Result.success(result)
         } catch (e: Exception) {
+            val errMsg = "Tool execution failed: ${e.message ?: "unknown error"}"
+            activityBus.setError(ERR_INTERNAL, errMsg)
             failAndLog(
                 code = ERR_INTERNAL,
-                message = "Tool execution failed: ${e.message ?: "unknown error"}",
+                message = errMsg,
                 toolName = toolName,
                 method = method,
                 sanitizedArgs = sanitizedArgs,
@@ -290,8 +355,6 @@ class AccessControlEngine(
                 trafficId = trafficId,
                 trafficStatus = TrafficStatus.ERROR
             )
-        } finally {
-            activityBus.setIdle()
         }
     }
 
@@ -610,11 +673,22 @@ class AccessControlEngine(
                 summary = summary,
                 durationMs = totalDuration
             )
+            if (hadError) {
+                activityBus.setError(ERR_INTERNAL, summary)
+            } else {
+                activityBus.setDone(
+                    toolName = "batch_actions",
+                    summary = "${completedCount}/${parsedSteps.size} done",
+                    durationMs = totalDuration
+                )
+            }
             Result.success(result)
         } catch (e: Exception) {
+            val errMsg = "Batch execution failed: ${e.message ?: "unknown error"}"
+            activityBus.setError(ERR_INTERNAL, errMsg)
             failAndLog(
                 code = ERR_INTERNAL,
-                message = "Batch execution failed: ${e.message ?: "unknown error"}",
+                message = errMsg,
                 toolName = "batch_actions",
                 method = method,
                 sanitizedArgs = sanitizedArgs,
@@ -624,8 +698,6 @@ class AccessControlEngine(
                 trafficId = trafficId,
                 trafficStatus = TrafficStatus.ERROR
             )
-        } finally {
-            activityBus.setIdle()
         }
     }
 

@@ -1,8 +1,11 @@
 package com.droidmcp.agent
 
+import android.graphics.Rect
+import android.view.WindowManager
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -15,9 +18,16 @@ import com.droidmcp.agent.domain.HitlDecision
 import com.droidmcp.agent.domain.HitlRequest
 import com.droidmcp.agent.domain.TunnelProviderType
 import com.droidmcp.agent.domain.TunnelState
+import com.droidmcp.agent.security.AgentActivityBus
+import com.droidmcp.agent.service.DynamicAgentOverlayController
 import com.droidmcp.agent.ui.theme.AgentPill
+import com.droidmcp.agent.ui.theme.CutoutAnchorGeometry
 import com.example.ui.theme.DroidMcpTheme
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -32,9 +42,18 @@ class AgentPillUiTest {
     val composeRule = createComposeRule()
 
     @Test
-    fun rendersEveryStateThroughSingleUnifiedPillRoot() {
+    fun rendersEveryDynamicIslandStateThroughSingleUnifiedPillRoot() {
         var pillState by mutableStateOf<AgentPillState>(AgentPillState.Idle)
         var tunnelState by mutableStateOf<TunnelState>(TunnelState.Online("https://demo.lhr.life", 20L))
+
+        val centerCutout = CutoutAnchorGeometry(
+            topOffsetPx = 18,
+            horizontalOffsetPx = 0,
+            cutoutWidthDp = 28f,
+            cutoutHeightDp = 26f,
+            idleCapsuleHeightDp = 32f,
+            hasCenterCutout = true
+        )
 
         composeRule.setContent {
             DroidMcpTheme(darkTheme = true) {
@@ -42,25 +61,29 @@ class AgentPillUiTest {
                     state = pillState,
                     tunnelState = tunnelState,
                     tunnelProvider = TunnelProviderType.SSH_LOCALHOST_RUN,
-                    reducedMotionOverride = true
+                    reducedMotionOverride = true,
+                    cutoutGeometry = centerCutout
                 )
             }
         }
 
-        // 1. Idle (Online)
+        // 1. Idle (Camera-hugging micro-capsule, Online)
         composeRule.onAllNodesWithTag("agent_pill_root").assertCountEquals(1)
-        composeRule.onNodeWithTag("agent_pill_idle").assertIsDisplayed()
-        composeRule.onNodeWithText("DroidMCP Live").assertIsDisplayed()
+        composeRule.onNodeWithTag("agent_pill_idle")
+            .assertIsDisplayed()
+            .assertContentDescriptionEquals("DroidMCP Live")
 
-        // 2. Idle (Tunnel Offline micro-status)
+        // 2. Idle (Tunnel Offline ambient dot micro-status)
         composeRule.runOnIdle {
             tunnelState = TunnelState.Error("gateway disconnected")
         }
         composeRule.waitForIdle()
         composeRule.onAllNodesWithTag("agent_pill_root").assertCountEquals(1)
-        composeRule.onNodeWithText("Tunnel Offline").assertIsDisplayed()
+        composeRule.onNodeWithTag("agent_pill_idle")
+            .assertIsDisplayed()
+            .assertContentDescriptionEquals("DroidMCP Tunnel Offline")
 
-        // 3. Executing
+        // 3. Executing (Split-island bloom)
         composeRule.runOnIdle {
             pillState = AgentPillState.Executing(
                 toolName = "scroll_to",
@@ -74,7 +97,21 @@ class AgentPillUiTest {
         composeRule.onNodeWithTag("agent_pill_executing").assertIsDisplayed()
         composeRule.onNodeWithText("scroll_to").assertIsDisplayed()
 
-        // 4. AwaitingHitl
+        // 4. Done (Brief completion confirmation pulse)
+        composeRule.runOnIdle {
+            pillState = AgentPillState.Done(
+                toolName = "scroll_to",
+                summary = "Scrolled",
+                durationMs = 420L
+            )
+        }
+        composeRule.waitForIdle()
+        composeRule.onAllNodesWithTag("agent_pill_root").assertCountEquals(1)
+        composeRule.onNodeWithTag("agent_pill_done").assertIsDisplayed()
+        composeRule.onNodeWithText("scroll_to").assertIsDisplayed()
+        composeRule.onNodeWithText("420ms").assertIsDisplayed()
+
+        // 5. AwaitingHitl (Expanded OLED Island card with tactile pill actions)
         composeRule.runOnIdle {
             pillState = AgentPillState.AwaitingHitl(
                 request = HitlRequest(
@@ -91,9 +128,10 @@ class AgentPillUiTest {
         composeRule.onAllNodesWithTag("agent_pill_root").assertCountEquals(1)
         composeRule.onNodeWithTag("agent_pill_hitl").assertIsDisplayed()
         composeRule.onNodeWithTag("hitl_countdown_ring").assertIsDisplayed()
+        composeRule.onNodeWithText("APPROVAL REQUIRED").assertIsDisplayed()
         composeRule.onNodeWithText("Agent tapping node n_4").assertIsDisplayed()
 
-        // 5. Error
+        // 6. Error (Crimson-accented capsule)
         composeRule.runOnIdle {
             pillState = AgentPillState.Error(
                 code = -32004,
@@ -164,6 +202,7 @@ class AgentPillUiTest {
         val states = listOf(
             AgentPillState.Idle,
             AgentPillState.Executing("tap", "Agent tapping (100, 200)", "x:100, y:200"),
+            AgentPillState.Done("tap", "Tapped", 180L),
             AgentPillState.AwaitingHitl(
                 HitlRequest("stress-1", "scroll_to", "Agent scrolling to 'Settings'", """{"query":"Settings"}""", 15),
                 onDecision = {}
@@ -175,6 +214,8 @@ class AgentPillUiTest {
             composeRule.runOnIdle {
                 pillState = when (val base = states[idx % states.size]) {
                     is AgentPillState.AwaitingHitl -> base.copy(request = base.request.copy(requestId = "stress-$idx"))
+                    is AgentPillState.Done -> base.copy(timestampMs = idx.toLong())
+                    is AgentPillState.Error -> base.copy(timestampMs = idx.toLong())
                     else -> base
                 }
             }
@@ -212,7 +253,13 @@ class AgentPillUiTest {
         composeRule.onNodeWithTag("agent_pill_executing").assertIsDisplayed()
         composeRule.onAllNodesWithTag("agent_pill_elapsed_ticker").assertCountEquals(1)
 
-        // Executing -> AwaitingHitl -> Idle
+        // Executing -> Done -> AwaitingHitl -> Idle
+        composeRule.runOnIdle {
+            pillState = AgentPillState.Done(toolName = "tap", summary = "Tapped", durationMs = 95L)
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("agent_pill_done").assertIsDisplayed()
+
         composeRule.runOnIdle {
             pillState = AgentPillState.AwaitingHitl(
                 request = HitlRequest("life-1", "tap", "Approve tap", """{"x":300,"y":400}""", 15),
@@ -228,5 +275,99 @@ class AgentPillUiTest {
         }
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("agent_pill_idle").assertIsDisplayed()
+    }
+
+    @Test
+    fun overlayFlagsPreventHorizontalTouchBlockingInPassiveStatesAndAnchorToCutout() {
+        // 1. Passive states must be FLAG_NOT_TOUCHABLE; only AwaitingHitl intercepts touches
+        assertFalse(DynamicAgentOverlayController.isInteractivePillState(AgentPillState.Idle))
+        assertFalse(DynamicAgentOverlayController.isInteractivePillState(AgentPillState.Executing("tap", "Tap")))
+        assertFalse(DynamicAgentOverlayController.isInteractivePillState(AgentPillState.Done("tap", "Done", 100L)))
+        assertFalse(DynamicAgentOverlayController.isInteractivePillState(AgentPillState.Error(-1, "Err")))
+        assertTrue(
+            DynamicAgentOverlayController.isInteractivePillState(
+                AgentPillState.AwaitingHitl(HitlRequest("id", "tap", "Tap", "{}", 15), onDecision = {})
+            )
+        )
+
+        val passiveFlags = DynamicAgentOverlayController.computeOverlayWindowFlags(isInteractive = false)
+        assertTrue(
+            "Passive overlay MUST set FLAG_NOT_TOUCHABLE so touches beside the pill pass through",
+            (passiveFlags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0
+        )
+        assertTrue(
+            "Overlay must set FLAG_LAYOUT_NO_LIMITS to sit inside status bar / display cutout",
+            (passiveFlags and WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS) != 0
+        )
+        assertTrue(
+            "Overlay must never steal keyboard focus",
+            (passiveFlags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) != 0
+        )
+
+        val interactiveFlags = DynamicAgentOverlayController.computeOverlayWindowFlags(isInteractive = true)
+        assertEquals(
+            "Interactive HITL overlay must clear FLAG_NOT_TOUCHABLE so buttons are clickable",
+            0,
+            interactiveFlags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        )
+        assertTrue((interactiveFlags and WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL) != 0)
+
+        // 2. Centered front-camera punch-hole anchors pill vertically around the cutout
+        val centeredCutoutRect = Rect(504, 24, 576, 96) // 1080px wide, 3x density, center punch-hole
+        val cutoutAnchor = DynamicAgentOverlayController.computeCutoutAnchor(
+            screenWidthPx = 1080,
+            statusBarHeightPx = 114,
+            topCutoutRect = centeredCutoutRect,
+            density = 3f
+        )
+        assertTrue(cutoutAnchor.hasCenterCutout)
+        assertTrue("Pill must sit inside status bar rather than below it", cutoutAnchor.topOffsetPx < 40)
+        assertEquals(0, cutoutAnchor.horizontalOffsetPx)
+        assertTrue(cutoutAnchor.idleCapsuleWidthDp > 56f)
+
+        // 3. Corner punch-hole or no cutout falls back cleanly to centered inside the status bar
+        val cornerCutoutRect = Rect(32, 24, 104, 96)
+        val cornerFallback = DynamicAgentOverlayController.computeCutoutAnchor(
+            screenWidthPx = 1080,
+            statusBarHeightPx = 108,
+            topCutoutRect = cornerCutoutRect,
+            density = 3f
+        )
+        assertFalse(cornerFallback.hasCenterCutout)
+        assertEquals(0, cornerFallback.horizontalOffsetPx)
+        assertTrue(
+            "Fallback pill must be vertically centered inside status bar",
+            cornerFallback.topOffsetPx in 12..30
+        )
+
+        val noCutoutFallback = DynamicAgentOverlayController.computeCutoutAnchor(
+            screenWidthPx = 1080,
+            statusBarHeightPx = 96,
+            topCutoutRect = null,
+            density = 3f
+        )
+        assertFalse(noCutoutFallback.hasCenterCutout)
+        assertTrue(noCutoutFallback.topOffsetPx in 12..24)
+    }
+
+    @Test
+    fun activityBusDonePulseAutoRetractsToIdleAndCancelsWhenNewToolStarts() = runBlocking {
+        val bus = AgentActivityBus()
+        bus.setDone(toolName = "tap", summary = "Tapped", durationMs = 120L, holdMs = 80L)
+        assertTrue(bus.pillState.value is AgentPillState.Done)
+
+        delay(160L)
+        assertEquals(AgentPillState.Idle, bus.pillState.value)
+
+        // Starting a new tool while Done is holding cancels the auto-retract timer
+        bus.setDone(toolName = "tap", summary = "Tapped", durationMs = 90L, holdMs = 100L)
+        delay(25L)
+        bus.setExecuting(toolName = "swipe", summary = "Swiping up")
+        delay(130L)
+        assertTrue(
+            "Pending Done auto-retract must not overwrite a subsequent Executing state",
+            bus.pillState.value is AgentPillState.Executing
+        )
+        bus.setIdle()
     }
 }

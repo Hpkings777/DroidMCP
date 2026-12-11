@@ -191,6 +191,12 @@ sealed interface AgentPillState {
         val argsOneLiner: String = "",
         val startedAtMs: Long = System.currentTimeMillis()
     ) : AgentPillState
+    data class Done(
+        val toolName: String,
+        val summary: String = "",
+        val durationMs: Long = 0L,
+        val timestampMs: Long = System.currentTimeMillis()
+    ) : AgentPillState
     data class AwaitingHitl(
         val request: HitlRequest,
         val onDecision: (HitlDecision) -> Unit
