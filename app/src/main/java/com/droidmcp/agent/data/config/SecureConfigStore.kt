@@ -118,7 +118,8 @@ class SecureConfigStore internal constructor(
             pillOffsetYDp = (prefs[KEY_PILL_OFFSET_Y_DP] ?: DEFAULT_PILL_OFFSET_Y_DP).coerceIn(0, 48),
             darkTheme = prefs[KEY_DARK_THEME] ?: true,
             geminiApiKey = geminiApiKey,
-            geminiLiveModel = prefs[KEY_GEMINI_LIVE_MODEL].orEmpty()
+            geminiLiveModel = prefs[KEY_GEMINI_LIVE_MODEL].orEmpty(),
+            geminiLiveFloatDockEnabled = prefs[KEY_GEMINI_LIVE_FLOAT_DOCK] ?: true
         )
     }
 
@@ -291,6 +292,12 @@ class SecureConfigStore internal constructor(
         }
     }
 
+    suspend fun updateGeminiLiveFloatDockEnabled(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_GEMINI_LIVE_FLOAT_DOCK] = enabled
+        }
+    }
+
     private fun encrypt(plaintext: String, aad: ByteArray): String {
         val cipherBytes = aead.encrypt(plaintext.toByteArray(Charsets.UTF_8), aad)
         return Base64.encodeToString(cipherBytes, Base64.NO_WRAP)
@@ -362,5 +369,6 @@ class SecureConfigStore internal constructor(
         private val KEY_DARK_THEME = booleanPreferencesKey("dark_theme")
         private val KEY_GEMINI_API_KEY_ENC = stringPreferencesKey("gemini_api_key_enc")
         private val KEY_GEMINI_LIVE_MODEL = stringPreferencesKey("gemini_live_model")
+        private val KEY_GEMINI_LIVE_FLOAT_DOCK = booleanPreferencesKey("gemini_live_float_dock_enabled")
     }
 }

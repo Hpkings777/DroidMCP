@@ -1,6 +1,7 @@
 package com.example
 
 import android.Manifest
+import android.content.Intent
 import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.Bundle
@@ -77,8 +78,13 @@ private const val ROUTE_GEMINI_LIVE = "gemini_live"
 
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
+    private val openLiveSignal = mutableStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (intent?.getBooleanExtra(EXTRA_OPEN_GEMINI_LIVE, false) == true) {
+            openLiveSignal.value++
+        }
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
@@ -108,10 +114,23 @@ class MainActivity : ComponentActivity() {
                 DroidMcpRootApp(
                     darkTheme = darkTheme,
                     onToggleTheme = viewModel::toggleDarkTheme,
+                    openLiveTrigger = openLiveSignal.value,
                     viewModel = viewModel
                 )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_OPEN_GEMINI_LIVE, false)) {
+            openLiveSignal.value++
+        }
+    }
+
+    companion object {
+        const val EXTRA_OPEN_GEMINI_LIVE = "com.droidmcp.agent.EXTRA_OPEN_GEMINI_LIVE"
     }
 }
 
@@ -124,19 +143,41 @@ class MainActivity : ComponentActivity() {
 fun DroidMcpRootApp(
     darkTheme: Boolean,
     onToggleTheme: () -> Unit,
+    openLiveTrigger: Int = 0,
     viewModel: DroidMcpViewModel = hiltViewModel()
 ) {
     var currentRoute by rememberSaveable { mutableStateOf(ROUTE_DASHBOARD) }
+    var isActivityInForeground by remember { mutableStateOf(true) }
+
+    androidx.compose.runtime.LaunchedEffect(openLiveTrigger) {
+        if (openLiveTrigger > 0) {
+            currentRoute = ROUTE_GEMINI_LIVE
+        }
+    }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                viewModel.refreshEnvironment()
+            when (event) {
+                Lifecycle.Event.ON_START -> isActivityInForeground = true
+                Lifecycle.Event.ON_RESUME -> {
+                    isActivityInForeground = true
+                    viewModel.refreshEnvironment()
+                }
+                Lifecycle.Event.ON_STOP -> isActivityInForeground = false
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            viewModel.setInGeminiLiveScreen(false)
+        }
+    }
+
+    // Automatically attach floating Live dock whenever user leaves GeminiLiveScreen (or backgrounds app)
+    androidx.compose.runtime.LaunchedEffect(isActivityInForeground, currentRoute) {
+        viewModel.setInGeminiLiveScreen(isActivityInForeground && currentRoute == ROUTE_GEMINI_LIVE)
     }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -382,14 +423,14 @@ private fun GeminiLiveRoute(
     onClose: () -> Unit,
     onRequestAudioPermission: (String) -> Unit
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     val liveState by viewModel.geminiLiveState.collectAsStateWithLifecycle()
-    val savedApiKey by remember(viewModel) {
-        viewModel.config.map { it.geminiApiKey }.distinctUntilChanged()
-    }.collectAsStateWithLifecycle(initialValue = "")
+    val config by viewModel.config.collectAsStateWithLifecycle()
+    val permissions by viewModel.permissions.collectAsStateWithLifecycle()
 
     GeminiLiveScreen(
         liveState = liveState,
-        savedApiKey = savedApiKey,
+        savedApiKey = config.geminiApiKey,
         onClose = onClose,
         onConnectVoice = {
             if (liveState.micPermissionGranted) {
@@ -413,7 +454,15 @@ private fun GeminiLiveRoute(
         onSaveApiKeyAndFetchModels = viewModel::saveGeminiApiKeyAndFetchModels,
         onRefreshModels = viewModel::fetchGeminiLiveModels,
         onSelectModel = viewModel::selectGeminiLiveModel,
-        onClearTranscript = viewModel::clearGeminiLiveTranscript
+        onClearTranscript = viewModel::clearGeminiLiveTranscript,
+        floatDockEnabled = config.geminiLiveFloatDockEnabled,
+        overlayGranted = permissions.overlayGranted,
+        onToggleFloatDock = viewModel::updateGeminiLiveFloatDockEnabled,
+        onRequestOverlayPermission = {
+            runCatching {
+                context.startActivity(viewModel.getPermissionInspector().overlaySettingsIntent())
+            }
+        }
     )
 }
 

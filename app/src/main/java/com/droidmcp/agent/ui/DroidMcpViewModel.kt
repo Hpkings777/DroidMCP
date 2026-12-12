@@ -32,6 +32,7 @@ import com.droidmcp.agent.mcp.McpTrafficEvent
 import com.droidmcp.agent.security.AccessControlEngine
 import com.droidmcp.agent.security.AgentActivityBus
 import com.droidmcp.agent.service.DynamicAgentOverlayController
+import com.droidmcp.agent.service.GeminiLiveFloatingDockController
 import com.droidmcp.agent.service.McpHostForegroundService
 import com.droidmcp.agent.service.PermissionInspector
 import com.droidmcp.agent.service.WatchdogWorker
@@ -88,7 +89,8 @@ class DroidMcpViewModel @Inject constructor(
     private val trafficBus: McpTrafficBus,
     private val actionFxBus: ToolActionFxBus,
     private val okHttpClient: OkHttpClient,
-    private val geminiLiveController: GeminiLiveSessionController
+    private val geminiLiveController: GeminiLiveSessionController,
+    private val floatingDockController: GeminiLiveFloatingDockController
 ) : ViewModel() {
 
     private val prettyJson = Json { prettyPrint = true; ignoreUnknownKeys = true }
@@ -139,6 +141,7 @@ class DroidMcpViewModel @Inject constructor(
         viewModelScope.launch {
             policyRepository.ensureSeeded(McpToolCatalog.allTools)
         }
+        floatingDockController.startMonitoring()
         refreshEnvironment()
     }
 
@@ -215,6 +218,16 @@ class DroidMcpViewModel @Inject constructor(
 
     fun clearGeminiLiveTranscript() {
         geminiLiveController.clearTranscript()
+    }
+
+    fun setInGeminiLiveScreen(inLiveScreen: Boolean) {
+        floatingDockController.setInGeminiLiveScreen(inLiveScreen)
+    }
+
+    fun updateGeminiLiveFloatDockEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            configStore.updateGeminiLiveFloatDockEnabled(enabled)
+        }
     }
 
     fun toggleServer() {

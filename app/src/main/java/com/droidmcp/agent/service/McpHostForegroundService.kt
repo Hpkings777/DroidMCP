@@ -52,6 +52,7 @@ class McpHostForegroundService : Service() {
     @Inject lateinit var tunnelManager: TunnelManager
     @Inject lateinit var overlayController: DynamicAgentOverlayController
     @Inject lateinit var actionFxOverlayController: ToolActionFxOverlayController
+    @Inject lateinit var floatingDockController: GeminiLiveFloatingDockController
     @Inject lateinit var geminiLiveController: Lazy<GeminiLiveSessionController>
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -68,6 +69,7 @@ class McpHostForegroundService : Service() {
         super.onCreate()
         createNotificationChannel()
         observeNotificationUpdates()
+        floatingDockController.startMonitoring()
         mcpHttpServer.onActiveCallListener = { active ->
             val mode = configStore.config.value.wakeLockMode
             if (mode == WakeLockMode.ACTIVE_SESSION) {
@@ -111,6 +113,7 @@ class McpHostForegroundService : Service() {
                     policyRepository.ensureSeeded(McpToolCatalog.allTools)
                     val cfg = configStore.awaitLoadedConfig()
                     overlayController.attachIfPermitted()
+                    floatingDockController.startMonitoring()
                     if (cfg.actionVisualFxEnabled && !actionFxOverlayController.isArmed.value) {
                         actionFxOverlayController.attachIfPermitted()
                     }
@@ -134,6 +137,7 @@ class McpHostForegroundService : Service() {
                         explicitlyStopped = true
                         overlayController.detach()
                         actionFxOverlayController.detach()
+                        floatingDockController.stopMonitoring()
                         releaseLocks()
                         stopForeground(STOP_FOREGROUND_REMOVE)
                         stopSelf()
@@ -216,6 +220,7 @@ class McpHostForegroundService : Service() {
         geminiLiveController.get().stopSession()
         overlayController.detach()
         actionFxOverlayController.detach()
+        floatingDockController.stopMonitoring()
         releaseLocks()
         DroidMcpTileService.requestTileSync(applicationContext)
     }

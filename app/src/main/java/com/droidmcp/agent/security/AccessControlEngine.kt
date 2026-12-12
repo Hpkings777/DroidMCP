@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -512,7 +513,17 @@ class AccessControlEngine(
                     trafficStatus = TrafficStatus.ERROR
                 )
 
-            val stepArgs = (stepObj["arguments"] as? JsonObject) ?: JsonObject(emptyMap())
+            val rawStepArgs = stepObj["arguments"]
+            val stepArgs = when (rawStepArgs) {
+                is JsonObject -> rawStepArgs
+                is JsonPrimitive -> if (rawStepArgs.isString) {
+                    val trimmed = rawStepArgs.content.trim()
+                    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+                        runCatching { Json.parseToJsonElement(trimmed) as? JsonObject }.getOrNull()
+                    } else null
+                } else null
+                else -> null
+            } ?: JsonObject(emptyMap())
             val stepPolicy = policyProvider.getToolPolicy(stepTool)
             val stepEnabled = stepPolicy?.enabled ?: stepSpec.defaultEnabled
             if (!stepEnabled) {

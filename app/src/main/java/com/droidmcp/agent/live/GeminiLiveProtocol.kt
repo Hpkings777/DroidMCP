@@ -67,57 +67,94 @@ object GeminiLiveProtocol {
     fun buildWebSocketUrl(apiKey: String): String = "$WS_BASE_URL?key=${apiKey.trim()}"
 
     /**
-     * Recursively sanitizes an MCP JSON Schema into Gemini's supported OpenAPI Schema subset.
-     * - Strips unsupported keys (`additionalProperties`, `$schema`, `default`, etc.)
+     * Recursively sanitizes an MCP JSON Schema into Gemini Live's strict OpenAPI Schema subset:
+     * - Strips unsupported JSON Schema keywords (`additionalProperties`, `$schema`, `default`, etc.)
      * - Uppercases `type` (`"object"` -> `"OBJECT"`, `"string"` -> `"STRING"`, etc.)
-     * - Omits empty `properties: {}` on object schemas (which Gemini Live rejects)
+     * - Guarantees every `ARRAY` node has a valid sanitized `items` schema (synthesizing a fallback
+     *   if omitted so Gemini never rejects with `items: missing field`, HTTP/WS 1007)
+     * - Converts any nested `OBJECT` with zero/missing `properties` into `STRING` (with a
+     *   `"(JSON object string)"` hint) because Gemini Live rejects empty-property nested OBJECTs
+     * - Retains `enum` strictly on `STRING` types
      * - Filters `required` to keys actually present in `properties`
      */
-    fun sanitizeSchemaForGemini(schema: JsonObject): JsonObject {
+    fun sanitizeSchemaForGemini(
+        schema: JsonObject,
+        isTopLevel: Boolean = true
+    ): JsonObject {
         val rawType = schema["type"]?.jsonPrimitive?.content?.trim().orEmpty()
         val geminiType = mapGeminiSchemaType(rawType)
-        val rawProps = (schema["properties"] as? JsonObject)
+        val rawProps = schema["properties"] as? JsonObject
+
+        val sanitizedProps: JsonObject? = if (rawProps != null && rawProps.isNotEmpty()) {
+            buildJsonObject {
+                rawProps.forEach { (key, value) ->
+                    if (value is JsonObject) {
+                        put(key, sanitizeSchemaForGemini(value, isTopLevel = false))
+                    }
+                }
+            }.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+
+        // Gemini Live rejects nested OBJECT schemas with empty/missing properties (e.g. arbitrary dict)
+        val convertedEmptyNestedObject = !isTopLevel && geminiType == "OBJECT" && sanitizedProps == null
+        val effectiveType = if (convertedEmptyNestedObject) "STRING" else geminiType
+
+        val baseDescription = schema["description"]?.jsonPrimitive?.content?.trim().orEmpty()
+        val effectiveDescription = if (convertedEmptyNestedObject) {
+            when {
+                baseDescription.isEmpty() -> "JSON object string (e.g. \"{}\")"
+                baseDescription.contains("JSON object string", ignoreCase = true) -> baseDescription
+                else -> "$baseDescription (JSON object string)"
+            }
+        } else {
+            baseDescription
+        }
 
         return buildJsonObject {
-            if (geminiType.isNotEmpty()) {
-                put("type", geminiType)
+            if (effectiveType.isNotEmpty()) {
+                put("type", effectiveType)
             }
-            schema["description"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }?.let {
-                put("description", it)
-            }
-            (schema["enum"] as? JsonArray)?.takeIf { it.isNotEmpty() }?.let { enumArr ->
-                put("enum", buildJsonArray {
-                    enumArr.forEach { el ->
-                        val str = runCatching { el.jsonPrimitive.content }.getOrNull()
-                        if (str != null) add(JsonPrimitive(str))
-                    }
-                })
+            if (effectiveDescription.isNotBlank()) {
+                put("description", effectiveDescription)
             }
 
-            if (rawProps != null && rawProps.isNotEmpty()) {
-                val sanitizedProps = buildJsonObject {
-                    rawProps.forEach { (key, value) ->
-                        if (value is JsonObject) {
-                            put(key, sanitizeSchemaForGemini(value))
-                        }
+            // Gemini only supports enum on STRING schemas
+            if (effectiveType == "STRING") {
+                (schema["enum"] as? JsonArray)?.takeIf { it.isNotEmpty() }?.let { enumArr ->
+                    val enumValues = enumArr.mapNotNull { el ->
+                        runCatching { el.jsonPrimitive.content }.getOrNull()
                     }
-                }
-                if (sanitizedProps.isNotEmpty()) {
-                    put("properties", sanitizedProps)
-                    (schema["required"] as? JsonArray)?.let { reqArr ->
-                        val validReq = reqArr.mapNotNull { runCatching { it.jsonPrimitive.content }.getOrNull() }
-                            .filter { it in sanitizedProps }
-                        if (validReq.isNotEmpty()) {
-                            put("required", buildJsonArray {
-                                validReq.forEach { add(JsonPrimitive(it)) }
-                            })
-                        }
+                    if (enumValues.isNotEmpty()) {
+                        put("enum", buildJsonArray {
+                            enumValues.forEach { add(JsonPrimitive(it)) }
+                        })
                     }
                 }
             }
 
-            (schema["items"] as? JsonObject)?.let { itemSchema ->
-                put("items", sanitizeSchemaForGemini(itemSchema))
+            if (effectiveType == "OBJECT" && sanitizedProps != null) {
+                put("properties", sanitizedProps)
+                (schema["required"] as? JsonArray)?.let { reqArr ->
+                    val validReq = reqArr.mapNotNull { runCatching { it.jsonPrimitive.content }.getOrNull() }
+                        .filter { it in sanitizedProps }
+                    if (validReq.isNotEmpty()) {
+                        put("required", buildJsonArray {
+                            validReq.forEach { add(JsonPrimitive(it)) }
+                        })
+                    }
+                }
+            }
+
+            if (effectiveType == "ARRAY") {
+                val rawItems = schema["items"] as? JsonObject
+                val sanitizedItems = if (rawItems != null) {
+                    sanitizeSchemaForGemini(rawItems, isTopLevel = false)
+                } else {
+                    buildJsonObject { put("type", "STRING") }
+                }
+                put("items", sanitizedItems)
             }
 
             // Copy any other safe primitive fields not explicitly stripped or already handled
@@ -135,6 +172,69 @@ object GeminiLiveProtocol {
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * Transparently deserializes stringified JSON objects back into [JsonObject]s whenever a tool's
+     * MCP schema expects an `object` (for example `batch_actions.steps[].arguments` which Gemini
+     * Live sends as a JSON string after schema sanitization).
+     */
+    fun normalizeToolCallArgs(args: JsonObject, toolSchema: JsonObject?): JsonObject {
+        if (toolSchema == null || args.isEmpty()) return args
+        return normalizeObjectBySchema(args, toolSchema)
+    }
+
+    private fun normalizeObjectBySchema(obj: JsonObject, schema: JsonObject): JsonObject {
+        val schemaProps = schema["properties"] as? JsonObject ?: return obj
+        var changed = false
+        val normalized = buildJsonObject {
+            obj.forEach { (key, value) ->
+                val propSchema = schemaProps[key] as? JsonObject
+                val updated = normalizeElementBySchema(value, propSchema)
+                if (updated !== value) changed = true
+                put(key, updated)
+            }
+        }
+        return if (changed) normalized else obj
+    }
+
+    private fun normalizeElementBySchema(element: JsonElement, schema: JsonObject?): JsonElement {
+        if (schema == null) return element
+        val expectedType = schema["type"]?.jsonPrimitive?.content?.lowercase().orEmpty()
+        return when (expectedType) {
+            "object" -> {
+                val parsedObj: JsonObject? = when (element) {
+                    is JsonObject -> element
+                    is JsonPrimitive -> {
+                        if (element.isString) {
+                            val trimmed = element.content.trim()
+                            if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+                                runCatching { json.parseToJsonElement(trimmed) as? JsonObject }.getOrNull()
+                            } else {
+                                null
+                            }
+                        } else {
+                            null
+                        }
+                    }
+                    else -> null
+                }
+                if (parsedObj != null) normalizeObjectBySchema(parsedObj, schema) else element
+            }
+            "array" -> {
+                val itemSchema = schema["items"] as? JsonObject
+                if (element is JsonArray && itemSchema != null) {
+                    buildJsonArray {
+                        element.forEach { item ->
+                            add(normalizeElementBySchema(item, itemSchema))
+                        }
+                    }
+                } else {
+                    element
+                }
+            }
+            else -> element
         }
     }
 
@@ -166,7 +266,7 @@ object GeminiLiveProtocol {
                     buildJsonObject {
                         put("name", spec.name)
                         put("description", spec.description.take(512))
-                        val sanitizedParams = sanitizeSchemaForGemini(spec.inputSchema)
+                        val sanitizedParams = sanitizeSchemaForGemini(spec.inputSchema, isTopLevel = true)
                         val hasProps = (sanitizedParams["properties"] as? JsonObject)?.isNotEmpty() == true
                         if (hasProps) {
                             put("parameters", sanitizedParams)

@@ -537,6 +537,20 @@ object McpToolCatalog {
                     putJsonObject("steps") {
                         put("type", "array")
                         put("description", "Ordered list of 1-10 tool invocations: [{\"tool\": \"click_node\", \"arguments\": {\"text\": \"Search\"}}]. Nested batch_actions is disallowed.")
+                        putJsonObject("items") {
+                            put("type", "object")
+                            put("required", buildJsonArray { add(JsonPrimitive("tool")) })
+                            putJsonObject("properties") {
+                                putJsonObject("tool") {
+                                    put("type", "string")
+                                    put("description", "Name of the MCP tool to invoke (nested batch_actions is disallowed).")
+                                }
+                                putJsonObject("arguments") {
+                                    put("type", "object")
+                                    put("description", "JSON arguments object matching the target tool's parameters.")
+                                }
+                            }
+                        }
                     }
                     putJsonObject("stop_on_error") {
                         put("type", "boolean")

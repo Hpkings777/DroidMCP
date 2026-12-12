@@ -541,9 +541,11 @@ class GeminiLiveSessionController @Inject constructor(
             val job = scope.launch {
                 val startedMs = System.currentTimeMillis()
                 try {
+                    val toolSpec = McpToolCatalog.find(call.name)
+                    val normalizedArgs = GeminiLiveProtocol.normalizeToolCallArgs(call.args, toolSpec?.inputSchema)
                     val result = accessControlEngine.evaluateAndExecute(
                         toolName = call.name,
-                        args = call.args,
+                        args = normalizedArgs,
                         clientIp = "gemini-live-local",
                         method = "live/toolCall"
                     )

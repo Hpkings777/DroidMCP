@@ -107,7 +107,8 @@ data class AgentConfig(
     val pillOffsetYDp: Int = 4,
     val darkTheme: Boolean = true,
     val geminiApiKey: String = "",
-    val geminiLiveModel: String = ""
+    val geminiLiveModel: String = "",
+    val geminiLiveFloatDockEnabled: Boolean = true
 )
 
 data class McpToolSpec(

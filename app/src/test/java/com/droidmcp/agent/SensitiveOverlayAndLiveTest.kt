@@ -315,10 +315,15 @@ class SensitiveOverlayAndLiveTest {
 
         store.updateGeminiApiKey("AIzaSyTestLiveKey1234567890")
         store.updateGeminiLiveModel("models/gemini-2.5-flash-native-audio-preview-12-2025")
+        store.updateGeminiLiveFloatDockEnabled(false)
 
         val cfg = store.awaitLoadedConfig()
         assertEquals("AIzaSyTestLiveKey1234567890", cfg.geminiApiKey)
         assertEquals("gemini-2.5-flash-native-audio-preview-12-2025", cfg.geminiLiveModel)
+        assertFalse(cfg.geminiLiveFloatDockEnabled)
+
+        store.updateGeminiLiveFloatDockEnabled(true)
+        assertTrue(store.awaitLoadedConfig().geminiLiveFloatDockEnabled)
 
         // Verify redaction helper protects keys from ever leaking into error messages
         val redacted = GeminiLiveProtocol.redactApiKey(
@@ -327,5 +332,199 @@ class SensitiveOverlayAndLiveTest {
         )
         assertFalse(redacted.contains("AIzaSyTestLiveKey1234567890"))
         assertTrue(redacted.contains("[REDACTED_KEY]"))
+    }
+
+    @Test
+    fun allMcpToolCatalogSchemasPassStrictRecursiveGeminiLiveValidator() {
+        val forbiddenKeys = setOf(
+            "additionalProperties",
+            "\$schema",
+            "\$id",
+            "\$defs",
+            "definitions",
+            "default",
+            "title",
+            "examples",
+            "minLength",
+            "maxLength",
+            "minimum",
+            "maximum",
+            "pattern",
+            "const",
+            "oneOf",
+            "anyOf",
+            "allOf"
+        )
+
+        val declarations = GeminiLiveProtocol.buildFunctionDeclarations(
+            allTools = McpToolCatalog.allTools,
+            policies = emptyList()
+        )
+        assertEquals(McpToolCatalog.allTools.size, declarations.size)
+
+        fun validateSchemaNode(path: String, node: JsonObject) {
+            forbiddenKeys.forEach { bad ->
+                assertFalse("Forbidden key '$bad' found at $path", node.containsKey(bad))
+            }
+            val nodeType = node["type"]?.jsonPrimitive?.content.orEmpty()
+            assertTrue("Schema at $path must have uppercase type, got '$nodeType'", nodeType.isNotEmpty() && nodeType == nodeType.uppercase())
+
+            if (node.containsKey("enum")) {
+                assertEquals("enum is only allowed on STRING schemas ($path)", "STRING", nodeType)
+            }
+
+            if (nodeType == "ARRAY") {
+                val items = node["items"] as? JsonObject
+                assertTrue("ARRAY at $path MUST have a non-null items object (prevents WS 1007)", items != null)
+                validateSchemaNode("$path.items", items!!)
+            }
+
+            if (nodeType == "OBJECT") {
+                val props = node["properties"] as? JsonObject
+                assertTrue(
+                    "OBJECT at $path MUST have non-empty properties (Gemini Live rejects empty OBJECTs)",
+                    props != null && props.isNotEmpty()
+                )
+                props!!.forEach { (propName, propVal) ->
+                    assertTrue("Property $path.$propName must be a JsonObject", propVal is JsonObject)
+                    validateSchemaNode("$path.properties[$propName]", propVal.jsonObject)
+                }
+            }
+        }
+
+        declarations.forEach { declEl ->
+            val decl = declEl.jsonObject
+            val toolName = decl["name"]!!.jsonPrimitive.content
+            val params = decl["parameters"] as? JsonObject
+            if (params != null) {
+                validateSchemaNode("$toolName.parameters", params)
+            }
+        }
+
+        // Explicitly verify batch_actions.steps.items and its converted arguments field
+        val batchDecl = declarations.first { it.jsonObject["name"]?.jsonPrimitive?.content == "batch_actions" }.jsonObject
+        val stepsSchema = batchDecl["parameters"]!!.jsonObject["properties"]!!.jsonObject["steps"]!!.jsonObject
+        assertEquals("ARRAY", stepsSchema["type"]?.jsonPrimitive?.content)
+        val stepItems = stepsSchema["items"]!!.jsonObject
+        assertEquals("OBJECT", stepItems["type"]?.jsonPrimitive?.content)
+        val stepItemProps = stepItems["properties"]!!.jsonObject
+        assertEquals("STRING", stepItemProps["tool"]!!.jsonObject["type"]?.jsonPrimitive?.content)
+        assertEquals("STRING", stepItemProps["arguments"]!!.jsonObject["type"]?.jsonPrimitive?.content)
+        assertTrue(
+            stepItemProps["arguments"]!!.jsonObject["description"]!!.jsonPrimitive.content
+                .contains("JSON object string", ignoreCase = true)
+        )
+
+        // Verify fallback synthesis for arbitrary broken ARRAY (missing items) & non-STRING enum
+        val brokenSchema = buildJsonObject {
+            put("type", "object")
+            putJsonObject("properties") {
+                putJsonObject("bare_list") {
+                    put("type", "array")
+                }
+                putJsonObject("empty_bag") {
+                    put("type", "object")
+                    put("description", "Arbitrary metadata")
+                }
+                putJsonObject("int_enum") {
+                    put("type", "integer")
+                    put("enum", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive(1)) })
+                }
+            }
+        }
+        val fixed = GeminiLiveProtocol.sanitizeSchemaForGemini(brokenSchema)
+        validateSchemaNode("synthetic", fixed)
+        val fixedProps = fixed["properties"]!!.jsonObject
+        assertEquals("STRING", fixedProps["bare_list"]!!.jsonObject["items"]!!.jsonObject["type"]?.jsonPrimitive?.content)
+        assertEquals("STRING", fixedProps["empty_bag"]!!.jsonObject["type"]?.jsonPrimitive?.content)
+        assertFalse("enum must be stripped from INTEGER", fixedProps["int_enum"]!!.jsonObject.containsKey("enum"))
+    }
+
+    @Test
+    fun normalizeToolCallArgsParsesStringifiedBatchArgumentsBackIntoJsonObject() {
+        val batchSpec = McpToolCatalog.find("batch_actions")!!
+        val rawFromGemini = buildJsonObject {
+            put("stop_on_error", true)
+            put("steps", buildJsonArray {
+                add(buildJsonObject {
+                    put("tool", "click_node")
+                    put("arguments", """{"text":"Search","index":0}""")
+                })
+            })
+        }
+
+        val normalized = GeminiLiveProtocol.normalizeToolCallArgs(rawFromGemini, batchSpec.inputSchema)
+        val step0 = normalized["steps"]!!.jsonArray[0].jsonObject
+        val parsedArgs = step0["arguments"] as? JsonObject
+        assertTrue("Stringified arguments must be parsed back into JsonObject", parsedArgs != null)
+        assertEquals("Search", parsedArgs!!["text"]?.jsonPrimitive?.content)
+        assertEquals("0", parsedArgs["index"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun floatingLiveDockVisibilityAndKeyboardFocusFlagsRespectSensitiveGuardAndScreenState() {
+        // Active session outside GeminiLiveScreen, overlay granted, non-sensitive app -> SHOW
+        assertTrue(
+            com.droidmcp.agent.service.GeminiLiveFloatingDockController.shouldShowFloatingDock(
+                isLiveSessionActive = true,
+                floatDockEnabled = true,
+                isInGeminiLiveScreen = false,
+                isSensitiveForeground = false,
+                canDrawOverlays = true
+            )
+        )
+
+        // Inside GeminiLiveScreen -> HIDE (no duplicate dock)
+        assertFalse(
+            com.droidmcp.agent.service.GeminiLiveFloatingDockController.shouldShowFloatingDock(
+                isLiveSessionActive = true,
+                floatDockEnabled = true,
+                isInGeminiLiveScreen = true,
+                isSensitiveForeground = false,
+                canDrawOverlays = true
+            )
+        )
+
+        // Password manager / banking app / system permission dialog -> MUST HIDE (zero touch-blocking!)
+        assertFalse(
+            com.droidmcp.agent.service.GeminiLiveFloatingDockController.shouldShowFloatingDock(
+                isLiveSessionActive = true,
+                floatDockEnabled = true,
+                isInGeminiLiveScreen = false,
+                isSensitiveForeground = true,
+                canDrawOverlays = true
+            )
+        )
+
+        // User disabled Float Controls Over Apps -> HIDE
+        assertFalse(
+            com.droidmcp.agent.service.GeminiLiveFloatingDockController.shouldShowFloatingDock(
+                isLiveSessionActive = true,
+                floatDockEnabled = false,
+                isInGeminiLiveScreen = false,
+                isSensitiveForeground = false,
+                canDrawOverlays = true
+            )
+        )
+
+        // Live session ended -> HIDE
+        assertFalse(
+            com.droidmcp.agent.service.GeminiLiveFloatingDockController.shouldShowFloatingDock(
+                isLiveSessionActive = false,
+                floatDockEnabled = true,
+                isInGeminiLiveScreen = false,
+                isSensitiveForeground = false,
+                canDrawOverlays = true
+            )
+        )
+
+        // WindowManager flags: FLAG_NOT_FOCUSABLE set at rest, cleared only while TEXT prompt is expanded
+        val restingFlags = com.droidmcp.agent.service.GeminiLiveFloatingDockController.computeFloatingDockFlags(false)
+        assertTrue((restingFlags and android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) != 0)
+        assertTrue((restingFlags and android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL) != 0)
+
+        val typingFlags = com.droidmcp.agent.service.GeminiLiveFloatingDockController.computeFloatingDockFlags(true)
+        assertEquals(0, typingFlags and android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+        assertTrue((typingFlags and android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL) != 0)
     }
 }

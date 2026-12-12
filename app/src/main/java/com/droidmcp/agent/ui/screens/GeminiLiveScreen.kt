@@ -65,6 +65,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -117,6 +119,10 @@ fun GeminiLiveScreen(
     onRefreshModels: (String?) -> Unit,
     onSelectModel: (String) -> Unit,
     onClearTranscript: () -> Unit,
+    floatDockEnabled: Boolean = true,
+    overlayGranted: Boolean = true,
+    onToggleFloatDock: (Boolean) -> Unit = {},
+    onRequestOverlayPermission: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -321,6 +327,10 @@ fun GeminiLiveScreen(
                             setupExpanded = false
                         }
                     },
+                    floatDockEnabled = floatDockEnabled,
+                    overlayGranted = overlayGranted,
+                    onToggleFloatDock = onToggleFloatDock,
+                    onRequestOverlayPermission = onRequestOverlayPermission,
                     onCollapse = { setupExpanded = false }
                 )
             }
@@ -670,6 +680,10 @@ private fun LiveSetupGlassPanel(
     modelsError: String?,
     enabledToolsCount: Int,
     onSelectModel: (String) -> Unit,
+    floatDockEnabled: Boolean,
+    overlayGranted: Boolean,
+    onToggleFloatDock: (Boolean) -> Unit,
+    onRequestOverlayPermission: () -> Unit,
     onCollapse: () -> Unit
 ) {
     OpticalGlassCard(
@@ -887,6 +901,53 @@ private fun LiveSetupGlassPanel(
                         }
                     }
                 }
+            }
+
+            // Float Controls Over Apps toggle row
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color.White.copy(alpha = 0.05f))
+                    .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                    Text(
+                        text = "Float Controls Over Apps",
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = Color.White
+                    )
+                    Text(
+                        text = if (overlayGranted) {
+                            "Show draggable glass Live dock outside DroidMCP (auto-hides on sensitive apps)"
+                        } else {
+                            "Requires Overlay permission — tap to grant"
+                        },
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        color = if (overlayGranted) Color.White.copy(alpha = 0.56f) else GeminiAmber,
+                        modifier = if (!overlayGranted) Modifier.clickable(onClick = onRequestOverlayPermission) else Modifier
+                    )
+                }
+                Switch(
+                    checked = floatDockEnabled && overlayGranted,
+                    onCheckedChange = { checked ->
+                        if (checked && !overlayGranted) {
+                            onRequestOverlayPermission()
+                        } else {
+                            onToggleFloatDock(checked)
+                        }
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = GeminiCyan.copy(alpha = 0.72f),
+                        uncheckedThumbColor = Color.White.copy(alpha = 0.72f),
+                        uncheckedTrackColor = Color.White.copy(alpha = 0.16f)
+                    ),
+                    modifier = Modifier.testTag("live_float_dock_switch")
+                )
             }
 
             Row(
