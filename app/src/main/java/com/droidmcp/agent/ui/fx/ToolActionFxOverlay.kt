@@ -35,46 +35,127 @@ import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import com.droidmcp.agent.data.config.SecureConfigStore
+import com.droidmcp.agent.service.SensitiveOverlayGuard
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * Permanently non-touchable, full-screen GPU-accelerated Action Visual FX overlay controller.
+ * Zero-surface-when-idle, non-touchable GPU-accelerated Action Visual FX overlay controller.
  *
  * Key architectural guarantees:
- * 1. **100% pass-through**: Permanently carries [WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE]
- *    and [WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE]. It can NEVER intercept or block user taps.
- * 2. **Zero per-action window churn**: Attached once when the MCP service starts (or auto-attached
- *    when overlay permission is granted / toggle enabled) and detached on stop.
+ * 1. **Zero obscured pixels while idle**: NEVER holds a `MATCH_PARENT` `TYPE_APPLICATION_OVERLAY`
+ *    window when [ToolActionFxBus.activeEffects] is empty. Attaches on-demand when an effect is
+ *    emitted and removes itself via `removeViewImmediate` 250ms after effects complete — completely
+ *    eliminating Android tapjacking (`FLAG_WINDOW_IS_OBSCURED`) interference in password managers,
+ *    banking/UPI apps, and system permission dialogs.
+ * 2. **Sensitive app suspension**: Never attaches over Privacy Shield or Android security dialogs
+ *    ([SensitiveOverlayGuard.isSensitiveForeground]); if a sensitive app appears mid-effect, clears
+ *    effects and detaches immediately.
  * 3. **Exact OEM coordinate alignment**: [ToolActionFxCanvas] subtracts `view.getLocationOnScreen`
- *    into a pre-allocated `IntArray(2)` so Accessibility coordinates land pixel-accurately on all
- *    OEMs, status-bar heights, and display cutouts.
- * 4. **0% idle CPU**: [ToolActionFxCanvas] halts its `withFrameNanos` clock completely whenever
- *    [ToolActionFxBus.activeEffects] is empty.
+ *    into a pre-allocated `IntArray(2)` so Accessibility coordinates land pixel-accurately.
  */
 @Singleton
 class ToolActionFxOverlayController @Inject constructor(
     @ApplicationContext private val context: Context,
-    private val fxBus: ToolActionFxBus
+    private val fxBus: ToolActionFxBus,
+    private val sensitiveOverlayGuard: SensitiveOverlayGuard,
+    private val configStore: SecureConfigStore
 ) {
+    private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
     private var windowManager: WindowManager? = null
     private var composeView: ComposeView? = null
     private var lifecycleOwner: FxOverlayLifecycleOwner? = null
+    private var demandObserverJob: Job? = null
+    private var idleDetachJob: Job? = null
+
+    @Volatile
+    private var armed: Boolean = false
 
     private val _isAttached = MutableStateFlow(false)
+    /** True ONLY while a `WindowManager` surface is physically attached (false whenever idle). */
     val isAttached: StateFlow<Boolean> = _isAttached.asStateFlow()
 
+    private val _isArmed = MutableStateFlow(false)
+    /** True while on-demand FX overlay monitoring is active with overlay permission granted. */
+    val isArmed: StateFlow<Boolean> = _isArmed.asStateFlow()
+
     suspend fun attachIfPermitted() = withContext(Dispatchers.Main) {
-        if (composeView != null) return@withContext
+        if (!Settings.canDrawOverlays(context)) {
+            armed = false
+            _isArmed.value = false
+            removeWindowNow()
+            return@withContext
+        }
+        armed = true
+        _isArmed.value = true
+        ensureDemandObserver()
+
+        // If an effect is already active right now and foreground is not sensitive, attach immediately
+        if (fxBus.activeEffects.value.isNotEmpty() &&
+            configStore.config.value.actionVisualFxEnabled &&
+            !sensitiveOverlayGuard.isSensitiveForeground.value
+        ) {
+            attachWindowNow()
+        }
+    }
+
+    private fun ensureDemandObserver() {
+        if (demandObserverJob?.isActive == true) return
+        demandObserverJob = mainScope.launch {
+            combine(
+                fxBus.activeEffects,
+                sensitiveOverlayGuard.isSensitiveForeground,
+                configStore.config
+            ) { effects, isSensitive, cfg ->
+                Triple(effects.isNotEmpty(), isSensitive, cfg.actionVisualFxEnabled)
+            }.collect { (hasEffects, isSensitive, fxEnabled) ->
+                if (!armed || !fxEnabled || isSensitive) {
+                    idleDetachJob?.cancel()
+                    idleDetachJob = null
+                    if (isSensitive && hasEffects) {
+                        fxBus.clear()
+                    }
+                    removeWindowNow()
+                } else if (hasEffects) {
+                    idleDetachJob?.cancel()
+                    idleDetachJob = null
+                    if (Settings.canDrawOverlays(context)) {
+                        attachWindowNow()
+                    }
+                } else {
+                    // Effects drained — remove WindowManager surface after 250ms settle so 0px remain obscured
+                    if (composeView != null && idleDetachJob?.isActive != true) {
+                        idleDetachJob = mainScope.launch {
+                            delay(IDLE_DETACH_DELAY_MS)
+                            if (fxBus.activeEffects.value.isEmpty()) {
+                                removeWindowNow()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun attachWindowNow() {
+        if (composeView != null) return
         if (!Settings.canDrawOverlays(context)) {
             _isAttached.value = false
-            return@withContext
+            return
         }
         runCatching {
             val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -122,8 +203,7 @@ class ToolActionFxOverlayController @Inject constructor(
         }
     }
 
-    fun detach() {
-        fxBus.clear()
+    private fun removeWindowNow() {
         val view = composeView ?: run {
             _isAttached.value = false
             return
@@ -134,11 +214,27 @@ class ToolActionFxOverlayController @Inject constructor(
         windowManager = null
         lifecycleOwner = null
         _isAttached.value = false
-        runCatching {
-            view.post {
-                runCatching { wm?.removeViewImmediate(view) }
-                runCatching { owner?.onDestroy() }
+        runCatching { wm?.removeViewImmediate(view) }
+            .onFailure {
+                runCatching {
+                    view.post {
+                        runCatching { wm?.removeViewImmediate(view) }
+                    }
+                }
             }
+        runCatching { owner?.onDestroy() }
+    }
+
+    fun detach() {
+        armed = false
+        _isArmed.value = false
+        demandObserverJob?.cancel()
+        demandObserverJob = null
+        idleDetachJob?.cancel()
+        idleDetachJob = null
+        fxBus.clear()
+        mainScope.launch {
+            removeWindowNow()
         }
     }
 
@@ -174,6 +270,7 @@ class ToolActionFxOverlayController @Inject constructor(
 
     companion object {
         private const val TAG = "ToolActionFxOverlay"
+        const val IDLE_DETACH_DELAY_MS = 250L
 
         /**
          * Permanently non-touchable and non-focusable full-screen overlay flags so user touches

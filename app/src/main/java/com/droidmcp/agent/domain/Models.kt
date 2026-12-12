@@ -105,7 +105,9 @@ data class AgentConfig(
     val actionVisualFxEnabled: Boolean = true,
     val pillAnchorPosition: PillAnchorPosition = PillAnchorPosition.TOP_CENTER,
     val pillOffsetYDp: Int = 4,
-    val darkTheme: Boolean = true
+    val darkTheme: Boolean = true,
+    val geminiApiKey: String = "",
+    val geminiLiveModel: String = ""
 )
 
 data class McpToolSpec(

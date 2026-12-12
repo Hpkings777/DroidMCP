@@ -586,4 +586,123 @@ class NgrokHardeningTest {
             fakeBinary.delete()
         }
     }
+
+    @Test
+    fun androidConfigDisablesCrlVerifyAndUpdateCheckWithTunedTimeouts() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val cfgFile = NgrokTunnelManager.writeAndroidDnsConfigFile(
+            cacheDir = context.cacheDir,
+            dnsIps = listOf("1.1.1.1", "8.8.8.8")
+        )
+        val yaml = cfgFile.readText()
+        assertTrue("Config must disable CRL check to prevent Android DNS failures", yaml.contains("crl_noverify: true"))
+        assertTrue("Config must disable background update_check", yaml.contains("update_check: false"))
+        assertTrue("Config must include connect_timeout", yaml.contains("connect_timeout: 15s"))
+        assertTrue("Config must include heartbeat_interval", yaml.contains("heartbeat_interval: 15s"))
+        assertTrue("Config must include heartbeat_tolerance", yaml.contains("heartbeat_tolerance: 20s"))
+        assertFalse("Config must never contain authtoken", yaml.contains("authtoken"))
+    }
+
+    @Test
+    fun liveSessionReconnectErrorSurfacesImmediatelyAndRecoversOnStartedTunnel() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val fakeBinary = createFakeBinary(context)
+        val logBuffer = TunnelLogBuffer()
+        val exitLatch = CountDownLatch(1)
+
+        val launcher = NgrokProcessLauncher { _, _ ->
+            val pipeOut = PipedOutputStream()
+            val pipeIn = PipedInputStream(pipeOut)
+            val alive = AtomicBoolean(true)
+            Thread {
+                // Routine /api/tunnels info lines that MUST be filtered out of TunnelLogBuffer
+                pipeOut.write(
+                    ("""{"lvl":"info","msg":"start","obj":"web","pg":"/api/tunnels"}""" + "\n").toByteArray()
+                )
+                pipeOut.write(
+                    ("""{"lvl":"info","msg":"end","obj":"web","pg":"/api/tunnels"}""" + "\n").toByteArray()
+                )
+                // Live CRL / session reconnect error while process stays alive
+                pipeOut.write(
+                    ("""{"lvl":"eror","msg":"failed to reconnect session","obj":"tunnels.session","err":"failed to send authentication request: failed to fetch CRL"}""" + "\n").toByteArray()
+                )
+                pipeOut.flush()
+                Thread.sleep(160L)
+                // Later succeeds and establishes tunnel
+                pipeOut.write(
+                    ("""{"lvl":"info","msg":"started tunnel","obj":"tunnels","url":"https://crl-fixed.ngrok-free.app"}""" + "\n").toByteArray()
+                )
+                pipeOut.flush()
+            }.start()
+            object : ManagedProcess {
+                override val inputStream: InputStream = pipeIn
+                override val isAlive: Boolean get() = alive.get()
+                override fun waitFor(): Int {
+                    exitLatch.await(5, TimeUnit.SECONDS)
+                    alive.set(false)
+                    runCatching { pipeOut.close() }
+                    return 0
+                }
+                override fun destroy() {
+                    alive.set(false)
+                    runCatching { pipeOut.close() }
+                    exitLatch.countDown()
+                }
+            }
+        }
+
+        val manager = NgrokTunnelManager(
+            binaryFileProvider = { fakeBinary },
+            cacheDirProvider = { context.cacheDir },
+            processLauncher = launcher,
+            urlPoller = { null },
+            logBuffer = logBuffer,
+            ioDispatcher = Dispatchers.IO,
+            pollInitialDelayMs = 300L,
+            pollIntervalMs = 300L
+        )
+
+        try {
+            // Pure helper check for local API log spam filter
+            assertTrue(
+                NgrokTunnelManager.isRoutineLocalApiLogLine(
+                    """{"lvl":"info","msg":"start","obj":"web","pg":"/api/tunnels"}"""
+                )
+            )
+            assertTrue(
+                NgrokTunnelManager.isRoutineLocalApiLogLine(
+                    """{"lvl":"info","msg":"end","obj":"web","pg":"/api/status"}"""
+                )
+            )
+            assertFalse(
+                NgrokTunnelManager.isRoutineLocalApiLogLine(
+                    """{"lvl":"eror","msg":"failed to reconnect session","obj":"tunnels.session","err":"timeout"}"""
+                )
+            )
+
+            manager.start(TunnelLaunchConfig(localPort = 8765, authToken = "tok_live_err_test"))
+
+            val surfacedErr = withTimeout(4_000L) {
+                manager.state.first { it is TunnelState.Error } as TunnelState.Error
+            }
+            assertTrue(
+                "Live session reconnect error should surface immediately",
+                surfacedErr.reason.contains("failed to fetch CRL", ignoreCase = true)
+            )
+
+            val recovered = withTimeout(4_000L) {
+                manager.state.first { it is TunnelState.Online } as TunnelState.Online
+            }
+            assertEquals("https://crl-fixed.ngrok-free.app", recovered.publicUrl)
+
+            val capturedLogs = logBuffer.lines.value
+            assertFalse(
+                "Routine /api/tunnels polling lines must be filtered from TunnelLogBuffer",
+                capturedLogs.any { it.contains("\"/api/tunnels\"") }
+            )
+        } finally {
+            manager.stopAndAwait()
+            fakeBinary.delete()
+        }
+    }
 }

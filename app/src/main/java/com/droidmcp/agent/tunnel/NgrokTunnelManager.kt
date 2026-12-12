@@ -136,6 +136,8 @@ class NgrokTunnelManager internal constructor(
     private val maxBackoffMs: Long = TunnelBackoff.MAX_MS,
     private val pollInitialDelayMs: Long = 1_200L,
     private val pollIntervalMs: Long = 4_000L,
+    private val onlinePollIntervalMs: Long = DEFAULT_ONLINE_POLL_INTERVAL_MS,
+    private val connectTimeoutWatchdogMs: Long = DEFAULT_CONNECT_TIMEOUT_WATCHDOG_MS,
     private val gracefulShutdownTimeoutMs: Long = DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT_MS,
     private val conflictCooldownMs: Long = DEFAULT_CONFLICT_COOLDOWN_MS,
     private val maxConflictRetries: Int = DEFAULT_MAX_CONFLICT_RETRIES,
@@ -411,8 +413,10 @@ class NgrokTunnelManager internal constructor(
             val lastErrorCodeRef = AtomicReference<String?>(null)
             val lastOutputRef = AtomicReference<String?>(null)
             val onlineViaLogs = AtomicBoolean(false)
+            val everConfirmedViaApi = AtomicBoolean(false)
+            val watchdogTripped = AtomicBoolean(false)
 
-            // Drain ALL merged stdout/stderr JSON lines: extract public URL & dynamic web_addr immediately
+            // Drain ALL merged stdout/stderr JSON lines: extract public URL, dynamic web_addr & live errors immediately
             val logDrainJob = launch {
                 runCatching {
                     BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
@@ -448,7 +452,12 @@ class NgrokTunnelManager internal constructor(
                                 )
                             }
 
-                            // 3. Error / diagnostic extraction
+                            // 3. Filter routine /api/tunnels & /api/status poll noise from TunnelLogBuffer
+                            if (isRoutineLocalApiLogLine(text)) {
+                                continue
+                            }
+
+                            // 4. Error / diagnostic extraction
                             val extractedErr = extractNgrokDiagnostic(text)
                             val extractedCode = extractNgrokErrorCode(extractedErr ?: text)
                             val isErrLine = extractedErr != null ||
@@ -470,8 +479,28 @@ class NgrokTunnelManager internal constructor(
                             if (extractedErr != null) {
                                 lastErrorRef.set(extractedErr)
                             }
+
+                            // 5. Live session reconnect failures while libngrok.so stays alive (prevent stuck orange Connecting)
+                            val liveSessionErr = extractLiveSessionReconnectError(text)
+                            if (liveSessionErr != null && _state.value !is TunnelState.Online) {
+                                emitStateIfCurrent(myGen, TunnelState.Error(liveSessionErr))
+                            }
                         }
                     }
+                }
+            }
+
+            // Connect-timeout watchdog: if libngrok.so stays stuck without coming Online, recycle cleanly
+            val connectWatchdogJob = launch {
+                if (connectTimeoutWatchdogMs <= 0L) return@launch
+                delay(connectTimeoutWatchdogMs)
+                if (isActive && proc.isAlive && lifecycleGeneration.get() == myGen && _state.value !is TunnelState.Online) {
+                    watchdogTripped.set(true)
+                    val sec = (connectTimeoutWatchdogMs / 1000L).coerceAtLeast(1L)
+                    val msg = "Ngrok connect watchdog (${sec}s) elapsed without an active tunnel; refreshing DNS and restarting..."
+                    logBuffer.append(LOG_SOURCE, msg, isError = true)
+                    emitStateIfCurrent(myGen, TunnelState.Error(msg))
+                    terminateProcessGracefully(proc)
                 }
             }
 
@@ -481,6 +510,7 @@ class NgrokTunnelManager internal constructor(
                 while (isActive && proc.isAlive && lifecycleGeneration.get() == myGen) {
                     val polled = pollActiveApi(activeApiUrlRef.get())
                     if (polled != null) {
+                        everConfirmedViaApi.set(true)
                         backoffMs = initialBackoffMs
                         consecutiveConflictCount = 0
                         val currentOnline = _state.value as? TunnelState.Online
@@ -495,12 +525,24 @@ class NgrokTunnelManager internal constructor(
                                 startedAtMs = currentOnline?.startedAtMs ?: System.currentTimeMillis()
                             )
                         )
+                        delay(onlinePollIntervalMs)
+                    } else {
+                        if (_state.value is TunnelState.Online && everConfirmedViaApi.get()) {
+                            logBuffer.append(
+                                LOG_SOURCE,
+                                "Local ngrok API reported no active tunnel; downgrading from Online to Connecting",
+                                isError = true
+                            )
+                            emitStateIfCurrent(myGen, TunnelState.Connecting)
+                        }
+                        val nextDelay = if (_state.value is TunnelState.Online) onlinePollIntervalMs else pollIntervalMs
+                        delay(nextDelay)
                     }
-                    delay(pollIntervalMs)
                 }
             }
 
             val exitCode = runCatching { proc.waitFor() }.getOrDefault(-1)
+            connectWatchdogJob.cancel()
             pollJob.cancel()
             withTimeoutOrNull(250L) { logDrainJob.join() }
             logDrainJob.cancel()
@@ -512,6 +554,11 @@ class NgrokTunnelManager internal constructor(
             deletePidFile(cacheDir)
 
             if (!isActive || !desiredRunning || lifecycleGeneration.get() != myGen) break
+
+            if (watchdogTripped.get()) {
+                delay(250L)
+                continue
+            }
 
             val rawDetail = lastErrorRef.get() ?: lastOutputRef.get().orEmpty()
             val classification = classifyNgrokError(
@@ -630,6 +677,8 @@ class NgrokTunnelManager internal constructor(
         const val FORCE_KILL_WAIT_MS = 400L
         const val DEFAULT_CONFLICT_COOLDOWN_MS = 6_000L
         const val DEFAULT_MAX_CONFLICT_RETRIES = 3
+        const val DEFAULT_ONLINE_POLL_INTERVAL_MS = 18_000L
+        const val DEFAULT_CONNECT_TIMEOUT_WATCHDOG_MS = 24_000L
         private const val POSIX_SIGTERM = 15
 
         val DEFAULT_FALLBACK_DNS_IPS = listOf("1.1.1.1", "8.8.8.8")
@@ -681,6 +730,11 @@ class NgrokTunnelManager internal constructor(
             }
             val yaml = buildString {
                 appendLine("version: \"2\"")
+                appendLine("crl_noverify: true")
+                appendLine("update_check: false")
+                appendLine("connect_timeout: 15s")
+                appendLine("heartbeat_interval: 15s")
+                appendLine("heartbeat_tolerance: 20s")
                 appendLine("dns_resolver_ips:")
                 resolvedIps.forEach { ip ->
                     appendLine("  - \"$ip\"")
@@ -808,6 +862,51 @@ class NgrokTunnelManager internal constructor(
             if (addr.isBlank()) return null
             val cleanAddr = addr.removePrefix("http://").removePrefix("https://").trimEnd('/')
             return "http://$cleanAddr/api/tunnels"
+        }
+
+        /**
+         * Identifies routine `lvl=info` local API polling lines (`pg="/api/tunnels"` or `"/api/status"`
+         * with `msg="start"`/`"end"`) so they don't flood [TunnelLogBuffer].
+         */
+        fun isRoutineLocalApiLogLine(line: String): Boolean {
+            val trimmed = line.trim()
+            if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return false
+            val obj = runCatching { json.parseToJsonElement(trimmed).jsonObject }.getOrNull() ?: return false
+            val lvl = obj["lvl"]?.jsonPrimitive?.content.orEmpty().lowercase()
+            if (lvl != "info" && lvl != "dbug" && lvl != "debug") return false
+            val pg = obj["pg"]?.jsonPrimitive?.content.orEmpty()
+            val msg = obj["msg"]?.jsonPrimitive?.content.orEmpty().lowercase()
+            val isLocalApiPath = pg.equals("/api/tunnels", ignoreCase = true) ||
+                pg.equals("/api/status", ignoreCase = true)
+            if (!isLocalApiPath) return false
+            return msg == "start" || msg == "end" || msg.isBlank()
+        }
+
+        /**
+         * Extracts actionable live session reconnect errors (`failed to reconnect session`,
+         * `tunnels.session`, `csess`) emitted while `libngrok.so` stays alive retrying internally,
+         * preventing the UI from staying stuck in an opaque Connecting state.
+         */
+        fun extractLiveSessionReconnectError(line: String): String? {
+            val trimmed = line.trim()
+            if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null
+            val obj = runCatching { json.parseToJsonElement(trimmed).jsonObject }.getOrNull() ?: return null
+            val lvl = obj["lvl"]?.jsonPrimitive?.content.orEmpty().lowercase()
+            if (lvl != "eror" && lvl != "error" && lvl != "crit") return null
+            val msg = obj["msg"]?.jsonPrimitive?.content?.trim().orEmpty()
+            val err = obj["err"]?.jsonPrimitive?.content?.trim().orEmpty()
+            val objField = obj["obj"]?.jsonPrimitive?.content?.trim().orEmpty().lowercase()
+            val isSessionReconnect = msg.contains("failed to reconnect session", ignoreCase = true) ||
+                objField == "tunnels.session" ||
+                objField == "csess"
+            if (!isSessionReconnect) return null
+            val summary = when {
+                err.isNotBlank() && err != "<nil>" && msg.isNotBlank() -> "$msg: $err"
+                err.isNotBlank() && err != "<nil>" -> err
+                msg.isNotBlank() -> msg
+                else -> "Ngrok session reconnect failed"
+            }
+            return summary.take(200)
         }
 
         fun extractNgrokErrorCode(text: String?): String? {

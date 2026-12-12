@@ -55,6 +55,7 @@ import com.droidmcp.agent.ui.DroidMcpViewModel
 import com.droidmcp.agent.ui.fx.ToolActionFxCanvas
 import com.droidmcp.agent.ui.screens.AuditInspectorScreen
 import com.droidmcp.agent.ui.screens.DashboardScreen
+import com.droidmcp.agent.ui.screens.GeminiLiveScreen
 import com.droidmcp.agent.ui.screens.SurvivalScreen
 import com.droidmcp.agent.ui.screens.ToolsAclScreen
 import com.droidmcp.agent.ui.theme.AgentPill
@@ -72,6 +73,7 @@ private const val ROUTE_DASHBOARD = "dashboard"
 private const val ROUTE_TOOLS = "tools"
 private const val ROUTE_AUDIT = "audit"
 private const val ROUTE_SURVIVAL = "survival"
+private const val ROUTE_GEMINI_LIVE = "gemini_live"
 
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
@@ -143,6 +145,18 @@ fun DroidMcpRootApp(
         viewModel.refreshEnvironment()
     }
 
+    var pendingAudioPermissionAction by remember { mutableStateOf<String?>(null) }
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        viewModel.refreshGeminiMicPermission()
+        when (pendingAudioPermissionAction) {
+            "connect" -> viewModel.startGeminiLive(voiceEnabled = granted)
+            "unmute" -> if (granted) viewModel.toggleGeminiLiveMicMute()
+        }
+        pendingAudioPermissionAction = null
+    }
+
     if (currentRoute != ROUTE_DASHBOARD) {
         BackHandler { currentRoute = ROUTE_DASHBOARD }
     }
@@ -164,7 +178,8 @@ fun DroidMcpRootApp(
 
     LiquidAmbientBackdrop(orbMode = OrbMode.IDLE) {
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-            val useRail = maxWidth >= 840.dp
+            val isLiveModal = currentRoute == ROUTE_GEMINI_LIVE
+            val useRail = maxWidth >= 840.dp && !isLiveModal
 
             Row(modifier = Modifier.fillMaxSize()) {
                 if (useRail) {
@@ -187,7 +202,7 @@ fun DroidMcpRootApp(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxSize()
-                        .statusBarsPadding()
+                        .then(if (isLiveModal) Modifier else Modifier.statusBarsPadding())
                 ) {
                     AnimatedContent(
                         targetState = currentRoute,
@@ -203,6 +218,7 @@ fun DroidMcpRootApp(
                                 darkTheme = darkTheme,
                                 onToggleTheme = onToggleTheme,
                                 onOpenSystemTab = { currentRoute = ROUTE_SURVIVAL },
+                                onOpenGeminiLive = { currentRoute = ROUTE_GEMINI_LIVE },
                                 onRequestPostNotifications = {
                                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                                         notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -222,6 +238,15 @@ fun DroidMcpRootApp(
                                     }
                                 }
                             )
+
+                            ROUTE_GEMINI_LIVE -> GeminiLiveRoute(
+                                viewModel = viewModel,
+                                onClose = { currentRoute = ROUTE_DASHBOARD },
+                                onRequestAudioPermission = { action ->
+                                    pendingAudioPermissionAction = action
+                                    audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            )
                         }
                     }
 
@@ -231,7 +256,7 @@ fun DroidMcpRootApp(
                         modifier = Modifier.fillMaxSize()
                     )
 
-                    if (!useRail) {
+                    if (!useRail && !isLiveModal) {
                         LiquidGlassBottomPillBar(
                             tabs = tabs,
                             selectedRoute = currentRoute,
@@ -296,6 +321,7 @@ private fun DashboardRoute(
     darkTheme: Boolean,
     onToggleTheme: () -> Unit,
     onOpenSystemTab: () -> Unit,
+    onOpenGeminiLive: () -> Unit,
     onRequestPostNotifications: () -> Unit
 ) {
     val config by viewModel.config.collectAsStateWithLifecycle()
@@ -309,6 +335,9 @@ private fun DashboardRoute(
     val ngrokBinaryAvailable by viewModel.ngrokBinaryAvailable.collectAsStateWithLifecycle()
     val cloudflareBinaryAvailable by viewModel.cloudflareBinaryAvailable.collectAsStateWithLifecycle()
     val toolPolicies by viewModel.toolPolicies.collectAsStateWithLifecycle()
+    val isLiveActive by remember(viewModel) {
+        viewModel.geminiLiveState.map { it.isConnected }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
 
     val enabledToolsCount = remember(toolPolicies) {
         if (toolPolicies.isEmpty()) McpToolCatalog.allTools.size else toolPolicies.count { it.enabled }
@@ -341,7 +370,50 @@ private fun DashboardRoute(
         onSelectTier = viewModel::updateExecutionTier,
         onBuildMcpConfig = viewModel::buildMcpClientConfigJson,
         onBuildQrPayload = viewModel::buildQrPairingPayload,
-        onOpenSystemTab = onOpenSystemTab
+        onOpenSystemTab = onOpenSystemTab,
+        isGeminiLiveActive = isLiveActive,
+        onOpenGeminiLive = onOpenGeminiLive
+    )
+}
+
+@Composable
+private fun GeminiLiveRoute(
+    viewModel: DroidMcpViewModel,
+    onClose: () -> Unit,
+    onRequestAudioPermission: (String) -> Unit
+) {
+    val liveState by viewModel.geminiLiveState.collectAsStateWithLifecycle()
+    val savedApiKey by remember(viewModel) {
+        viewModel.config.map { it.geminiApiKey }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = "")
+
+    GeminiLiveScreen(
+        liveState = liveState,
+        savedApiKey = savedApiKey,
+        onClose = onClose,
+        onConnectVoice = {
+            if (liveState.micPermissionGranted) {
+                viewModel.startGeminiLive(voiceEnabled = true)
+            } else {
+                onRequestAudioPermission("connect")
+            }
+        },
+        onDisconnect = viewModel::stopGeminiLive,
+        onToggleMicMute = {
+            if (liveState.micMuted && !liveState.micPermissionGranted) {
+                onRequestAudioPermission("unmute")
+            } else {
+                viewModel.toggleGeminiLiveMicMute()
+            }
+        },
+        onTogglePause = viewModel::toggleGeminiLivePause,
+        onToggleSpeakerMute = viewModel::toggleGeminiLiveSpeakerMute,
+        onInterrupt = viewModel::interruptGeminiLive,
+        onSendText = viewModel::sendGeminiLiveText,
+        onSaveApiKeyAndFetchModels = viewModel::saveGeminiApiKeyAndFetchModels,
+        onRefreshModels = viewModel::fetchGeminiLiveModels,
+        onSelectModel = viewModel::selectGeminiLiveModel,
+        onClearTranscript = viewModel::clearGeminiLiveTranscript
     )
 }
 

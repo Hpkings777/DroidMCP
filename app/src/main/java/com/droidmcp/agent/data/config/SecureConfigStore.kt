@@ -87,6 +87,7 @@ class SecureConfigStore internal constructor(
         val bearer = bearerOverride ?: decryptOrNull(prefs[KEY_BEARER_TOKEN_ENC], AAD_BEARER).orEmpty()
         val ngrokToken = decryptOrNull(prefs[KEY_NGROK_TOKEN_ENC], AAD_NGROK).orEmpty()
         val cloudflareToken = decryptOrNull(prefs[KEY_CLOUDFLARE_TOKEN_ENC], AAD_CLOUDFLARE).orEmpty()
+        val geminiApiKey = decryptOrNull(prefs[KEY_GEMINI_API_KEY_ENC], AAD_GEMINI).orEmpty()
         val provider = prefs[KEY_TUNNEL_PROVIDER]
             ?.let { runCatching { TunnelProviderType.valueOf(it) }.getOrNull() }
             ?: TunnelProviderType.NGROK
@@ -115,7 +116,9 @@ class SecureConfigStore internal constructor(
                 ?.let { runCatching { PillAnchorPosition.valueOf(it) }.getOrNull() }
                 ?: PillAnchorPosition.TOP_CENTER,
             pillOffsetYDp = (prefs[KEY_PILL_OFFSET_Y_DP] ?: DEFAULT_PILL_OFFSET_Y_DP).coerceIn(0, 48),
-            darkTheme = prefs[KEY_DARK_THEME] ?: true
+            darkTheme = prefs[KEY_DARK_THEME] ?: true,
+            geminiApiKey = geminiApiKey,
+            geminiLiveModel = prefs[KEY_GEMINI_LIVE_MODEL].orEmpty()
         )
     }
 
@@ -270,6 +273,24 @@ class SecureConfigStore internal constructor(
         }
     }
 
+    suspend fun updateGeminiApiKey(apiKey: String) {
+        val clean = apiKey.trim()
+        dataStore.edit { prefs ->
+            if (clean.isBlank()) {
+                prefs.remove(KEY_GEMINI_API_KEY_ENC)
+            } else {
+                prefs[KEY_GEMINI_API_KEY_ENC] = encrypt(clean, AAD_GEMINI)
+            }
+        }
+    }
+
+    suspend fun updateGeminiLiveModel(modelId: String) {
+        val clean = modelId.trim().removePrefix("models/")
+        dataStore.edit { prefs ->
+            prefs[KEY_GEMINI_LIVE_MODEL] = clean
+        }
+    }
+
     private fun encrypt(plaintext: String, aad: ByteArray): String {
         val cipherBytes = aead.encrypt(plaintext.toByteArray(Charsets.UTF_8), aad)
         return Base64.encodeToString(cipherBytes, Base64.NO_WRAP)
@@ -292,6 +313,7 @@ class SecureConfigStore internal constructor(
         private val AAD_BEARER = "droidmcp.bearer.v1".toByteArray(Charsets.UTF_8)
         private val AAD_NGROK = "droidmcp.ngrok.v1".toByteArray(Charsets.UTF_8)
         private val AAD_CLOUDFLARE = "droidmcp.cloudflare.v1".toByteArray(Charsets.UTF_8)
+        private val AAD_GEMINI = "droidmcp.gemini.v1".toByteArray(Charsets.UTF_8)
 
         const val DEFAULT_PORT = 8765
         const val DEFAULT_HITL_TIMEOUT_SEC = 15
@@ -338,5 +360,7 @@ class SecureConfigStore internal constructor(
         private val KEY_PILL_ANCHOR_POSITION = stringPreferencesKey("pill_anchor_position")
         private val KEY_PILL_OFFSET_Y_DP = intPreferencesKey("pill_offset_y_dp")
         private val KEY_DARK_THEME = booleanPreferencesKey("dark_theme")
+        private val KEY_GEMINI_API_KEY_ENC = stringPreferencesKey("gemini_api_key_enc")
+        private val KEY_GEMINI_LIVE_MODEL = stringPreferencesKey("gemini_live_model")
     }
 }

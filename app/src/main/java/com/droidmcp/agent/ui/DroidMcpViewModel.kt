@@ -21,6 +21,8 @@ import com.droidmcp.agent.domain.SurvivalDiagnosticResult
 import com.droidmcp.agent.domain.TunnelProviderType
 import com.droidmcp.agent.domain.TunnelState
 import com.droidmcp.agent.domain.WakeLockMode
+import com.droidmcp.agent.live.GeminiLiveSessionController
+import com.droidmcp.agent.live.GeminiLiveUiState
 import com.droidmcp.agent.mcp.McpClientPreset
 import com.droidmcp.agent.mcp.McpClientPresets
 import com.droidmcp.agent.mcp.McpHttpServer
@@ -85,7 +87,8 @@ class DroidMcpViewModel @Inject constructor(
     private val activityBus: AgentActivityBus,
     private val trafficBus: McpTrafficBus,
     private val actionFxBus: ToolActionFxBus,
-    private val okHttpClient: OkHttpClient
+    private val okHttpClient: OkHttpClient,
+    private val geminiLiveController: GeminiLiveSessionController
 ) : ViewModel() {
 
     private val prettyJson = Json { prettyPrint = true; ignoreUnknownKeys = true }
@@ -98,8 +101,9 @@ class DroidMcpViewModel @Inject constructor(
     val pillState: StateFlow<AgentPillState> = activityBus.pillState
     val pillTemporarilyHidden: StateFlow<Boolean> = activityBus.temporarilyHidden
     val isOverlayAttached: StateFlow<Boolean> = overlayController.isOverlayAttached
-    val isActionFxOverlayAttached: StateFlow<Boolean> = actionFxOverlayController.isAttached
+    val isActionFxOverlayAttached: StateFlow<Boolean> = actionFxOverlayController.isArmed
     val trafficEvents: StateFlow<List<McpTrafficEvent>> = trafficBus.events
+    val geminiLiveState: StateFlow<GeminiLiveUiState> = geminiLiveController.uiState
 
     val toolPolicies: StateFlow<List<ToolPolicyEntity>> = policyRepository.toolPolicies
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -156,11 +160,62 @@ class DroidMcpViewModel @Inject constructor(
                 }
             }
         }
+        geminiLiveController.refreshMicPermission()
     }
 
     fun getPermissionInspector(): PermissionInspector = permissionInspector
 
     fun getActionFxBus(): ToolActionFxBus = actionFxBus
+
+    // ── Native Gemini Live Test Mode controls ────────────────────────────────────────────────
+
+    fun refreshGeminiMicPermission() {
+        geminiLiveController.refreshMicPermission()
+    }
+
+    fun startGeminiLive(voiceEnabled: Boolean = true) {
+        geminiLiveController.startSession(voiceEnabled = voiceEnabled)
+    }
+
+    fun stopGeminiLive() {
+        geminiLiveController.stopSession()
+    }
+
+    fun toggleGeminiLiveMicMute() {
+        geminiLiveController.toggleMicMute()
+    }
+
+    fun toggleGeminiLivePause() {
+        geminiLiveController.togglePause()
+    }
+
+    fun toggleGeminiLiveSpeakerMute() {
+        geminiLiveController.toggleSpeakerMute()
+    }
+
+    fun interruptGeminiLive() {
+        geminiLiveController.interruptPlayback()
+    }
+
+    fun sendGeminiLiveText(text: String) {
+        geminiLiveController.sendTextPrompt(text)
+    }
+
+    fun saveGeminiApiKeyAndFetchModels(apiKey: String) {
+        geminiLiveController.saveApiKeyAndFetchModels(apiKey)
+    }
+
+    fun fetchGeminiLiveModels(explicitApiKey: String? = null) {
+        geminiLiveController.fetchModels(explicitApiKey)
+    }
+
+    fun selectGeminiLiveModel(modelId: String) {
+        geminiLiveController.selectModel(modelId)
+    }
+
+    fun clearGeminiLiveTranscript() {
+        geminiLiveController.clearTranscript()
+    }
 
     fun toggleServer() {
         if (serverMetrics.value.isRunning) {

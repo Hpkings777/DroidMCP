@@ -1,5 +1,6 @@
 package com.droidmcp.agent.service
 
+import android.Manifest
 import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
@@ -8,6 +9,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -22,12 +24,16 @@ import com.droidmcp.agent.data.db.PolicyRepository
 import com.droidmcp.agent.domain.TunnelProviderType
 import com.droidmcp.agent.domain.TunnelState
 import com.droidmcp.agent.domain.WakeLockMode
+import com.droidmcp.agent.live.GeminiLiveSessionController
+import com.droidmcp.agent.live.GeminiLiveUiState
+import com.droidmcp.agent.live.LiveSessionStatus
 import com.droidmcp.agent.mcp.McpHttpServer
 import com.droidmcp.agent.mcp.McpToolCatalog
 import com.droidmcp.agent.tunnel.TunnelManager
 import com.droidmcp.agent.ui.fx.ToolActionFxOverlayController
 import com.example.MainActivity
 import com.example.R
+import dagger.Lazy
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -46,6 +52,7 @@ class McpHostForegroundService : Service() {
     @Inject lateinit var tunnelManager: TunnelManager
     @Inject lateinit var overlayController: DynamicAgentOverlayController
     @Inject lateinit var actionFxOverlayController: ToolActionFxOverlayController
+    @Inject lateinit var geminiLiveController: Lazy<GeminiLiveSessionController>
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -86,6 +93,53 @@ class McpHostForegroundService : Service() {
                 serviceScope.launch {
                     configStore.rotateBearerToken()
                     updateOngoingNotification()
+                }
+                return START_STICKY
+            }
+
+            ACTION_START_LIVE -> {
+                explicitlyStopped = false
+                val liveState = geminiLiveController.get().uiState.value
+                startForegroundCompat(
+                    notification = buildNotification(
+                        statusLine = formatLiveNotificationLine(liveState),
+                        liveState = liveState
+                    ),
+                    includeMicrophone = true
+                )
+                serviceScope.launch {
+                    policyRepository.ensureSeeded(McpToolCatalog.allTools)
+                    val cfg = configStore.awaitLoadedConfig()
+                    overlayController.attachIfPermitted()
+                    if (cfg.actionVisualFxEnabled && !actionFxOverlayController.isArmed.value) {
+                        actionFxOverlayController.attachIfPermitted()
+                    }
+                    updateOngoingNotification()
+                }
+                return START_STICKY
+            }
+
+            ACTION_LIVE_MUTE_TOGGLE -> {
+                geminiLiveController.get().toggleMicMute()
+                updateOngoingNotification()
+                return START_STICKY
+            }
+
+            ACTION_LIVE_STOP -> {
+                serviceScope.launch {
+                    geminiLiveController.get().stopSession()
+                    val serverRunning = mcpHttpServer.metrics.value.isRunning
+                    val desired = configStore.config.value.serviceDesiredRunning
+                    if (!serverRunning && !desired) {
+                        explicitlyStopped = true
+                        overlayController.detach()
+                        actionFxOverlayController.detach()
+                        releaseLocks()
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                    } else {
+                        updateOngoingNotification()
+                    }
                 }
                 return START_STICKY
             }
@@ -159,6 +213,7 @@ class McpHostForegroundService : Service() {
         mcpHttpServer.onActiveCallListener = null
         mcpHttpServer.stop()
         tunnelManager.stop()
+        geminiLiveController.get().stopSession()
         overlayController.detach()
         actionFxOverlayController.detach()
         releaseLocks()
@@ -171,8 +226,9 @@ class McpHostForegroundService : Service() {
                 configStore.config,
                 mcpHttpServer.metrics,
                 tunnelManager.state,
-                policyRepository.enabledToolCount
-            ) { cfg, metrics, tunnel, enabledCount ->
+                policyRepository.enabledToolCount,
+                geminiLiveController.get().uiState
+            ) { cfg, metrics, tunnel, enabledCount, live ->
                 val providerLabel = cfg.tunnelProvider.shortLabel
                 val tunnelLabel = when (tunnel) {
                     is TunnelState.Online -> "$providerLabel Online"
@@ -182,11 +238,18 @@ class McpHostForegroundService : Service() {
                     TunnelState.Disconnected -> "Local Only"
                 }
                 val portLabel = if (metrics.isRunning) "Local :${cfg.localPort}" else "Standby :${cfg.localPort}"
-                "$portLabel • $tunnelLabel • $enabledCount Tools Active"
-            }.collect { summary ->
-                if (!explicitlyStopped && mcpHttpServer.metrics.value.isRunning) {
+                val summary = if (live.isActiveForNotification()) {
+                    val liveLine = formatLiveNotificationLine(live)
+                    if (metrics.isRunning) "$liveLine • $portLabel" else liveLine
+                } else {
+                    "$portLabel • $tunnelLabel • $enabledCount Tools Active"
+                }
+                summary to live
+            }.collect { (summary, live) ->
+                val active = mcpHttpServer.metrics.value.isRunning || live.isActiveForNotification()
+                if (!explicitlyStopped && active) {
                     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                    nm.notify(NOTIFICATION_ID, buildNotification(summary))
+                    nm.notify(NOTIFICATION_ID, buildNotification(summary, live))
                 }
             }
         }
@@ -194,17 +257,20 @@ class McpHostForegroundService : Service() {
         // React to WakeLockMode, rate limit & Action Visual FX toggle dynamically while running
         serviceScope.launch {
             configStore.config.collect { cfg ->
-                if (mcpHttpServer.metrics.value.isRunning) {
-                    applyWakeLockPolicy(cfg.wakeLockMode)
-                    mcpHttpServer.updateRateLimitRpm(cfg.rateLimitRpm)
+                val liveActive = geminiLiveController.get().uiState.value.isActiveForNotification()
+                if (mcpHttpServer.metrics.value.isRunning || liveActive) {
+                    if (mcpHttpServer.metrics.value.isRunning) {
+                        applyWakeLockPolicy(cfg.wakeLockMode)
+                        mcpHttpServer.updateRateLimitRpm(cfg.rateLimitRpm)
+                    }
                     if (!overlayController.isOverlayAttached.value) {
                         overlayController.attachIfPermitted()
                     }
                     if (cfg.actionVisualFxEnabled) {
-                        if (!actionFxOverlayController.isAttached.value) {
+                        if (!actionFxOverlayController.isArmed.value) {
                             actionFxOverlayController.attachIfPermitted()
                         }
-                    } else if (actionFxOverlayController.isAttached.value) {
+                    } else if (actionFxOverlayController.isArmed.value || actionFxOverlayController.isAttached.value) {
                         actionFxOverlayController.detach()
                     }
                 }
@@ -214,16 +280,37 @@ class McpHostForegroundService : Service() {
 
     private fun updateOngoingNotification() {
         val cfg = configStore.config.value
+        val live = geminiLiveController.get().uiState.value
         val providerLabel = cfg.tunnelProvider.shortLabel
         val tunnelLabel = when (tunnelManager.state.value) {
             is TunnelState.Online -> "$providerLabel Online"
             is TunnelState.Connecting -> "$providerLabel Connecting"
             else -> "Local Only"
         }
-        val text = "Local :${cfg.localPort} • $tunnelLabel • ${McpToolCatalog.allTools.size} Tools Ready"
+        val text = if (live.isActiveForNotification()) {
+            formatLiveNotificationLine(live)
+        } else {
+            "Local :${cfg.localPort} • $tunnelLabel • ${McpToolCatalog.allTools.size} Tools Ready"
+        }
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIFICATION_ID, buildNotification(text))
+        nm.notify(NOTIFICATION_ID, buildNotification(text, live))
     }
+
+    private fun formatLiveNotificationLine(live: GeminiLiveUiState): String {
+        val phase = when (live.status) {
+            LiveSessionStatus.CONNECTING -> "Connecting…"
+            LiveSessionStatus.LISTENING -> if (live.micMuted) "Ready (Mic Muted)" else "Listening"
+            LiveSessionStatus.SPEAKING -> "Speaking"
+            LiveSessionStatus.EXECUTING_TOOL -> "Running ${live.activeToolName ?: "tool"}"
+            LiveSessionStatus.PAUSED -> "Paused"
+            LiveSessionStatus.ERROR -> "Error"
+            LiveSessionStatus.IDLE -> "Standby"
+        }
+        return "Gemini Live • $phase"
+    }
+
+    private fun GeminiLiveUiState.isActiveForNotification(): Boolean =
+        isConnected || status == LiveSessionStatus.CONNECTING
 
     private fun applyWakeLockPolicy(mode: WakeLockMode) {
         when (mode) {
@@ -286,13 +373,30 @@ class McpHostForegroundService : Service() {
         }
     }
 
-    private fun startForegroundCompat(notification: Notification) {
+    private fun startForegroundCompat(
+        notification: Notification,
+        includeMicrophone: Boolean = false
+    ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
+            val hasMicPermission = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            val fgsType = if (includeMicrophone && hasMicPermission) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            )
+            }
+            try {
+                startForeground(NOTIFICATION_ID, notification, fgsType)
+            } catch (se: SecurityException) {
+                Log.w(TAG, "Falling back to SPECIAL_USE foreground service type: ${se.message}")
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            }
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -311,7 +415,10 @@ class McpHostForegroundService : Service() {
         nm.createNotificationChannel(channel)
     }
 
-    private fun buildNotification(statusLine: String): Notification {
+    private fun buildNotification(
+        statusLine: String,
+        liveState: GeminiLiveUiState? = null
+    ): Notification {
         val launchIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -322,31 +429,56 @@ class McpHostForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val stopPending = PendingIntent.getService(
-            this,
-            1,
-            Intent(this, McpHostForegroundService::class.java).apply { action = ACTION_STOP },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        val isLiveActive = liveState?.isActiveForNotification() == true
+        val title = when {
+            isLiveActive && mcpHttpServer.metrics.value.isRunning -> "DroidMCP + Gemini Live"
+            isLiveActive -> "Gemini Live Active"
+            else -> "DroidMCP Server Active"
+        }
 
-        val rotatePending = PendingIntent.getService(
-            this,
-            2,
-            Intent(this, McpHostForegroundService::class.java).apply { action = ACTION_ROTATE_TOKEN },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_droidmcp)
-            .setContentTitle("DroidMCP Server Active")
+            .setContentTitle(title)
             .setContentText(statusLine)
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setContentIntent(contentPending)
-            .addAction(0, "Stop Server", stopPending)
-            .addAction(0, "Rotate Token", rotatePending)
-            .build()
+
+        if (isLiveActive) {
+            val mutePending = PendingIntent.getService(
+                this,
+                3,
+                Intent(this, McpHostForegroundService::class.java).apply { action = ACTION_LIVE_MUTE_TOGGLE },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val stopLivePending = PendingIntent.getService(
+                this,
+                4,
+                Intent(this, McpHostForegroundService::class.java).apply { action = ACTION_LIVE_STOP },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val muteLabel = if (liveState?.micMuted == true) "Unmute Mic" else "Mute Mic"
+            builder.addAction(0, muteLabel, mutePending)
+            builder.addAction(0, "Stop Live", stopLivePending)
+        } else {
+            val stopPending = PendingIntent.getService(
+                this,
+                1,
+                Intent(this, McpHostForegroundService::class.java).apply { action = ACTION_STOP },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val rotatePending = PendingIntent.getService(
+                this,
+                2,
+                Intent(this, McpHostForegroundService::class.java).apply { action = ACTION_ROTATE_TOKEN },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(0, "Stop Server", stopPending)
+            builder.addAction(0, "Rotate Token", rotatePending)
+        }
+
+        return builder.build()
     }
 
     companion object {
@@ -358,6 +490,9 @@ class McpHostForegroundService : Service() {
         const val ACTION_START = "com.droidmcp.agent.ACTION_START_MCP"
         const val ACTION_STOP = "com.droidmcp.agent.ACTION_STOP_MCP"
         const val ACTION_ROTATE_TOKEN = "com.droidmcp.agent.ACTION_ROTATE_TOKEN"
+        const val ACTION_START_LIVE = "com.droidmcp.agent.ACTION_START_LIVE"
+        const val ACTION_LIVE_MUTE_TOGGLE = "com.droidmcp.agent.ACTION_LIVE_MUTE_TOGGLE"
+        const val ACTION_LIVE_STOP = "com.droidmcp.agent.ACTION_LIVE_STOP"
 
         @Volatile
         var isWakeLockHeld: Boolean = false
@@ -366,6 +501,13 @@ class McpHostForegroundService : Service() {
         fun startService(context: Context) {
             val intent = Intent(context, McpHostForegroundService::class.java).apply {
                 action = ACTION_START
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun startLiveSession(context: Context) {
+            val intent = Intent(context, McpHostForegroundService::class.java).apply {
+                action = ACTION_START_LIVE
             }
             ContextCompat.startForegroundService(context, intent)
         }

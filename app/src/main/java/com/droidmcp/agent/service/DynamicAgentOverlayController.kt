@@ -82,7 +82,8 @@ class DynamicAgentOverlayController @Inject constructor(
     @ApplicationContext private val context: Context,
     private val activityBus: AgentActivityBus,
     private val tunnelManager: TunnelManager,
-    private val configStore: SecureConfigStore
+    private val configStore: SecureConfigStore,
+    private val sensitiveOverlayGuard: SensitiveOverlayGuard
 ) : HitlPrompter {
 
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -93,7 +94,11 @@ class DynamicAgentOverlayController @Inject constructor(
     private var layoutParams: WindowManager.LayoutParams? = null
     private var layoutObserverJob: Job? = null
     private var visibilityObserverJob: Job? = null
+    private var sensitiveObserverJob: Job? = null
     private var configCallbacks: ComponentCallbacks? = null
+
+    @Volatile
+    private var desiredAttached: Boolean = false
 
     private val _isOverlayAttached = MutableStateFlow(false)
     val isOverlayAttached: StateFlow<Boolean> = _isOverlayAttached.asStateFlow()
@@ -101,10 +106,44 @@ class DynamicAgentOverlayController @Inject constructor(
     private val _anchorGeometry = MutableStateFlow(CutoutAnchorGeometry.Default)
 
     suspend fun attachIfPermitted() = withContext(Dispatchers.Main) {
-        if (composeView != null) return@withContext
+        if (!Settings.canDrawOverlays(context)) {
+            desiredAttached = false
+            _isOverlayAttached.value = false
+            removeWindowNow()
+            return@withContext
+        }
+        desiredAttached = true
+        ensureSensitiveObserver()
+        if (sensitiveOverlayGuard.isSensitiveForeground.value) {
+            // Suspend completely over password managers, banking apps & system security prompts
+            removeWindowNow()
+            return@withContext
+        }
+        attachWindowNow()
+    }
+
+    private fun ensureSensitiveObserver() {
+        if (sensitiveObserverJob?.isActive == true) return
+        sensitiveObserverJob = mainScope.launch {
+            sensitiveOverlayGuard.isSensitiveForeground.collect { isSensitive ->
+                if (isSensitive) {
+                    if (composeView != null) {
+                        Log.d(TAG, "Suspending AgentPill overlay over sensitive app (removeViewImmediate)")
+                        removeWindowNow()
+                    }
+                } else if (desiredAttached && composeView == null && Settings.canDrawOverlays(context)) {
+                    Log.d(TAG, "Resuming AgentPill overlay after leaving sensitive app")
+                    attachWindowNow()
+                }
+            }
+        }
+    }
+
+    private fun attachWindowNow() {
+        if (composeView != null) return
         if (!Settings.canDrawOverlays(context)) {
             _isOverlayAttached.value = false
-            return@withContext
+            return
         }
         runCatching {
             val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -284,7 +323,7 @@ class DynamicAgentOverlayController @Inject constructor(
         }
     }
 
-    fun detach() {
+    private fun removeWindowNow() {
         unregisterConfigCallbacks()
         layoutObserverJob?.cancel()
         layoutObserverJob = null
@@ -301,11 +340,23 @@ class DynamicAgentOverlayController @Inject constructor(
         lifecycleOwner = null
         layoutParams = null
         _isOverlayAttached.value = false
-        runCatching {
-            view.post {
-                runCatching { wm?.removeViewImmediate(view) }
-                runCatching { owner?.onDestroy() }
+        runCatching { wm?.removeViewImmediate(view) }
+            .onFailure {
+                runCatching {
+                    view.post {
+                        runCatching { wm?.removeViewImmediate(view) }
+                    }
+                }
             }
+        runCatching { owner?.onDestroy() }
+    }
+
+    fun detach() {
+        desiredAttached = false
+        sensitiveObserverJob?.cancel()
+        sensitiveObserverJob = null
+        mainScope.launch {
+            removeWindowNow()
         }
     }
 

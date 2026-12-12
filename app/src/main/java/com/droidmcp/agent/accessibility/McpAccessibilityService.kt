@@ -32,7 +32,16 @@ class McpAccessibilityService : AccessibilityService() {
                 bumpUiEventVersion()
                 val activePkg = runCatching { rootInActiveWindow?.packageName?.toString() }.getOrNull()
                     ?: event.packageName?.toString()
-                if (!activePkg.isNullOrBlank() && activePkg != "com.android.systemui") {
+                val clsName = event.className?.toString().orEmpty()
+                if (activePkg == "com.android.systemui") {
+                    val isSecurityPrompt = clsName.contains("Biometric", ignoreCase = true) ||
+                        clsName.contains("Credential", ignoreCase = true) ||
+                        clsName.contains("AuthContainer", ignoreCase = true) ||
+                        clsName.contains("Permission", ignoreCase = true)
+                    if (isSecurityPrompt) {
+                        _currentForegroundPackage.value = "com.android.systemui.biometrics"
+                    }
+                } else if (!activePkg.isNullOrBlank()) {
                     _currentForegroundPackage.value = activePkg
                 }
             }

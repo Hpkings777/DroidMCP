@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Terminal
@@ -114,6 +115,8 @@ fun DashboardScreen(
     onBuildMcpConfig: (McpClientPreset) -> String,
     onBuildQrPayload: (Boolean) -> String,
     onOpenSystemTab: () -> Unit,
+    isGeminiLiveActive: Boolean = false,
+    onOpenGeminiLive: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -248,7 +251,14 @@ fun DashboardScreen(
                         }
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        GeminiLiveEntryChip(
+                            isLiveActive = isGeminiLiveActive,
+                            onClick = onOpenGeminiLive
+                        )
                         TopBarIconButton(
                             icon = Icons.Default.QrCode2,
                             contentDescription = "Connect MCP Client or QR",
@@ -805,6 +815,51 @@ private fun TopBarIconButton(
             contentDescription = contentDescription,
             tint = palette.primaryText,
             modifier = Modifier.size(19.dp)
+        )
+    }
+}
+
+@Composable
+private fun GeminiLiveEntryChip(
+    isLiveActive: Boolean,
+    onClick: () -> Unit
+) {
+    val palette = LocalLiquidGlass.current
+    val shape = remember { RoundedCornerShape(12.dp) }
+    val interaction = remember { MutableInteractionSource() }
+    val accent = if (isLiveActive) palette.emerald else palette.activeCyan
+    Row(
+        modifier = Modifier
+            .tactilePressScale(0.93f, interaction)
+            .height(44.dp)
+            .clip(shape)
+            .background(accent.copy(alpha = if (isLiveActive) 0.22f else 0.12f))
+            .border(1.dp, accent.copy(alpha = if (isLiveActive) 0.72f else 0.42f), shape)
+            .clickable(
+                interactionSource = interaction,
+                indication = ripple(bounded = true, color = accent),
+                onClick = onClick
+            )
+            .padding(horizontal = 11.dp)
+            .testTag("open_gemini_live_button"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Icon(
+            imageVector = Icons.Default.GraphicEq,
+            contentDescription = "Open Gemini Live Test Mode",
+            tint = accent,
+            modifier = Modifier.size(17.dp)
+        )
+        Text(
+            text = if (isLiveActive) "LIVE" else "LIVE",
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.6.sp
+            ),
+            color = if (isLiveActive) accent else palette.primaryText
         )
     }
 }
