@@ -119,6 +119,7 @@ class SecureConfigStore internal constructor(
             darkTheme = prefs[KEY_DARK_THEME] ?: true,
             geminiApiKey = geminiApiKey,
             geminiLiveModel = prefs[KEY_GEMINI_LIVE_MODEL].orEmpty(),
+            geminiLiveVoiceName = prefs[KEY_GEMINI_LIVE_VOICE_NAME]?.takeIf { it.isNotBlank() } ?: DEFAULT_VOICE_NAME,
             geminiLiveFloatDockEnabled = prefs[KEY_GEMINI_LIVE_FLOAT_DOCK] ?: true
         )
     }
@@ -292,6 +293,13 @@ class SecureConfigStore internal constructor(
         }
     }
 
+    suspend fun updateGeminiLiveVoiceName(voiceName: String) {
+        val clean = voiceName.trim().ifBlank { DEFAULT_VOICE_NAME }
+        dataStore.edit { prefs ->
+            prefs[KEY_GEMINI_LIVE_VOICE_NAME] = clean
+        }
+    }
+
     suspend fun updateGeminiLiveFloatDockEnabled(enabled: Boolean) {
         dataStore.edit { prefs ->
             prefs[KEY_GEMINI_LIVE_FLOAT_DOCK] = enabled
@@ -326,6 +334,7 @@ class SecureConfigStore internal constructor(
         const val DEFAULT_HITL_TIMEOUT_SEC = 15
         const val DEFAULT_RATE_LIMIT_RPM = 120
         const val DEFAULT_PILL_OFFSET_Y_DP = 4
+        const val DEFAULT_VOICE_NAME = "Aoede"
         val ALLOWED_RATE_LIMIT_PRESETS = listOf(60, 120, 300, 0)
 
         fun sanitizeRateLimitRpm(rpm: Int): Int = when {
@@ -369,6 +378,7 @@ class SecureConfigStore internal constructor(
         private val KEY_DARK_THEME = booleanPreferencesKey("dark_theme")
         private val KEY_GEMINI_API_KEY_ENC = stringPreferencesKey("gemini_api_key_enc")
         private val KEY_GEMINI_LIVE_MODEL = stringPreferencesKey("gemini_live_model")
+        private val KEY_GEMINI_LIVE_VOICE_NAME = stringPreferencesKey("gemini_live_voice_name")
         private val KEY_GEMINI_LIVE_FLOAT_DOCK = booleanPreferencesKey("gemini_live_float_dock_enabled")
     }
 }

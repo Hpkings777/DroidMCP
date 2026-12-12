@@ -108,6 +108,7 @@ data class AgentConfig(
     val darkTheme: Boolean = true,
     val geminiApiKey: String = "",
     val geminiLiveModel: String = "",
+    val geminiLiveVoiceName: String = "Aoede",
     val geminiLiveFloatDockEnabled: Boolean = true
 )
 

@@ -10,15 +10,19 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -29,11 +33,13 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -47,13 +53,16 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.GraphicEq
-import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.filled.Tune
@@ -68,6 +77,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -95,10 +105,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.droidmcp.agent.live.GeminiLiveModelInfo
 import com.droidmcp.agent.live.GeminiLiveUiState
+import com.droidmcp.agent.live.GeminiVoiceCatalog
 import com.droidmcp.agent.live.LiveSessionStatus
 import com.droidmcp.agent.live.LiveTranscriptItem
 import com.droidmcp.agent.live.ToolCallPhase
 import com.droidmcp.agent.live.TranscriptRole
+import com.droidmcp.agent.live.VoiceOption
 import com.example.ui.theme.DotoDisplayFamily
 import com.example.ui.theme.JetBrainsMonoFamily
 import kotlinx.coroutines.delay
@@ -110,6 +122,7 @@ fun GeminiLiveScreen(
     onClose: () -> Unit,
     onConnectVoice: () -> Unit,
     onDisconnect: () -> Unit,
+    onReconnect: () -> Unit = onConnectVoice,
     onToggleMicMute: () -> Unit,
     onTogglePause: () -> Unit,
     onToggleSpeakerMute: () -> Unit,
@@ -118,6 +131,7 @@ fun GeminiLiveScreen(
     onSaveApiKeyAndFetchModels: (String) -> Unit,
     onRefreshModels: (String?) -> Unit,
     onSelectModel: (String) -> Unit,
+    onSelectVoice: (String) -> Unit = {},
     onClearTranscript: () -> Unit,
     floatDockEnabled: Boolean = true,
     overlayGranted: Boolean = true,
@@ -132,7 +146,6 @@ fun GeminiLiveScreen(
     var textBarVisible by rememberSaveable { mutableStateOf(false) }
     var textPrompt by rememberSaveable { mutableStateOf("") }
 
-    // Auto-fetch Live models on entry when an API key exists but model list hasn't loaded yet
     LaunchedEffect(savedApiKey) {
         if (savedApiKey.isNotBlank() && liveState.availableModels.isEmpty() && !liveState.fetchingModels) {
             onRefreshModels(savedApiKey)
@@ -151,83 +164,98 @@ fun GeminiLiveScreen(
 
     val isSessionActive = liveState.isConnected || liveState.status == LiveSessionStatus.CONNECTING
     val statusAccent = when (liveState.status) {
-        LiveSessionStatus.SPEAKING -> GeminiCyan
-        LiveSessionStatus.LISTENING -> GeminiBlue
-        LiveSessionStatus.EXECUTING_TOOL -> GeminiEmerald
-        LiveSessionStatus.CONNECTING -> GeminiViolet
-        LiveSessionStatus.PAUSED -> GeminiAmber
-        LiveSessionStatus.ERROR -> GeminiCrimson
-        LiveSessionStatus.IDLE -> GeminiBlue
+        LiveSessionStatus.SPEAKING -> VoiceAccentTeal
+        LiveSessionStatus.LISTENING -> VoiceAccentBlue
+        LiveSessionStatus.EXECUTING_TOOL -> VoiceAccentMint
+        LiveSessionStatus.CONNECTING -> VoiceSilverText
+        LiveSessionStatus.PAUSED -> VoiceAccentAmber
+        LiveSessionStatus.ERROR -> VoiceAccentRed
+        LiveSessionStatus.IDLE -> VoiceSilverText
     }
+
+    val backdrop = rememberLiquidGlassBackdrop()
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(LiveObsidianBase)
-            .drawBehind {
-                // Full-bleed cosmic aurora atmospheric backdrop reacting to Live status
-                drawRect(
-                    brush = Brush.verticalGradient(
-                        colors = listOf(LiveObsidianDeep, LiveObsidianBase, Color(0xFF03050A))
-                    )
-                )
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            statusAccent.copy(alpha = if (isSessionActive) 0.24f else 0.14f),
-                            GeminiViolet.copy(alpha = 0.08f),
-                            Color.Transparent
-                        ),
-                        center = Offset(size.width * 0.5f, size.height * 0.26f),
-                        radius = size.maxDimension * 0.62f
-                    ),
-                    radius = size.maxDimension * 0.62f,
-                    center = Offset(size.width * 0.5f, size.height * 0.26f)
-                )
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            GeminiCyan.copy(alpha = if (isSessionActive) 0.16f else 0.07f),
-                            Color.Transparent
-                        ),
-                        center = Offset(size.width * 0.5f, size.height * 0.96f),
-                        radius = size.width * 0.85f
-                    ),
-                    radius = size.width * 0.85f,
-                    center = Offset(size.width * 0.5f, size.height * 0.96f)
-                )
-            }
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .imePadding()
+            .background(VoiceObsidianBase)
             .testTag("gemini_live_screen"),
         contentAlignment = Alignment.TopCenter
     ) {
+        // Architectural ambient backdrop layer captured live by AGSL Liquid Glass surfaces
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .liquidGlassBackdropSource(backdrop)
+                .drawBehind {
+                    if (size.width <= 1f || size.height <= 1f) return@drawBehind
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            colors = listOf(VoiceObsidianTop, VoiceObsidianBase, VoiceObsidianBottom)
+                        )
+                    )
+                    // Subtle architectural graphite light field so AGSL glass lenses refract real depth
+                    val topRadius = (size.maxDimension * 0.58f).coerceAtLeast(1f)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                statusAccent.copy(alpha = if (isSessionActive) 0.14f else 0.08f),
+                                Color(0xFF1A2233).copy(alpha = 0.12f),
+                                Color.Transparent
+                            ),
+                            center = Offset(size.width * 0.50f, size.height * 0.24f),
+                            radius = topRadius
+                        ),
+                        radius = topRadius,
+                        center = Offset(size.width * 0.50f, size.height * 0.24f)
+                    )
+                    val bottomRadius = (size.width * 0.85f).coerceAtLeast(1f)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                Color(0xFF1B2436).copy(alpha = 0.28f),
+                                Color.Transparent
+                            ),
+                            center = Offset(size.width * 0.50f, size.height * 0.94f),
+                            radius = bottomRadius
+                        ),
+                        radius = bottomRadius,
+                        center = Offset(size.width * 0.50f, size.height * 0.94f)
+                    )
+                }
+        )
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding()
                 .widthIn(max = 680.dp)
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // 1. Top Optical Glass Header Bar
+            // 1. Top Liquid Glass Header Bar
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                OpticalGlassLensButton(
+                LiquidGlassIconButton(
                     icon = Icons.AutoMirrored.Filled.ArrowBack,
                     contentDescription = "Back to Control",
                     onClick = onClose,
-                    size = 46.dp,
-                    iconSize = 20.dp,
+                    size = 44.dp,
+                    iconSize = 19.dp,
+                    backdrop = backdrop,
                     testTag = "live_close_button"
                 )
 
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.weight(1f).padding(horizontal = 10.dp)
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 10.dp)
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(
@@ -238,21 +266,21 @@ fun GeminiLiveScreen(
                         )
                         Spacer(modifier = Modifier.width(7.dp))
                         Text(
-                            text = "GEMINI LIVE",
+                            text = "VOICE CONTROL",
                             style = MaterialTheme.typography.titleMedium.copy(
                                 fontFamily = DotoDisplayFamily,
                                 fontWeight = FontWeight.ExtraBold,
-                                fontSize = 18.sp,
+                                fontSize = 17.sp,
                                 letterSpacing = 1.4.sp
                             ),
-                            color = Color.White
+                            color = VoiceSilverText
                         )
                     }
                     Spacer(modifier = Modifier.height(2.dp))
-                    LiveStatusSubtitle(
+                    VoiceStatusSubtitle(
                         status = liveState.status,
                         startedAtMs = liveState.sessionStartedAtMs,
-                        selectedModelId = liveState.selectedModelId,
+                        selectedVoiceName = liveState.selectedVoiceName,
                         enabledToolsCount = liveState.enabledToolsCount,
                         accentColor = statusAccent
                     )
@@ -260,24 +288,26 @@ fun GeminiLiveScreen(
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (liveState.transcript.isNotEmpty()) {
-                        OpticalGlassLensButton(
+                        LiquidGlassIconButton(
                             icon = Icons.Default.DeleteSweep,
                             contentDescription = "Clear Transcript",
                             onClick = onClearTranscript,
-                            size = 46.dp,
-                            iconSize = 19.dp,
+                            size = 44.dp,
+                            iconSize = 18.dp,
+                            backdrop = backdrop,
                             testTag = "live_clear_transcript_button"
                         )
                     }
                     Box {
-                        OpticalGlassLensButton(
+                        LiquidGlassIconButton(
                             icon = Icons.Default.Tune,
-                            contentDescription = "API Key and Live Model Setup",
+                            contentDescription = "Voice Control Settings",
                             onClick = { setupExpanded = !setupExpanded },
-                            size = 46.dp,
-                            iconSize = 19.dp,
+                            size = 44.dp,
+                            iconSize = 18.dp,
                             active = setupExpanded || savedApiKey.isBlank(),
-                            accentColor = if (savedApiKey.isBlank()) GeminiAmber else GeminiCyan,
+                            accentColor = if (savedApiKey.isBlank()) VoiceAccentAmber else VoiceAccentBlue,
+                            backdrop = backdrop,
                             testTag = "live_settings_button"
                         )
                         if (savedApiKey.isBlank()) {
@@ -285,9 +315,9 @@ fun GeminiLiveScreen(
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
                                     .padding(3.dp)
-                                    .size(9.dp)
+                                    .size(8.dp)
                                     .clip(CircleShape)
-                                    .background(GeminiAmber)
+                                    .background(VoiceAccentAmber)
                             )
                         }
                     }
@@ -296,13 +326,13 @@ fun GeminiLiveScreen(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // 2. Collapsible Optical Glass API Key & Model Selector Panel
+            // 2. Collapsible Liquid Glass Settings Panel (Voice Picker + API Key + Model + Floating HUD)
             AnimatedVisibility(
                 visible = setupExpanded,
                 enter = expandVertically() + fadeIn(),
                 exit = shrinkVertically() + fadeOut()
             ) {
-                LiveSetupGlassPanel(
+                VoiceSetupGlassPanel(
                     apiKeyDraft = apiKeyDraft,
                     onApiKeyChange = { apiKeyDraft = it },
                     showApiKey = showApiKey,
@@ -318,32 +348,54 @@ fun GeminiLiveScreen(
                     onRefreshModels = { onRefreshModels(apiKeyDraft.ifBlank { null }) },
                     availableModels = liveState.availableModels,
                     selectedModelId = liveState.selectedModelId,
+                    selectedVoiceName = liveState.selectedVoiceName,
+                    voiceChangedPendingReconnect = liveState.voiceChangedPendingReconnect,
+                    onSelectVoice = onSelectVoice,
+                    onReconnect = onReconnect,
                     fetchingModels = liveState.fetchingModels,
                     modelsError = liveState.modelsError,
                     enabledToolsCount = liveState.enabledToolsCount,
                     onSelectModel = { modelId ->
                         onSelectModel(modelId)
-                        if (apiKeyDraft.isNotBlank()) {
-                            setupExpanded = false
-                        }
                     },
                     floatDockEnabled = floatDockEnabled,
                     overlayGranted = overlayGranted,
                     onToggleFloatDock = onToggleFloatDock,
                     onRequestOverlayPermission = onRequestOverlayPermission,
-                    onCollapse = { setupExpanded = false }
+                    onCollapse = { setupExpanded = false },
+                    backdrop = backdrop
                 )
             }
 
-            // 3. Inline Error Banner
+            // 3. Inline Voice Changed Reconnect Banner (visible even if panel collapsed)
+            AnimatedVisibility(
+                visible = !setupExpanded && liveState.voiceChangedPendingReconnect && isSessionActive,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
+            ) {
+                Box(modifier = Modifier.padding(top = 6.dp)) {
+                    LiquidGlassPillButton(
+                        text = "VOICE: ${liveState.selectedVoiceName.uppercase()} • RECONNECT TO APPLY",
+                        leadingIcon = Icons.Default.Refresh,
+                        onClick = onReconnect,
+                        accentColor = VoiceAccentBlue,
+                        highlighted = true,
+                        backdrop = backdrop,
+                        testTag = "voice_reconnect_banner_button"
+                    )
+                }
+            }
+
+            // 4. Inline Error Banner
             AnimatedVisibility(
                 visible = !liveState.errorMessage.isNullOrBlank(),
                 enter = expandVertically() + fadeIn(),
                 exit = shrinkVertically() + fadeOut()
             ) {
-                OpticalGlassCard(
-                    accentColor = GeminiCrimson,
+                LiquidGlassCard(
+                    accentColor = VoiceAccentRed,
                     cornerRadius = 14.dp,
+                    backdrop = backdrop,
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = 6.dp)
@@ -358,35 +410,36 @@ fun GeminiLiveScreen(
                         Icon(
                             imageVector = Icons.Default.ErrorOutline,
                             contentDescription = null,
-                            tint = GeminiCrimson,
+                            tint = VoiceAccentRed,
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = liveState.errorMessage.orEmpty(),
                             style = MaterialTheme.typography.bodySmall,
-                            color = Color.White.copy(alpha = 0.92f),
+                            color = VoiceSilverText,
                             modifier = Modifier.weight(1f)
                         )
                     }
                 }
             }
 
-            // 4. Center Stage: Reactive Fluid Orb + Live Transcript Stream
+            // 5. Center Stage: Minimal Audio-Reactive Visualizer + Live Transcript Stream
             val hasTranscript = liveState.transcript.isNotEmpty()
-            val orbSize = when {
-                setupExpanded -> 112.dp
-                hasTranscript -> 136.dp
-                else -> 212.dp
+            val visualizerSize = when {
+                setupExpanded -> 92.dp
+                hasTranscript -> 124.dp
+                else -> 186.dp
             }
 
-            GeminiLiveFluidOrb(
+            VoiceControlVisualizer(
                 status = liveState.status,
                 inputLevel = liveState.inputAudioLevel,
                 outputLevel = liveState.outputAudioLevel,
                 activeToolName = liveState.activeToolName,
-                size = orbSize,
-                modifier = Modifier.padding(vertical = if (hasTranscript) 4.dp else 14.dp)
+                size = visualizerSize,
+                backdrop = backdrop,
+                modifier = Modifier.padding(vertical = if (hasTranscript) 4.dp else 12.dp)
             )
 
             if (!hasTranscript) {
@@ -399,14 +452,14 @@ fun GeminiLiveScreen(
                 ) {
                     Text(
                         text = when {
-                            savedApiKey.isBlank() -> "Add your free Gemini API key to test live phone control"
-                            isSessionActive && liveState.micMuted -> "Connected • Unmute mic or type a command below"
-                            isSessionActive -> "Speak naturally — Gemini can inspect & control your phone"
-                            else -> "Direct on-device Gemini Live + ${liveState.enabledToolsCount} MCP tools"
+                            savedApiKey.isBlank() -> "Add your Gemini API key in Settings to enable Voice Control"
+                            isSessionActive && liveState.micMuted -> "Connected • Unmute mic or send a silent command"
+                            isSessionActive -> "Speak naturally — Voice Control can inspect & operate your phone"
+                            else -> "Direct hands-free Voice Control • ${liveState.enabledToolsCount} Android tools"
                         },
                         style = MaterialTheme.typography.bodyMedium,
-                        color = Color.White.copy(alpha = 0.72f),
-                        modifier = Modifier.padding(horizontal = 12.dp)
+                        color = VoiceMutedText,
+                        modifier = Modifier.padding(horizontal = 16.dp)
                     )
                     Spacer(modifier = Modifier.height(14.dp))
                     if (isSessionActive) {
@@ -414,15 +467,17 @@ fun GeminiLiveScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.padding(horizontal = 4.dp)
                         ) {
-                            OpticalGlassPillButton(
+                            LiquidGlassPillButton(
                                 text = "Battery & Wi-Fi",
                                 onClick = { onSendText("Check my phone's battery level, network, and current screen.") },
-                                accentColor = GeminiCyan
+                                accentColor = VoiceAccentBlue,
+                                backdrop = backdrop
                             )
-                            OpticalGlassPillButton(
+                            LiquidGlassPillButton(
                                 text = "Read screen",
                                 onClick = { onSendText("Extract what is currently visible on my screen and summarize it briefly.") },
-                                accentColor = GeminiViolet
+                                accentColor = VoiceAccentTeal,
+                                backdrop = backdrop
                             )
                         }
                     }
@@ -438,41 +493,43 @@ fun GeminiLiveScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     items(items = liveState.transcript, key = { it.id }) { item ->
-                        TranscriptBubbleRow(item = item)
+                        TranscriptBubbleRow(item = item, backdrop = backdrop)
                     }
                 }
             }
 
-            // 5. Instant Barge-In / Interrupt Pill while Gemini is speaking
+            // 6. Instant Barge-In / Interrupt Pill while speaking
             AnimatedVisibility(
                 visible = liveState.status == LiveSessionStatus.SPEAKING,
                 enter = fadeIn() + expandVertically(),
                 exit = fadeOut() + shrinkVertically()
             ) {
                 Box(modifier = Modifier.padding(bottom = 8.dp)) {
-                    OpticalGlassPillButton(
-                        text = "INTERRUPT SPEAKING",
+                    LiquidGlassPillButton(
+                        text = "INTERRUPT",
                         leadingIcon = Icons.Default.StopCircle,
                         onClick = onInterrupt,
-                        accentColor = GeminiAmber,
+                        accentColor = VoiceAccentAmber,
                         highlighted = true,
+                        backdrop = backdrop,
                         testTag = "live_interrupt_button"
                     )
                 }
             }
 
-            // 6. Silent Text Prompt Bar (always toggleable; works even without mic permission)
+            // 7. Silent Text Prompt Bar
             AnimatedVisibility(
                 visible = textBarVisible || (liveState.isConnected && !liveState.micPermissionGranted),
                 enter = expandVertically() + fadeIn(),
                 exit = shrinkVertically() + fadeOut()
             ) {
-                OpticalGlassCard(
+                LiquidGlassCard(
                     cornerRadius = 999.dp,
-                    accentColor = GeminiCyan,
+                    accentColor = VoiceAccentBlue,
+                    backdrop = backdrop,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(bottom = 12.dp)
+                        .padding(bottom = 10.dp)
                 ) {
                     Row(
                         modifier = Modifier
@@ -484,8 +541,8 @@ fun GeminiLiveScreen(
                             value = textPrompt,
                             onValueChange = { textPrompt = it },
                             singleLine = true,
-                            textStyle = MaterialTheme.typography.bodyMedium.copy(color = Color.White),
-                            cursorBrush = SolidColor(GeminiCyan),
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(color = VoiceSilverText),
+                            cursorBrush = SolidColor(VoiceAccentBlue),
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                             keyboardActions = KeyboardActions(
                                 onSend = {
@@ -498,9 +555,9 @@ fun GeminiLiveScreen(
                             decorationBox = { inner ->
                                 if (textPrompt.isEmpty()) {
                                     Text(
-                                        text = if (liveState.isConnected) "Type a silent command…" else "Connect Live to send text…",
+                                        text = if (liveState.isConnected) "Type a silent command…" else "Start Voice Control to send text…",
                                         style = MaterialTheme.typography.bodyMedium,
-                                        color = Color.White.copy(alpha = 0.44f)
+                                        color = VoiceMutedText
                                     )
                                 }
                                 inner()
@@ -510,7 +567,7 @@ fun GeminiLiveScreen(
                                 .testTag("live_text_input")
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        OpticalGlassLensButton(
+                        LiquidGlassIconButton(
                             icon = Icons.AutoMirrored.Filled.Send,
                             contentDescription = "Send silent command",
                             onClick = {
@@ -519,18 +576,19 @@ fun GeminiLiveScreen(
                                     textPrompt = ""
                                 }
                             },
-                            size = 42.dp,
-                            iconSize = 18.dp,
+                            size = 40.dp,
+                            iconSize = 17.dp,
                             active = textPrompt.isNotBlank() && liveState.isConnected,
                             enabled = textPrompt.isNotBlank() && liveState.isConnected,
-                            accentColor = GeminiCyan,
+                            accentColor = VoiceAccentBlue,
+                            backdrop = backdrop,
                             testTag = "live_send_text_button"
                         )
                     }
                 }
             }
 
-            // 7. Bottom Optical Glass Control Dock (All Live Controls with Real Glass Refraction)
+            // 8. Bottom Liquid Glass Control Dock
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -538,81 +596,78 @@ fun GeminiLiveScreen(
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Mic Mute / Unmute
-                OpticalGlassLensButton(
+                LiquidGlassIconButton(
                     icon = if (liveState.micMuted) Icons.Default.MicOff else Icons.Default.Mic,
                     contentDescription = if (liveState.micMuted) "Unmute Microphone" else "Mute Microphone",
                     label = if (liveState.micMuted) "MUTED" else "MIC",
                     onClick = onToggleMicMute,
-                    size = 54.dp,
-                    iconSize = 22.dp,
+                    size = 52.dp,
+                    iconSize = 20.dp,
                     active = liveState.isConnected && !liveState.micMuted && !liveState.isPaused,
-                    accentColor = if (liveState.micMuted) GeminiAmber else GeminiCyan,
-                    tintColor = if (liveState.micMuted) GeminiAmber else Color.White,
+                    accentColor = if (liveState.micMuted) VoiceAccentAmber else VoiceAccentBlue,
+                    tintColor = if (liveState.micMuted) VoiceAccentAmber else VoiceSilverText,
+                    backdrop = backdrop,
                     testTag = "live_mic_button"
                 )
 
-                // Pause / Resume Live Stream
-                OpticalGlassLensButton(
+                LiquidGlassIconButton(
                     icon = if (liveState.isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
-                    contentDescription = if (liveState.isPaused) "Resume Live Session" else "Pause Live Session",
+                    contentDescription = if (liveState.isPaused) "Resume Voice Control" else "Pause Voice Control",
                     label = if (liveState.isPaused) "RESUME" else "PAUSE",
                     onClick = onTogglePause,
-                    size = 54.dp,
-                    iconSize = 22.dp,
+                    size = 52.dp,
+                    iconSize = 20.dp,
                     active = liveState.isPaused,
                     enabled = liveState.isConnected,
-                    accentColor = GeminiAmber,
-                    tintColor = if (liveState.isPaused) GeminiAmber else Color.White,
+                    accentColor = VoiceAccentAmber,
+                    tintColor = if (liveState.isPaused) VoiceAccentAmber else VoiceSilverText,
+                    backdrop = backdrop,
                     testTag = "live_pause_button"
                 )
 
-                // Hero Connect / End Live Optical Glass Orb
-                OpticalGlassLensButton(
-                    icon = when {
-                        isSessionActive -> Icons.Default.Close
-                        else -> Icons.Default.GraphicEq
-                    },
-                    contentDescription = if (isSessionActive) "End Gemini Live Session" else "Start Gemini Live Session",
+                LiquidGlassIconButton(
+                    icon = if (isSessionActive) Icons.Default.Close else Icons.Default.GraphicEq,
+                    contentDescription = if (isSessionActive) "End Voice Control Session" else "Start Voice Control Session",
                     label = when (liveState.status) {
                         LiveSessionStatus.CONNECTING -> "CANCEL"
-                        else -> if (isSessionActive) "END" else "GO LIVE"
+                        else -> if (isSessionActive) "END" else "START"
                     },
                     onClick = {
                         if (isSessionActive) onDisconnect() else onConnectVoice()
                     },
-                    size = 68.dp,
-                    iconSize = 28.dp,
+                    size = 64.dp,
+                    iconSize = 26.dp,
                     active = true,
-                    accentColor = if (isSessionActive) GeminiCrimson else GeminiCyan,
-                    tintColor = if (isSessionActive) GeminiCrimson else Color.White,
+                    accentColor = if (isSessionActive) VoiceAccentRed else VoiceAccentBlue,
+                    tintColor = if (isSessionActive) VoiceAccentRed else VoiceSilverText,
+                    backdrop = backdrop,
                     testTag = "live_connect_button"
                 )
 
-                // Silent Keyboard Prompt Toggle
-                OpticalGlassLensButton(
+                LiquidGlassIconButton(
                     icon = Icons.Default.Keyboard,
                     contentDescription = "Toggle Silent Text Input",
                     label = "TEXT",
                     onClick = { textBarVisible = !textBarVisible },
-                    size = 54.dp,
-                    iconSize = 21.dp,
+                    size = 52.dp,
+                    iconSize = 20.dp,
                     active = textBarVisible,
-                    accentColor = GeminiViolet,
+                    accentColor = VoiceAccentBlue,
+                    backdrop = backdrop,
                     testTag = "live_keyboard_button"
                 )
 
-                // Speaker Mute / Unmute
-                OpticalGlassLensButton(
+                LiquidGlassIconButton(
                     icon = if (liveState.speakerMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
                     contentDescription = if (liveState.speakerMuted) "Unmute Speaker" else "Mute Speaker",
                     label = if (liveState.speakerMuted) "SILENT" else "AUDIO",
                     onClick = onToggleSpeakerMute,
-                    size = 54.dp,
-                    iconSize = 21.dp,
+                    size = 52.dp,
+                    iconSize = 20.dp,
                     active = liveState.speakerMuted,
-                    accentColor = GeminiAmber,
-                    tintColor = if (liveState.speakerMuted) GeminiAmber else Color.White,
+                    accentColor = VoiceAccentAmber,
+                    tintColor = if (liveState.speakerMuted) VoiceAccentAmber else VoiceSilverText,
+                    backdrop = backdrop,
                     testTag = "live_speaker_button"
                 )
             }
@@ -621,10 +676,10 @@ fun GeminiLiveScreen(
 }
 
 @Composable
-private fun LiveStatusSubtitle(
+private fun VoiceStatusSubtitle(
     status: LiveSessionStatus,
     startedAtMs: Long,
-    selectedModelId: String,
+    selectedVoiceName: String,
     enabledToolsCount: Int,
     accentColor: Color
 ) {
@@ -643,12 +698,11 @@ private fun LiveStatusSubtitle(
     val clock = remember(elapsedSec) {
         if (elapsedSec <= 0L) "" else String.format("%02d:%02d", elapsedSec / 60, elapsedSec % 60)
     }
-    val modelShort = selectedModelId.removePrefix("models/").ifBlank { "No model selected" }
     val line = buildString {
         append(status.label)
+        append(" • ").append(selectedVoiceName)
         if (clock.isNotEmpty()) append(" • ").append(clock)
-        else append(" • ").append(modelShort)
-        if (enabledToolsCount > 0 && clock.isNotEmpty()) append(" • $enabledToolsCount tools")
+        else if (enabledToolsCount > 0) append(" • $enabledToolsCount tools")
     }
 
     Text(
@@ -659,14 +713,15 @@ private fun LiveStatusSubtitle(
             letterSpacing = 0.5.sp,
             fontFeatureSettings = "tnum"
         ),
-        color = accentColor.copy(alpha = 0.90f),
+        color = accentColor.copy(alpha = 0.88f),
         maxLines = 1,
         overflow = TextOverflow.Ellipsis
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun LiveSetupGlassPanel(
+private fun VoiceSetupGlassPanel(
     apiKeyDraft: String,
     onApiKeyChange: (String) -> Unit,
     showApiKey: Boolean,
@@ -676,6 +731,10 @@ private fun LiveSetupGlassPanel(
     onRefreshModels: () -> Unit,
     availableModels: List<GeminiLiveModelInfo>,
     selectedModelId: String,
+    selectedVoiceName: String,
+    voiceChangedPendingReconnect: Boolean,
+    onSelectVoice: (String) -> Unit,
+    onReconnect: () -> Unit,
     fetchingModels: Boolean,
     modelsError: String?,
     enabledToolsCount: Int,
@@ -684,232 +743,363 @@ private fun LiveSetupGlassPanel(
     overlayGranted: Boolean,
     onToggleFloatDock: (Boolean) -> Unit,
     onRequestOverlayPermission: () -> Unit,
-    onCollapse: () -> Unit
+    onCollapse: () -> Unit,
+    backdrop: LiquidGlassBackdropState
 ) {
-    OpticalGlassCard(
-        accentColor = GeminiCyan,
-        cornerRadius = 20.dp,
+    var showAllVoices by rememberSaveable { mutableStateOf(false) }
+    val scrollState = rememberScrollState()
+
+    LiquidGlassCard(
+        cornerRadius = 22.dp,
+        backdrop = backdrop,
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(max = 460.dp)
             .testTag("live_setup_panel")
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(scrollState)
                 .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Default.Key,
-                        contentDescription = null,
-                        tint = GeminiCyan,
-                        modifier = Modifier.size(15.dp)
-                    )
-                    Spacer(modifier = Modifier.width(7.dp))
+            // Section A: Voice Picker (Core 8 + Expandable All 30 HD Voices)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Default.RecordVoiceOver,
+                            contentDescription = null,
+                            tint = VoiceAccentBlue,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(7.dp))
+                        Text(
+                            text = "VOICE",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontFamily = JetBrainsMonoFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.5.sp,
+                                letterSpacing = 0.8.sp
+                            ),
+                            color = VoiceSilverText
+                        )
+                    }
                     Text(
-                        text = "GEMINI LIVE API KEY & MODEL",
-                        style = MaterialTheme.typography.labelMedium.copy(
+                        text = selectedVoiceName.uppercase(),
+                        style = MaterialTheme.typography.labelSmall.copy(
                             fontFamily = JetBrainsMonoFamily,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 10.5.sp,
-                            letterSpacing = 0.7.sp
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold
                         ),
-                        color = Color.White
+                        color = VoiceAccentTeal
                     )
                 }
-                Text(
-                    text = "$enabledToolsCount MCP TOOLS",
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontFamily = JetBrainsMonoFamily,
-                        fontSize = 9.5.sp
-                    ),
-                    color = GeminiEmerald
-                )
-            }
 
-            OutlinedTextField(
-                value = apiKeyDraft,
-                onValueChange = onApiKeyChange,
-                singleLine = true,
-                label = { Text("Gemini API Key (AI Studio)", color = Color.White.copy(alpha = 0.64f)) },
-                placeholder = { Text("AIza…", color = Color.White.copy(alpha = 0.32f)) },
-                visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
-                trailingIcon = {
-                    Row {
-                        IconButton(onClick = onPasteApiKey) {
-                            Icon(
-                                imageVector = Icons.Default.ContentPaste,
-                                contentDescription = "Paste API Key",
-                                tint = Color.White.copy(alpha = 0.78f),
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                        IconButton(onClick = onToggleShowApiKey) {
-                            Icon(
-                                imageVector = if (showApiKey) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                contentDescription = if (showApiKey) "Hide API Key" else "Show API Key",
-                                tint = Color.White.copy(alpha = 0.78f),
-                                modifier = Modifier.size(18.dp)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    GeminiVoiceCatalog.coreVoices.forEach { voice ->
+                        VoiceChoiceChip(
+                            option = voice,
+                            selected = selectedVoiceName.equals(voice.name, ignoreCase = true),
+                            onClick = { onSelectVoice(voice.name) }
+                        )
+                    }
+                }
+
+                // Expandable "All 30 HD Voices" toggle
+                val expandInteraction = remember { MutableInteractionSource() }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color.White.copy(alpha = 0.04f))
+                        .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(10.dp))
+                        .clickable(
+                            interactionSource = expandInteraction,
+                            indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.3f)),
+                            onClick = { showAllVoices = !showAllVoices }
+                        )
+                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                        .testTag("voice_expand_all_button"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = if (showAllVoices) "Hide Extended HD Voices" else "All 30 HD Voices (+22 more)",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 10.sp
+                        ),
+                        color = VoiceMutedText
+                    )
+                    Icon(
+                        imageVector = if (showAllVoices) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = if (showAllVoices) "Collapse voice list" else "Expand all 30 HD voices",
+                        tint = VoiceMutedText,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+
+                AnimatedVisibility(visible = showAllVoices) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        GeminiVoiceCatalog.extendedVoices.forEach { voice ->
+                            VoiceChoiceChip(
+                                option = voice,
+                                selected = selectedVoiceName.equals(voice.name, ignoreCase = true),
+                                onClick = { onSelectVoice(voice.name) }
                             )
                         }
                     }
-                },
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedTextColor = Color.White,
-                    unfocusedTextColor = Color.White,
-                    focusedBorderColor = GeminiCyan,
-                    unfocusedBorderColor = Color.White.copy(alpha = 0.24f),
-                    cursorColor = GeminiCyan
-                ),
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("live_api_key_input")
-            )
+                }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                OpticalGlassPillButton(
-                    text = if (fetchingModels) "LOADING…" else "SAVE & FETCH MODELS",
-                    leadingIcon = Icons.Default.AutoAwesome,
-                    onClick = onSaveAndFetch,
-                    accentColor = GeminiCyan,
-                    highlighted = true,
-                    enabled = apiKeyDraft.isNotBlank() && !fetchingModels,
-                    testTag = "live_fetch_models_button",
-                    modifier = Modifier.weight(1f)
-                )
-                OpticalGlassLensButton(
-                    icon = Icons.Default.Refresh,
-                    contentDescription = "Refresh Live Models",
-                    onClick = onRefreshModels,
-                    size = 44.dp,
-                    iconSize = 18.dp,
-                    enabled = apiKeyDraft.isNotBlank() && !fetchingModels,
-                    testTag = "live_refresh_models_button"
-                )
-            }
-
-            if (fetchingModels) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    CircularProgressIndicator(
-                        color = GeminiCyan,
-                        strokeWidth = 2.dp,
-                        modifier = Modifier.size(14.dp)
-                    )
-                    Text(
-                        text = "Querying Live-capable models (bidiGenerateContent)…",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color.White.copy(alpha = 0.72f)
+                if (voiceChangedPendingReconnect) {
+                    LiquidGlassPillButton(
+                        text = "RECONNECT TO APPLY ${selectedVoiceName.uppercase()}",
+                        leadingIcon = Icons.Default.Refresh,
+                        onClick = onReconnect,
+                        accentColor = VoiceAccentBlue,
+                        highlighted = true,
+                        backdrop = backdrop,
+                        testTag = "voice_apply_reconnect_button",
+                        modifier = Modifier.fillMaxWidth()
                     )
                 }
             }
 
-            if (!modelsError.isNullOrBlank()) {
-                Text(
-                    text = modelsError,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = GeminiCrimson
-                )
-            }
-
-            if (availableModels.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            // Section B: API Key & Technical Model Selector
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Default.Key,
+                            contentDescription = null,
+                            tint = VoiceAccentBlue,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(7.dp))
+                        Text(
+                            text = "API KEY & MODEL",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontFamily = JetBrainsMonoFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.5.sp,
+                                letterSpacing = 0.8.sp
+                            ),
+                            color = VoiceSilverText
+                        )
+                    }
                     Text(
-                        text = "LIVE MODELS (${availableModels.size})",
+                        text = "$enabledToolsCount MCP TOOLS",
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontFamily = JetBrainsMonoFamily,
-                            fontSize = 9.5.sp,
-                            letterSpacing = 0.6.sp
+                            fontSize = 9.5.sp
                         ),
-                        color = Color.White.copy(alpha = 0.56f)
+                        color = VoiceAccentMint
                     )
-                    availableModels.take(5).forEach { model ->
-                        val selected = model.id == selectedModelId
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(
-                                    if (selected) GeminiCyan.copy(alpha = 0.16f)
-                                    else Color.White.copy(alpha = 0.05f)
+                }
+
+                OutlinedTextField(
+                    value = apiKeyDraft,
+                    onValueChange = onApiKeyChange,
+                    singleLine = true,
+                    label = { Text("Gemini API Key (AI Studio)", color = VoiceMutedText) },
+                    placeholder = { Text("AIza…", color = Color.White.copy(alpha = 0.30f)) },
+                    visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        Row {
+                            IconButton(onClick = onPasteApiKey) {
+                                Icon(
+                                    imageVector = Icons.Default.ContentPaste,
+                                    contentDescription = "Paste API Key",
+                                    tint = VoiceSilverText.copy(alpha = 0.78f),
+                                    modifier = Modifier.size(18.dp)
                                 )
-                                .border(
-                                    1.dp,
-                                    if (selected) GeminiCyan.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.14f),
-                                    RoundedCornerShape(12.dp)
+                            }
+                            IconButton(onClick = onToggleShowApiKey) {
+                                Icon(
+                                    imageVector = if (showApiKey) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (showApiKey) "Hide API Key" else "Show API Key",
+                                    tint = VoiceSilverText.copy(alpha = 0.78f),
+                                    modifier = Modifier.size(18.dp)
                                 )
-                                .clickable { onSelectModel(model.id) }
-                                .padding(horizontal = 12.dp, vertical = 9.dp)
-                                .testTag("live_model_${model.id}"),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
+                            }
+                        }
+                    },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = VoiceSilverText,
+                        unfocusedTextColor = VoiceSilverText,
+                        focusedBorderColor = VoiceAccentBlue,
+                        unfocusedBorderColor = Color.White.copy(alpha = 0.20f),
+                        cursorColor = VoiceAccentBlue
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("live_api_key_input")
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    LiquidGlassPillButton(
+                        text = if (fetchingModels) "LOADING…" else "SAVE & FETCH MODELS",
+                        leadingIcon = Icons.Default.AutoAwesome,
+                        onClick = onSaveAndFetch,
+                        accentColor = VoiceAccentBlue,
+                        highlighted = true,
+                        enabled = apiKeyDraft.isNotBlank() && !fetchingModels,
+                        backdrop = backdrop,
+                        testTag = "live_fetch_models_button",
+                        modifier = Modifier.weight(1f)
+                    )
+                    LiquidGlassIconButton(
+                        icon = Icons.Default.Refresh,
+                        contentDescription = "Refresh Voice Control Models",
+                        onClick = onRefreshModels,
+                        size = 42.dp,
+                        iconSize = 18.dp,
+                        enabled = apiKeyDraft.isNotBlank() && !fetchingModels,
+                        backdrop = backdrop,
+                        testTag = "live_refresh_models_button"
+                    )
+                }
+
+                if (fetchingModels) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            color = VoiceAccentBlue,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "Querying voice-capable models (bidiGenerateContent)…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VoiceMutedText
+                        )
+                    }
+                }
+
+                if (!modelsError.isNullOrBlank()) {
+                    Text(
+                        text = modelsError,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VoiceAccentRed
+                    )
+                }
+
+                if (availableModels.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "AVAILABLE MODELS (${availableModels.size})",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 9.5.sp,
+                                letterSpacing = 0.6.sp
+                            ),
+                            color = VoiceMutedText
+                        )
+                        availableModels.take(5).forEach { model ->
+                            val selected = model.id == selectedModelId
+                            val rowInteraction = remember { MutableInteractionSource() }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(
+                                        if (selected) VoiceAccentBlue.copy(alpha = 0.14f)
+                                        else Color.White.copy(alpha = 0.04f)
+                                    )
+                                    .border(
+                                        1.dp,
+                                        if (selected) VoiceAccentBlue.copy(alpha = 0.54f) else Color.White.copy(alpha = 0.12f),
+                                        RoundedCornerShape(12.dp)
+                                    )
+                                    .clickable(
+                                        interactionSource = rowInteraction,
+                                        indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.3f)),
+                                        onClick = { onSelectModel(model.id) }
+                                    )
+                                    .padding(horizontal = 12.dp, vertical = 9.dp)
+                                    .testTag("live_model_${model.id}"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            text = model.displayName,
+                                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = VoiceSilverText,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (model.isRecommended) {
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = "RECOMMENDED",
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontFamily = JetBrainsMonoFamily,
+                                                    fontSize = 8.5.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                ),
+                                                color = VoiceAccentMint
+                                            )
+                                        }
+                                    }
                                     Text(
-                                        text = model.displayName,
-                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
-                                        color = Color.White,
+                                        text = model.id,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = JetBrainsMonoFamily,
+                                            fontSize = 10.sp
+                                        ),
+                                        color = VoiceMutedText,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                    if (model.isRecommended) {
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text(
-                                            text = "RECOMMENDED",
-                                            style = MaterialTheme.typography.labelSmall.copy(
-                                                fontFamily = JetBrainsMonoFamily,
-                                                fontSize = 8.5.sp,
-                                                fontWeight = FontWeight.Bold
-                                            ),
-                                            color = GeminiEmerald
-                                        )
-                                    }
                                 }
-                                Text(
-                                    text = model.id,
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontFamily = JetBrainsMonoFamily,
-                                        fontSize = 10.sp
-                                    ),
-                                    color = Color.White.copy(alpha = 0.54f),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            if (selected) {
-                                Icon(
-                                    imageVector = Icons.Default.CheckCircle,
-                                    contentDescription = "Selected Model",
-                                    tint = GeminiCyan,
-                                    modifier = Modifier.size(16.dp)
-                                )
+                                if (selected) {
+                                    Icon(
+                                        imageVector = Icons.Default.CheckCircle,
+                                        contentDescription = "Selected Model",
+                                        tint = VoiceAccentBlue,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
 
-            // Float Controls Over Apps toggle row
+            // Section C: Floating HUD Toggle
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
-                    .background(Color.White.copy(alpha = 0.05f))
-                    .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(12.dp))
+                    .background(Color.White.copy(alpha = 0.04f))
+                    .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(12.dp))
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -918,16 +1108,16 @@ private fun LiveSetupGlassPanel(
                     Text(
                         text = "Float Controls Over Apps",
                         style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = Color.White
+                        color = VoiceSilverText
                     )
                     Text(
                         text = if (overlayGranted) {
-                            "Show draggable glass Live dock outside DroidMCP (auto-hides on sensitive apps)"
+                            "Draggable frosted HUD outside DroidMCP (invisible to agent, auto-hides on sensitive apps)"
                         } else {
                             "Requires Overlay permission — tap to grant"
                         },
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                        color = if (overlayGranted) Color.White.copy(alpha = 0.56f) else GeminiAmber,
+                        color = if (overlayGranted) VoiceMutedText else VoiceAccentAmber,
                         modifier = if (!overlayGranted) Modifier.clickable(onClick = onRequestOverlayPermission) else Modifier
                     )
                 }
@@ -942,9 +1132,9 @@ private fun LiveSetupGlassPanel(
                     },
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = Color.White,
-                        checkedTrackColor = GeminiCyan.copy(alpha = 0.72f),
+                        checkedTrackColor = VoiceAccentBlue.copy(alpha = 0.72f),
                         uncheckedThumbColor = Color.White.copy(alpha = 0.72f),
-                        uncheckedTrackColor = Color.White.copy(alpha = 0.16f)
+                        uncheckedTrackColor = Color.White.copy(alpha = 0.14f)
                     ),
                     modifier = Modifier.testTag("live_float_dock_switch")
                 )
@@ -958,7 +1148,7 @@ private fun LiveSetupGlassPanel(
                 Text(
                     text = "Encrypted on-device via Tink • Honors ACLs, Privacy Shield & HITL",
                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                    color = Color.White.copy(alpha = 0.48f),
+                    color = Color.White.copy(alpha = 0.45f),
                     modifier = Modifier.weight(1f)
                 )
                 if (apiKeyDraft.isNotBlank()) {
@@ -968,7 +1158,7 @@ private fun LiveSetupGlassPanel(
                             fontFamily = JetBrainsMonoFamily,
                             fontWeight = FontWeight.Bold
                         ),
-                        color = GeminiCyan,
+                        color = VoiceAccentBlue,
                         modifier = Modifier
                             .clickable(onClick = onCollapse)
                             .padding(horizontal = 8.dp, vertical = 4.dp)
@@ -980,23 +1170,76 @@ private fun LiveSetupGlassPanel(
 }
 
 @Composable
-private fun TranscriptBubbleRow(item: LiveTranscriptItem) {
+private fun VoiceChoiceChip(
+    option: VoiceOption,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val shape = remember { RoundedCornerShape(12.dp) }
+    Row(
+        modifier = Modifier
+            .clip(shape)
+            .background(
+                if (selected) VoiceAccentBlue.copy(alpha = 0.18f)
+                else Color.White.copy(alpha = 0.045f)
+            )
+            .border(
+                width = 1.dp,
+                color = if (selected) VoiceAccentBlue.copy(alpha = 0.62f) else Color.White.copy(alpha = 0.12f),
+                shape = shape
+            )
+            .clickable(
+                interactionSource = interaction,
+                indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.35f)),
+                onClick = onClick
+            )
+            .padding(horizontal = 10.dp, vertical = 7.dp)
+            .testTag("voice_chip_${option.name.lowercase()}"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Text(
+            text = option.name,
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                fontSize = 11.5.sp
+            ),
+            color = if (selected) VoiceSilverText else VoiceSilverText.copy(alpha = 0.86f)
+        )
+        Text(
+            text = option.toneTag,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 9.sp
+            ),
+            color = if (selected) VoiceAccentTeal else Color.White.copy(alpha = 0.48f)
+        )
+    }
+}
+
+@Composable
+private fun TranscriptBubbleRow(
+    item: LiveTranscriptItem,
+    backdrop: LiquidGlassBackdropState
+) {
     when (item.role) {
         TranscriptRole.USER -> {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End
             ) {
-                OpticalGlassCard(
+                LiquidGlassCard(
                     cornerRadius = 16.dp,
-                    accentColor = GeminiBlue,
+                    accentColor = VoiceAccentBlue,
+                    backdrop = backdrop,
                     modifier = Modifier.widthIn(max = 310.dp)
                 ) {
                     Text(
                         text = item.text,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = Color.White.copy(alpha = 0.94f),
-                        modifier = Modifier.padding(horizontal = 13.dp, vertical = 9.dp)
+                        color = VoiceSilverText,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                     )
                 }
             }
@@ -1007,16 +1250,17 @@ private fun TranscriptBubbleRow(item: LiveTranscriptItem) {
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.Start
             ) {
-                OpticalGlassCard(
+                LiquidGlassCard(
                     cornerRadius = 16.dp,
-                    accentColor = GeminiCyan,
+                    accentColor = null,
+                    backdrop = backdrop,
                     modifier = Modifier.widthIn(max = 320.dp)
                 ) {
                     Text(
                         text = item.text,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = Color.White.copy(alpha = 0.92f),
-                        modifier = Modifier.padding(horizontal = 13.dp, vertical = 9.dp)
+                        color = VoiceSilverText.copy(alpha = 0.94f),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                     )
                 }
             }
@@ -1024,77 +1268,76 @@ private fun TranscriptBubbleRow(item: LiveTranscriptItem) {
 
         TranscriptRole.TOOL -> {
             val phaseColor = when (item.toolPhase) {
-                ToolCallPhase.RUNNING -> GeminiCyan
-                ToolCallPhase.SUCCEEDED -> GeminiEmerald
-                ToolCallPhase.FAILED -> GeminiCrimson
-                ToolCallPhase.CANCELLED -> GeminiAmber
-                null -> GeminiCyan
+                ToolCallPhase.RUNNING -> VoiceAccentBlue
+                ToolCallPhase.SUCCEEDED -> VoiceAccentMint
+                ToolCallPhase.FAILED -> VoiceAccentRed
+                ToolCallPhase.CANCELLED -> VoiceAccentAmber
+                null -> VoiceMutedText
             }
-            OpticalGlassCard(
-                cornerRadius = 14.dp,
-                accentColor = phaseColor,
-                modifier = Modifier.fillMaxWidth()
+            val phaseIcon = when (item.toolPhase) {
+                ToolCallPhase.SUCCEEDED -> Icons.Default.CheckCircle
+                ToolCallPhase.FAILED -> Icons.Default.ErrorOutline
+                ToolCallPhase.CANCELLED -> Icons.Default.Cancel
+                ToolCallPhase.RUNNING, null -> Icons.Default.Build
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color.White.copy(alpha = 0.04f))
+                    .border(1.dp, phaseColor.copy(alpha = 0.28f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 11.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (item.toolPhase == ToolCallPhase.RUNNING) {
-                        CircularProgressIndicator(
-                            color = phaseColor,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(14.dp)
+                if (item.toolPhase == ToolCallPhase.RUNNING) {
+                    CircularProgressIndicator(
+                        color = phaseColor,
+                        strokeWidth = 1.8.dp,
+                        modifier = Modifier.size(14.dp)
+                    )
+                } else {
+                    Icon(
+                        imageVector = phaseIcon,
+                        contentDescription = null,
+                        tint = phaseColor,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = item.toolName ?: "tool",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontFamily = JetBrainsMonoFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 11.sp
+                            ),
+                            color = phaseColor
                         )
-                    } else {
-                        Icon(
-                            imageVector = when (item.toolPhase) {
-                                ToolCallPhase.SUCCEEDED -> Icons.Default.CheckCircle
-                                ToolCallPhase.FAILED -> Icons.Default.ErrorOutline
-                                ToolCallPhase.CANCELLED -> Icons.Default.Cancel
-                                else -> Icons.Default.Build
-                            },
-                            contentDescription = null,
-                            tint = phaseColor,
-                            modifier = Modifier.size(15.dp)
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
+                        if (item.toolDurationMs != null) {
                             Text(
-                                text = item.toolName ?: "tool",
-                                style = MaterialTheme.typography.labelMedium.copy(
+                                text = "${item.toolDurationMs}ms",
+                                style = MaterialTheme.typography.labelSmall.copy(
                                     fontFamily = JetBrainsMonoFamily,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 11.sp
+                                    fontSize = 9.5.sp,
+                                    fontFeatureSettings = "tnum"
                                 ),
-                                color = phaseColor
-                            )
-                            item.toolDurationMs?.let { ms ->
-                                Text(
-                                    text = "${ms}ms",
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontFamily = JetBrainsMonoFamily,
-                                        fontSize = 10.sp
-                                    ),
-                                    color = Color.White.copy(alpha = 0.54f)
-                                )
-                            }
-                        }
-                        if (item.text.isNotBlank()) {
-                            Text(
-                                text = item.text,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color.White.copy(alpha = 0.78f),
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
+                                color = VoiceMutedText
                             )
                         }
+                    }
+                    if (item.text.isNotBlank()) {
+                        Text(
+                            text = item.text,
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                            color = VoiceSilverText.copy(alpha = 0.72f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }
@@ -1102,7 +1345,9 @@ private fun TranscriptBubbleRow(item: LiveTranscriptItem) {
 
         TranscriptRole.SYSTEM -> {
             Box(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 2.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
@@ -1111,8 +1356,9 @@ private fun TranscriptBubbleRow(item: LiveTranscriptItem) {
                         fontFamily = JetBrainsMonoFamily,
                         fontSize = 10.sp
                     ),
-                    color = Color.White.copy(alpha = 0.56f),
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp)
+                    color = VoiceMutedText,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }

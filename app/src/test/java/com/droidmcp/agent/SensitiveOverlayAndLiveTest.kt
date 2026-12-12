@@ -526,5 +526,198 @@ class SensitiveOverlayAndLiveTest {
         val typingFlags = com.droidmcp.agent.service.GeminiLiveFloatingDockController.computeFloatingDockFlags(true)
         assertEquals(0, typingFlags and android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
         assertTrue((typingFlags and android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL) != 0)
+
+        // Agent gesture phase-through sets FLAG_NOT_TOUCHABLE; hardware blur sets FLAG_BLUR_BEHIND
+        val passthroughBlurFlags = com.droidmcp.agent.service.GeminiLiveFloatingDockController.computeFloatingDockFlags(
+            needsKeyboardFocus = false,
+            agentPassthrough = true,
+            crossWindowBlur = true
+        )
+        assertTrue((passthroughBlurFlags and android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0)
+        assertTrue((passthroughBlurFlags and android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND) != 0)
+    }
+
+    @Test
+    fun realtimeVideoFrameTextRoutingModelRankingAndVoiceCatalogWorkCorrectly() = runBlocking {
+        // 1. realtimeInput.video JPEG frame encoding
+        val sampleJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x00, 0x10)
+        val videoFrame = json.parseToJsonElement(
+            GeminiLiveProtocol.buildRealtimeVideoMessage(sampleJpeg)
+        ).jsonObject
+        val videoObj = videoFrame["realtimeInput"]!!.jsonObject["video"]!!.jsonObject
+        assertEquals("image/jpeg", videoObj["mimeType"]?.jsonPrimitive?.content)
+        assertArrayEquals(sampleJpeg, Base64.getDecoder().decode(videoObj["data"]!!.jsonPrimitive.content))
+
+        // 2. 3.1+ / 4.x models use realtimeInput.text; 2.x models use clientContent.turns
+        assertTrue(GeminiLiveProtocol.usesRealtimeInputText("gemini-3.1-flash-live-preview"))
+        assertTrue(GeminiLiveProtocol.usesRealtimeInputText("models/gemini-4.0-flash-live"))
+        assertFalse(GeminiLiveProtocol.usesRealtimeInputText("gemini-2.5-flash-native-audio-preview-12-2025"))
+        assertFalse(GeminiLiveProtocol.usesRealtimeInputText("gemini-2.0-flash-live-001"))
+
+        val v31Text = json.parseToJsonElement(
+            GeminiLiveProtocol.buildTextTurnMessage(text = "Open Wi-Fi", modelId = "gemini-3.1-flash-live-preview")
+        ).jsonObject
+        assertEquals("Open Wi-Fi", v31Text["realtimeInput"]!!.jsonObject["text"]?.jsonPrimitive?.content)
+
+        val v25Text = json.parseToJsonElement(
+            GeminiLiveProtocol.buildTextTurnMessage(text = "Open Wi-Fi", modelId = "gemini-2.5-flash-native-audio-preview-12-2025")
+        ).jsonObject
+        assertTrue(v25Text.containsKey("clientContent"))
+
+        // 3. Model ranking: 4.x > 3.1 > 2.5 > 2.0
+        val rankingPayload = """
+            {
+              "models": [
+                {
+                  "name": "models/gemini-2.0-flash-live-001",
+                  "displayName": "Gemini 2.0 Flash Live",
+                  "supportedGenerationMethods": ["bidiGenerateContent"]
+                },
+                {
+                  "name": "models/gemini-2.5-flash-native-audio-preview-12-2025",
+                  "displayName": "Gemini 2.5 Flash Native Audio",
+                  "supportedGenerationMethods": ["bidiGenerateContent"]
+                },
+                {
+                  "name": "models/gemini-3.1-flash-live-preview",
+                  "displayName": "Gemini 3.1 Flash Live",
+                  "supportedGenerationMethods": ["bidiGenerateContent"]
+                },
+                {
+                  "name": "models/gemini-4.0-flash-live",
+                  "displayName": "Gemini 4.0 Flash Live",
+                  "supportedGenerationMethods": ["bidiGenerateContent"]
+                }
+              ]
+            }
+        """.trimIndent()
+        val ranked = GeminiLiveProtocol.parseLiveModelsResponse(rankingPayload)
+        assertEquals(
+            listOf(
+                "gemini-4.0-flash-live",
+                "gemini-3.1-flash-live-preview",
+                "gemini-2.5-flash-native-audio-preview-12-2025",
+                "gemini-2.0-flash-live-001"
+            ),
+            ranked.map { it.id }
+        )
+        assertTrue(ranked.first().isRecommended)
+
+        // 4. Custom prebuilt voice config & 30-voice catalog integrity
+        val setupWithPuck = GeminiLiveProtocol.buildSetupMessage(
+            modelId = "gemini-3.1-flash-live-preview",
+            systemInstruction = "Test",
+            functionDeclarations = buildJsonArray {},
+            voiceName = "Puck"
+        )
+        val setupRoot = json.parseToJsonElement(setupWithPuck).jsonObject["setup"]!!.jsonObject
+        val voiceName = setupRoot["generationConfig"]!!.jsonObject["speechConfig"]!!
+            .jsonObject["voiceConfig"]!!.jsonObject["prebuiltVoiceConfig"]!!
+            .jsonObject["voiceName"]!!.jsonPrimitive.content
+        assertEquals("Puck", voiceName)
+
+        assertEquals(8, com.droidmcp.agent.live.GeminiVoiceCatalog.coreVoices.size)
+        assertEquals(30, com.droidmcp.agent.live.GeminiVoiceCatalog.allVoices.size)
+        assertEquals(
+            30,
+            com.droidmcp.agent.live.GeminiVoiceCatalog.allVoices.map { it.name }.toSet().size
+        )
+
+        // 5. Voice preference persistence in SecureConfigStore
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val store = SecureConfigStore(context)
+        val initialCfg = store.awaitLoadedConfig()
+        assertEquals("Aoede", initialCfg.geminiLiveVoiceName)
+        store.updateGeminiLiveVoiceName("Zephyr")
+        assertEquals("Zephyr", store.awaitLoadedConfig().geminiLiveVoiceName)
+    }
+
+    @Test
+    fun accessibilityWindowFilterAndHudGestureIntersectionGeometryWorkCorrectly() {
+        val ownPkg = "com.aistudio.droidmcp.agent"
+
+        // DroidMCP's own tagged overlays MUST be excluded from agent perception
+        assertTrue(
+            com.droidmcp.agent.accessibility.McpAccessibilityService.shouldExcludeWindow(
+                packageName = ownPkg,
+                ownPackageName = ownPkg,
+                windowType = android.view.accessibility.AccessibilityWindowInfo.TYPE_SYSTEM,
+                windowTitle = com.droidmcp.agent.accessibility.McpAccessibilityService.OVERLAY_TITLE_VOICE_HUD
+            )
+        )
+        assertTrue(
+            com.droidmcp.agent.accessibility.McpAccessibilityService.shouldExcludeWindow(
+                packageName = ownPkg,
+                ownPackageName = ownPkg,
+                windowType = android.view.accessibility.AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY,
+                windowTitle = com.droidmcp.agent.accessibility.McpAccessibilityService.OVERLAY_TITLE_DYNAMIC_PILL
+            )
+        )
+        assertTrue(
+            com.droidmcp.agent.accessibility.McpAccessibilityService.shouldExcludeWindow(
+                packageName = null,
+                ownPackageName = ownPkg,
+                windowType = android.view.accessibility.AccessibilityWindowInfo.TYPE_SYSTEM,
+                windowTitle = com.droidmcp.agent.accessibility.McpAccessibilityService.OVERLAY_TITLE_ACTION_FX
+            )
+        )
+        // Own package non-application overlay without explicit title is also excluded
+        assertTrue(
+            com.droidmcp.agent.accessibility.McpAccessibilityService.shouldExcludeWindow(
+                packageName = ownPkg,
+                ownPackageName = ownPkg,
+                windowType = android.view.accessibility.AccessibilityWindowInfo.TYPE_SYSTEM,
+                windowTitle = null
+            )
+        )
+        // DroidMCP's own main Activity window (TYPE_APPLICATION) stays visible
+        assertFalse(
+            com.droidmcp.agent.accessibility.McpAccessibilityService.shouldExcludeWindow(
+                packageName = ownPkg,
+                ownPackageName = ownPkg,
+                windowType = android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION,
+                windowTitle = "DroidMCP"
+            )
+        )
+        // Third-party app windows stay visible
+        assertFalse(
+            com.droidmcp.agent.accessibility.McpAccessibilityService.shouldExcludeWindow(
+                packageName = "com.android.settings",
+                ownPackageName = ownPkg,
+                windowType = android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION,
+                windowTitle = "Settings"
+            )
+        )
+
+        // HUD gesture intersection geometry (Liang-Barsky)
+        val hudRect = android.graphics.Rect(100, 1800, 980, 1960)
+        // Tap inside HUD -> intersects
+        assertTrue(
+            com.droidmcp.agent.service.GeminiLiveFloatingDockController.gestureIntersectsRect(
+                points = listOf(540f to 1880f),
+                rect = hudRect
+            )
+        )
+        // Tap well above HUD -> does NOT intersect
+        assertFalse(
+            com.droidmcp.agent.service.GeminiLiveFloatingDockController.gestureIntersectsRect(
+                points = listOf(540f to 400f),
+                rect = hudRect
+            )
+        )
+        // Swipe whose start and end are outside HUD, but segment passes right through HUD -> intersects
+        assertTrue(
+            com.droidmcp.agent.service.GeminiLiveFloatingDockController.gestureIntersectsRect(
+                points = listOf(540f to 2200f, 540f to 1200f),
+                rect = hudRect
+            )
+        )
+        // Swipe completely above HUD -> does NOT intersect
+        assertFalse(
+            com.droidmcp.agent.service.GeminiLiveFloatingDockController.gestureIntersectsRect(
+                points = listOf(540f to 1400f, 540f to 400f),
+                rect = hudRect
+            )
+        )
     }
 }

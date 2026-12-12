@@ -358,7 +358,35 @@ object GeminiLiveProtocol {
     }
 
     /**
-     * Sends a silent text turn (`clientContent` with `turnComplete = true`) for text-only testing.
+     * Streams a JPEG visual frame via `realtimeInput.video` (used for real screenshot vision).
+     */
+    fun buildRealtimeVideoMessage(jpegBytes: ByteArray): String {
+        val b64 = Base64.getEncoder().encodeToString(jpegBytes)
+        val payload = buildJsonObject {
+            putJsonObject("realtimeInput") {
+                putJsonObject("video") {
+                    put("mimeType", "image/jpeg")
+                    put("data", b64)
+                }
+            }
+        }
+        return json.encodeToString(payload)
+    }
+
+    /**
+     * Sends a silent text turn via `realtimeInput.text` (preferred by Gemini 3.1+ and 4.x Live models).
+     */
+    fun buildRealtimeTextMessage(text: String): String {
+        val payload = buildJsonObject {
+            putJsonObject("realtimeInput") {
+                put("text", text)
+            }
+        }
+        return json.encodeToString(payload)
+    }
+
+    /**
+     * Sends a silent text turn (`clientContent` with `turnComplete = true`) for Gemini 2.x Live models.
      */
     fun buildClientTextMessage(text: String): String {
         val payload = buildJsonObject {
@@ -382,6 +410,28 @@ object GeminiLiveProtocol {
         }
         return json.encodeToString(payload)
     }
+
+    /**
+     * Returns true when [modelId] is a Gemini 3.1+ or 4.x+ Live model supporting `realtimeInput.text`.
+     */
+    fun usesRealtimeInputText(modelId: String): Boolean {
+        val lower = modelId.lowercase().removePrefix("models/")
+        val match = VERSION_REGEX.find(lower) ?: return false
+        val major = match.groupValues[1].toIntOrNull() ?: return false
+        val minor = match.groupValues[2].toIntOrNull() ?: 0
+        return major >= 4 || (major == 3 && minor >= 1)
+    }
+
+    /**
+     * Builds the optimal silent text prompt payload for the active model generation:
+     * `realtimeInput.text` for 3.1+/4.x models, `clientContent` for 2.x models.
+     */
+    fun buildTextTurnMessage(text: String, modelId: String): String =
+        if (usesRealtimeInputText(modelId)) {
+            buildRealtimeTextMessage(text)
+        } else {
+            buildClientTextMessage(text)
+        }
 
     /**
      * Sends `toolResponse.functionResponses[]` back to Gemini with matching call `id` and `name`.
@@ -540,11 +590,22 @@ object GeminiLiveProtocol {
         }
     }
 
-    private fun modelPriorityScore(id: String): Int {
+    private val VERSION_REGEX = Regex("""(?:gemini[-_])?(\d+)\.(\d+)""")
+
+    internal fun modelPriorityScore(id: String): Int {
         val lower = id.lowercase()
         var score = 0
-        if (lower.contains("2.5")) score += 400
-        else if (lower.contains("2.0")) score += 200
+        val versionMatch = VERSION_REGEX.find(lower)
+        val major = versionMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        val minor = versionMatch?.groupValues?.get(2)?.toIntOrNull() ?: 0
+        score += when {
+            major >= 4 -> 800 + minor * 20
+            major == 3 && minor >= 1 -> 700 + (minor - 1) * 20
+            major == 3 -> 600
+            major == 2 && minor >= 5 -> 400
+            major == 2 -> 200
+            else -> 0
+        }
         if (lower.contains("native-audio")) score += 120
         if (lower.contains("flash")) score += 80
         if (lower.contains("live")) score += 50
@@ -555,9 +616,10 @@ object GeminiLiveProtocol {
     }
 
     fun buildGeminiSystemInstruction(mcpInstructions: String): String = """
-You are DroidMCP Live, an on-device voice & action assistant controlling this Android phone directly.
+You are DroidMCP Voice Control, an on-device voice & action assistant controlling this Android phone directly.
 Speak concisely, naturally, and confirm completed actions in 1–2 short spoken sentences.
 When the user asks you to perform any action or check anything on the phone, immediately invoke the appropriate Android tool(s) rather than guessing.
+When you call take_screenshot, the captured screen image is streamed directly to your visual input right before the tool response so you can inspect it directly.
 Never read raw JSON, node IDs, or package names aloud unless the user explicitly asks.
 
 $mcpInstructions

@@ -1,6 +1,8 @@
 package com.droidmcp.agent.live
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.util.Log
 import com.droidmcp.agent.data.config.SecureConfigStore
 import com.droidmcp.agent.data.db.PolicyRepository
@@ -21,6 +23,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.util.Base64
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -84,7 +89,11 @@ class GeminiLiveSessionController @Inject constructor(
             configStore.config.collect { cfg ->
                 _uiState.update { state ->
                     val effectiveModel = cfg.geminiLiveModel.ifBlank { state.selectedModelId }
-                    state.copy(selectedModelId = effectiveModel)
+                    val effectiveVoice = cfg.geminiLiveVoiceName.ifBlank { GeminiLiveProtocol.DEFAULT_VOICE_NAME }
+                    state.copy(
+                        selectedModelId = effectiveModel,
+                        selectedVoiceName = effectiveVoice
+                    )
                 }
             }
         }
@@ -151,7 +160,7 @@ class GeminiLiveSessionController @Inject constructor(
                     _uiState.update {
                         it.copy(
                             fetchingModels = false,
-                            modelsError = err.message ?: "Unable to fetch Gemini Live models."
+                            modelsError = err.message ?: "Unable to fetch Voice Control models."
                         )
                     }
                 }
@@ -168,6 +177,27 @@ class GeminiLiveSessionController @Inject constructor(
         }
     }
 
+    fun selectVoice(voiceName: String) {
+        val clean = voiceName.trim().ifBlank { GeminiLiveProtocol.DEFAULT_VOICE_NAME }
+        scope.launch {
+            val previous = _uiState.value.selectedVoiceName
+            configStore.updateGeminiLiveVoiceName(clean)
+            _uiState.update { state ->
+                val isActive = state.isConnected || state.status == LiveSessionStatus.CONNECTING
+                state.copy(
+                    selectedVoiceName = clean,
+                    voiceChangedPendingReconnect = isActive && !previous.equals(clean, ignoreCase = true)
+                )
+            }
+        }
+    }
+
+    fun reconnectSession() {
+        val voiceEnabled = !_uiState.value.micMuted
+        _uiState.update { it.copy(voiceChangedPendingReconnect = false) }
+        startSession(voiceEnabled = voiceEnabled)
+    }
+
     fun clearTranscript() {
         _uiState.update { it.copy(transcript = emptyList()) }
     }
@@ -180,7 +210,7 @@ class GeminiLiveSessionController @Inject constructor(
                 _uiState.update {
                     it.copy(
                         status = LiveSessionStatus.ERROR,
-                        errorMessage = "Enter your Gemini API key in Live Setup first."
+                        errorMessage = "Enter your Gemini API key in Voice Control Setup first."
                     )
                 }
                 return@launch
@@ -197,7 +227,7 @@ class GeminiLiveSessionController @Inject constructor(
                             status = LiveSessionStatus.ERROR,
                             fetchingModels = false,
                             modelsError = err.message,
-                            errorMessage = err.message ?: "Failed to load Gemini Live models."
+                            errorMessage = err.message ?: "Failed to load Voice Control models."
                         )
                     }
                     return@launch
@@ -218,6 +248,7 @@ class GeminiLiveSessionController @Inject constructor(
 
             val hasMic = audioEngine.hasRecordAudioPermission()
             val startMuted = !voiceEnabled || !hasMic
+            val voiceName = cfg.geminiLiveVoiceName.ifBlank { GeminiLiveProtocol.DEFAULT_VOICE_NAME }
 
             _uiState.update {
                 it.copy(
@@ -226,6 +257,8 @@ class GeminiLiveSessionController @Inject constructor(
                     micMuted = startMuted,
                     isPaused = false,
                     micPermissionGranted = hasMic,
+                    selectedVoiceName = voiceName,
+                    voiceChangedPendingReconnect = false,
                     errorMessage = null,
                     activeToolName = null,
                     inputAudioLevel = 0f,
@@ -233,7 +266,7 @@ class GeminiLiveSessionController @Inject constructor(
                 )
             }
 
-            // Ensure foreground service keeps Live session alive in background across apps
+            // Ensure foreground service keeps Voice Control session alive in background across apps
             runCatching { McpHostForegroundService.startLiveSession(context) }
 
             policyRepository.ensureSeeded(McpToolCatalog.allTools)
@@ -245,7 +278,8 @@ class GeminiLiveSessionController @Inject constructor(
             val setupPayload = GeminiLiveProtocol.buildSetupMessage(
                 modelId = modelId,
                 systemInstruction = GeminiLiveProtocol.buildGeminiSystemInstruction(McpPromptCatalog.SERVER_INSTRUCTIONS),
-                functionDeclarations = declarations
+                functionDeclarations = declarations,
+                voiceName = voiceName
             )
 
             audioEngine.setSpeakerMuted(_uiState.value.speakerMuted)
@@ -263,10 +297,10 @@ class GeminiLiveSessionController @Inject constructor(
                         webSocket.close(1000, "Superseded")
                         return
                     }
-                    Log.i(TAG, "Gemini Live WebSocket opened; sending setup for $modelId (${declarations.size} tools)")
+                    Log.i(TAG, "Voice Control WebSocket opened; sending setup for $modelId (${declarations.size} tools)")
                     val sent = webSocket.send(setupPayload)
                     if (!sent) {
-                        handleConnectionError(myGen, "Failed to transmit Gemini Live setup frame.")
+                        handleConnectionError(myGen, "Failed to transmit Voice Control setup frame.")
                     }
                 }
 
@@ -283,10 +317,10 @@ class GeminiLiveSessionController @Inject constructor(
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                     if (sessionGeneration.get() != myGen) return
                     val safeReason = GeminiLiveProtocol.redactApiKey(reason, activeApiKey)
-                    Log.i(TAG, "Gemini Live WebSocket closing ($code): $safeReason")
+                    Log.i(TAG, "Voice Control WebSocket closing ($code): $safeReason")
                     webSocket.close(1000, null)
                     if (code != 1000) {
-                        handleConnectionError(myGen, "Live session closed ($code): ${safeReason.ifBlank { "connection ended" }}")
+                        handleConnectionError(myGen, "Voice session closed ($code): ${safeReason.ifBlank { "connection ended" }}")
                     } else {
                         scope.launch { teardownSessionInternal(emitIdle = true) }
                     }
@@ -298,9 +332,9 @@ class GeminiLiveSessionController @Inject constructor(
                     val raw = t.message.orEmpty().ifBlank { "WebSocket connection failed" }
                     val safe = GeminiLiveProtocol.redactApiKey(raw, activeApiKey)
                     val friendly = when (httpCode) {
-                        400, 401, 403 -> "Gemini rejected API key or model ($httpCode): $safe"
-                        429 -> "Gemini Live quota/rate limit reached (429)."
-                        else -> "Gemini Live connection error${httpCode?.let { " (HTTP $it)" }.orEmpty()}: $safe"
+                        400, 401, 403 -> "API key or model rejected ($httpCode): $safe"
+                        429 -> "Voice Control quota/rate limit reached (429)."
+                        else -> "Voice Control connection error${httpCode?.let { " (HTTP $it)" }.orEmpty()}: $safe"
                     }
                     Log.w(TAG, friendly)
                     handleConnectionError(myGen, friendly)
@@ -384,7 +418,7 @@ class GeminiLiveSessionController @Inject constructor(
         if (clean.isEmpty()) return
         val ws = activeWebSocket
         if (ws == null || !_uiState.value.isConnected) {
-            _uiState.update { it.copy(errorMessage = "Connect Gemini Live first before sending a message.") }
+            _uiState.update { it.copy(errorMessage = "Connect Voice Control first before sending a message.") }
             return
         }
         // Flush any ongoing speech so text turn feels responsive
@@ -397,7 +431,7 @@ class GeminiLiveSessionController @Inject constructor(
                 isPartial = false
             )
         )
-        ws.send(GeminiLiveProtocol.buildClientTextMessage(clean))
+        ws.send(GeminiLiveProtocol.buildTextTurnMessage(clean, _uiState.value.selectedModelId))
     }
 
     private fun startMicCaptureIfAllowed() {
@@ -437,7 +471,7 @@ class GeminiLiveSessionController @Inject constructor(
                         LiveTranscriptItem(
                             id = "sys_${UUID.randomUUID()}",
                             role = TranscriptRole.SYSTEM,
-                            text = "Live session ready • ${_uiState.value.selectedModelId} • ${_uiState.value.enabledToolsCount} MCP tools armed"
+                            text = "Voice Control ready • ${_uiState.value.selectedVoiceName} • ${_uiState.value.enabledToolsCount} MCP tools armed"
                         )
                     )
                     if (!_uiState.value.micMuted && !_uiState.value.isPaused) {
@@ -504,14 +538,14 @@ class GeminiLiveSessionController @Inject constructor(
                         LiveTranscriptItem(
                             id = "sys_${UUID.randomUUID()}",
                             role = TranscriptRole.SYSTEM,
-                            text = "Gemini session nearing timeout${event.timeLeft?.let { " ($it left)" }.orEmpty()} — tap Reconnect if needed."
+                            text = "Voice session nearing timeout${event.timeLeft?.let { " ($it left)" }.orEmpty()} — tap Reconnect if needed."
                         )
                     )
                 }
 
                 is GeminiLiveServerEvent.ServerError -> {
                     val safe = GeminiLiveProtocol.redactApiKey(event.message, activeApiKey)
-                    handleConnectionError(myGen, "Gemini Live error: $safe")
+                    handleConnectionError(myGen, "Voice Control error: $safe")
                 }
 
                 GeminiLiveServerEvent.Ignored -> Unit
@@ -554,27 +588,58 @@ class GeminiLiveSessionController @Inject constructor(
 
                     val responseJson = result.fold(
                         onSuccess = { exec ->
+                            // Real Screenshot Vision: transcode any returned image to <=1024px JPEG
+                            // and stream via realtimeInput.video RIGHT BEFORE toolResponse so the
+                            // model inspects the actual screen visually instead of receiving a dummy string.
+                            var streamedVisionInfo: String? = null
+                            val imageItem = exec.content.firstOrNull {
+                                it.type == "image" && !it.data.isNullOrBlank()
+                            }
+                            if (imageItem != null && !exec.isError) {
+                                val transcoded = withContext(Dispatchers.IO) {
+                                    transcodeImageToVisionJpeg(imageItem.data.orEmpty())
+                                }
+                                if (transcoded != null && sessionGeneration.get() == myGen) {
+                                    val (jpegBytes, outW, outH) = transcoded
+                                    val sentVideo = activeWebSocket?.send(
+                                        GeminiLiveProtocol.buildRealtimeVideoMessage(jpegBytes)
+                                    ) == true
+                                    if (sentVideo) {
+                                        streamedVisionInfo =
+                                            "Screenshot captured and streamed via visual input (${outW}x${outH} JPEG). Inspect the latest visual frame."
+                                    }
+                                }
+                            }
+
                             val textSummary = exec.content
                                 .mapNotNull { item ->
                                     when {
                                         !item.text.isNullOrBlank() -> item.text
-                                        item.type == "image" -> "[Image captured (${item.mimeType ?: "image/webp"})]"
+                                        item.type == "image" -> streamedVisionInfo
+                                            ?: "[Image captured (${item.mimeType ?: "image/webp"})]"
                                         else -> null
                                     }
                                 }
                                 .joinToString("\n")
-                                .ifBlank { "OK" }
+                                .ifBlank { streamedVisionInfo ?: "OK" }
                                 .take(6_000)
 
                             updateToolTranscriptItem(
                                 itemId = itemId,
                                 phase = if (exec.isError) ToolCallPhase.FAILED else ToolCallPhase.SUCCEEDED,
                                 durationMs = elapsedMs,
-                                summary = textSummary.lineSequence().firstOrNull()?.take(110).orEmpty().ifBlank { "Completed" }
+                                summary = if (streamedVisionInfo != null) {
+                                    "Streamed screenshot to vision"
+                                } else {
+                                    textSummary.lineSequence().firstOrNull()?.take(110).orEmpty().ifBlank { "Completed" }
+                                }
                             )
 
                             buildJsonObject {
                                 put("ok", !exec.isError)
+                                if (streamedVisionInfo != null) {
+                                    put("visualFrameStreamed", true)
+                                }
                                 put("result", textSummary)
                             }
                         },
@@ -694,7 +759,7 @@ class GeminiLiveSessionController @Inject constructor(
 
         val ws = activeWebSocket
         activeWebSocket = null
-        runCatching { ws?.close(1000, "User ended Live session") }
+        runCatching { ws?.close(1000, "User ended Voice Control session") }
 
         audioEngine.stopAll(
             onInputLevel = { lvl -> _uiState.update { it.copy(inputAudioLevel = lvl) } },
@@ -708,6 +773,7 @@ class GeminiLiveSessionController @Inject constructor(
                     status = LiveSessionStatus.IDLE,
                     isConnected = false,
                     isPaused = false,
+                    voiceChangedPendingReconnect = false,
                     activeToolName = null,
                     inputAudioLevel = 0f,
                     outputAudioLevel = 0f,
@@ -715,6 +781,43 @@ class GeminiLiveSessionController @Inject constructor(
                 )
             }
         }
+    }
+
+    /**
+     * Decodes a base64 WebP/PNG/JPEG screenshot, scales proportionally so its long edge is
+     * `<= MAX_VISION_DIMENSION_PX` (1024px), and compresses to JPEG (~80% quality) for
+     * low-latency `realtimeInput.video` streaming.
+     */
+    private fun transcodeImageToVisionJpeg(base64Data: String): Triple<ByteArray, Int, Int>? {
+        return runCatching {
+            val rawBytes = Base64.getDecoder().decode(base64Data.trim())
+            if (rawBytes.isEmpty()) return null
+            val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return null
+            var scaled: Bitmap? = null
+            try {
+                val srcW = decoded.width.coerceAtLeast(1)
+                val srcH = decoded.height.coerceAtLeast(1)
+                val longEdge = maxOf(srcW, srcH)
+                val targetBitmap = if (longEdge > MAX_VISION_DIMENSION_PX) {
+                    val ratio = MAX_VISION_DIMENSION_PX.toFloat() / longEdge.toFloat()
+                    val dstW = (srcW * ratio).toInt().coerceAtLeast(1)
+                    val dstH = (srcH * ratio).toInt().coerceAtLeast(1)
+                    Bitmap.createScaledBitmap(decoded, dstW, dstH, true).also { scaled = it }
+                } else {
+                    decoded
+                }
+                val outStream = ByteArrayOutputStream()
+                targetBitmap.compress(Bitmap.CompressFormat.JPEG, VISION_JPEG_QUALITY, outStream)
+                Triple(outStream.toByteArray(), targetBitmap.width, targetBitmap.height)
+            } finally {
+                if (scaled != null && scaled !== decoded) {
+                    scaled?.recycle()
+                }
+                decoded.recycle()
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "Failed transcoding screenshot for vision frame: ${err.message}")
+        }.getOrNull()
     }
 
     private fun appendTranscriptItem(item: LiveTranscriptItem) {
@@ -776,7 +879,9 @@ class GeminiLiveSessionController @Inject constructor(
     }
 
     companion object {
-        private const val TAG = "GeminiLiveSession"
+        private const val TAG = "VoiceControlSession"
         private const val MAX_TRANSCRIPT_ITEMS = 80
+        private const val MAX_VISION_DIMENSION_PX = 1024
+        private const val VISION_JPEG_QUALITY = 80
     }
 }

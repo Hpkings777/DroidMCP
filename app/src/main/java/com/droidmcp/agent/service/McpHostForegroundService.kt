@@ -311,7 +311,7 @@ class McpHostForegroundService : Service() {
             LiveSessionStatus.ERROR -> "Error"
             LiveSessionStatus.IDLE -> "Standby"
         }
-        return "Gemini Live • $phase"
+        return "Voice Control • $phase"
     }
 
     private fun GeminiLiveUiState.isActiveForNotification(): Boolean =
@@ -434,10 +434,10 @@ class McpHostForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val isLiveActive = liveState?.isActiveForNotification() == true
+        val activeLiveState = liveState?.takeIf { it.isActiveForNotification() }
         val title = when {
-            isLiveActive && mcpHttpServer.metrics.value.isRunning -> "DroidMCP + Gemini Live"
-            isLiveActive -> "Gemini Live Active"
+            activeLiveState != null && mcpHttpServer.metrics.value.isRunning -> "DroidMCP + Voice Control"
+            activeLiveState != null -> "Voice Control Active"
             else -> "DroidMCP Server Active"
         }
 
@@ -450,7 +450,7 @@ class McpHostForegroundService : Service() {
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setContentIntent(contentPending)
 
-        if (isLiveActive) {
+        if (activeLiveState != null) {
             val mutePending = PendingIntent.getService(
                 this,
                 3,
@@ -463,9 +463,9 @@ class McpHostForegroundService : Service() {
                 Intent(this, McpHostForegroundService::class.java).apply { action = ACTION_LIVE_STOP },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            val muteLabel = if (liveState?.micMuted == true) "Unmute Mic" else "Mute Mic"
+            val muteLabel = if (activeLiveState.micMuted) "Unmute Mic" else "Mute Mic"
             builder.addAction(0, muteLabel, mutePending)
-            builder.addAction(0, "Stop Live", stopLivePending)
+            builder.addAction(0, "Stop Voice", stopLivePending)
         } else {
             val stopPending = PendingIntent.getService(
                 this,

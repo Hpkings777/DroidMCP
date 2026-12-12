@@ -440,6 +440,7 @@ private fun GeminiLiveRoute(
             }
         },
         onDisconnect = viewModel::stopGeminiLive,
+        onReconnect = viewModel::reconnectGeminiLive,
         onToggleMicMute = {
             if (liveState.micMuted && !liveState.micPermissionGranted) {
                 onRequestAudioPermission("unmute")
@@ -454,6 +455,7 @@ private fun GeminiLiveRoute(
         onSaveApiKeyAndFetchModels = viewModel::saveGeminiApiKeyAndFetchModels,
         onRefreshModels = viewModel::fetchGeminiLiveModels,
         onSelectModel = viewModel::selectGeminiLiveModel,
+        onSelectVoice = viewModel::selectGeminiLiveVoice,
         onClearTranscript = viewModel::clearGeminiLiveTranscript,
         floatDockEnabled = config.geminiLiveFloatDockEnabled,
         overlayGranted = permissions.overlayGranted,

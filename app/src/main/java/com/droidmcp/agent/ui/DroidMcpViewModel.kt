@@ -216,6 +216,14 @@ class DroidMcpViewModel @Inject constructor(
         geminiLiveController.selectModel(modelId)
     }
 
+    fun selectGeminiLiveVoice(voiceName: String) {
+        geminiLiveController.selectVoice(voiceName)
+    }
+
+    fun reconnectGeminiLive() {
+        geminiLiveController.reconnectSession()
+    }
+
     fun clearGeminiLiveTranscript() {
         geminiLiveController.clearTranscript()
     }

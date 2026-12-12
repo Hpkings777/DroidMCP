@@ -9,6 +9,60 @@ data class GeminiLiveModelInfo(
     val isRecommended: Boolean = false
 )
 
+data class VoiceOption(
+    val name: String,
+    val toneTag: String,
+    val isCore: Boolean
+)
+
+/**
+ * Complete catalog of Gemini Live prebuilt HD voices:
+ * - Core 8 featured voices shown by default with concise tone tags.
+ * - Full 30 HD voices available via the expandable voice browser.
+ */
+object GeminiVoiceCatalog {
+    val allVoices: List<VoiceOption> = listOf(
+        // Core 8 featured voices
+        VoiceOption("Aoede", "Breezy", isCore = true),
+        VoiceOption("Puck", "Upbeat", isCore = true),
+        VoiceOption("Charon", "Informative", isCore = true),
+        VoiceOption("Kore", "Firm", isCore = true),
+        VoiceOption("Fenrir", "Excitable", isCore = true),
+        VoiceOption("Leda", "Youthful", isCore = true),
+        VoiceOption("Orus", "Clear", isCore = true),
+        VoiceOption("Zephyr", "Bright", isCore = true),
+        // Remaining 22 HD voices (30 total)
+        VoiceOption("Achernar", "Soft", isCore = false),
+        VoiceOption("Achird", "Friendly", isCore = false),
+        VoiceOption("Algenib", "Gravelly", isCore = false),
+        VoiceOption("Algieba", "Smooth", isCore = false),
+        VoiceOption("Alnilam", "Firm", isCore = false),
+        VoiceOption("Autonoe", "Bright", isCore = false),
+        VoiceOption("Callirrhoe", "Easy-going", isCore = false),
+        VoiceOption("Despina", "Smooth", isCore = false),
+        VoiceOption("Enceladus", "Breathy", isCore = false),
+        VoiceOption("Erinome", "Clear", isCore = false),
+        VoiceOption("Gacrux", "Mature", isCore = false),
+        VoiceOption("Iapetus", "Clear", isCore = false),
+        VoiceOption("Laomedeia", "Upbeat", isCore = false),
+        VoiceOption("Pulcherrima", "Forward", isCore = false),
+        VoiceOption("Rasalgethi", "Informative", isCore = false),
+        VoiceOption("Sadachbia", "Lively", isCore = false),
+        VoiceOption("Sadaltager", "Knowledgeable", isCore = false),
+        VoiceOption("Schedar", "Even", isCore = false),
+        VoiceOption("Sulafat", "Warm", isCore = false),
+        VoiceOption("Umbriel", "Easy-going", isCore = false),
+        VoiceOption("Vindemiatrix", "Gentle", isCore = false),
+        VoiceOption("Zubenelgenubi", "Casual", isCore = false)
+    )
+
+    val coreVoices: List<VoiceOption> = allVoices.filter { it.isCore }
+    val extendedVoices: List<VoiceOption> = allVoices.filterNot { it.isCore }
+
+    fun find(name: String): VoiceOption? =
+        allVoices.firstOrNull { it.name.equals(name.trim(), ignoreCase = true) }
+}
+
 enum class LiveSessionStatus(val label: String) {
     IDLE("STANDBY"),
     CONNECTING("CONNECTING"),
@@ -86,6 +140,8 @@ data class GeminiLiveUiState(
     val fetchingModels: Boolean = false,
     val modelsError: String? = null,
     val selectedModelId: String = "",
+    val selectedVoiceName: String = GeminiLiveProtocol.DEFAULT_VOICE_NAME,
+    val voiceChangedPendingReconnect: Boolean = false,
     val errorMessage: String? = null,
     val sessionStartedAtMs: Long = 0L,
     val enabledToolsCount: Int = 0

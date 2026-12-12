@@ -847,12 +847,12 @@ private fun GeminiLiveEntryChip(
     ) {
         Icon(
             imageVector = Icons.Default.GraphicEq,
-            contentDescription = "Open Gemini Live Test Mode",
+            contentDescription = "Open Voice Control",
             tint = accent,
             modifier = Modifier.size(17.dp)
         )
         Text(
-            text = if (isLiveActive) "LIVE" else "LIVE",
+            text = "VOICE",
             style = MaterialTheme.typography.labelMedium.copy(
                 fontFamily = JetBrainsMonoFamily,
                 fontSize = 10.5.sp,

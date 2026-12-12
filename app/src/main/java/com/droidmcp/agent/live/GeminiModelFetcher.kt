@@ -57,7 +57,7 @@ class GeminiModelFetcher @Inject constructor(
                     val liveModels = GeminiLiveProtocol.parseLiveModelsResponse(body)
                     if (liveModels.isEmpty()) {
                         throw IllegalStateException(
-                            "No Gemini Live (bidiGenerateContent) models were returned for this API key."
+                            "No Voice Control (bidiGenerateContent) models were returned for this API key."
                         )
                     }
                     liveModels

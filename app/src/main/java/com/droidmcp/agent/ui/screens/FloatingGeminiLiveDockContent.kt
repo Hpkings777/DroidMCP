@@ -57,14 +57,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -84,9 +80,12 @@ import com.example.ui.theme.JetBrainsMonoFamily
 import kotlinx.coroutines.delay
 
 /**
- * Compact, draggable, collapsible optical-glass floating control dock rendered over other apps
- * while a Gemini Live session is active. Matches the exact refraction glass language of
- * [GeminiLiveScreen].
+ * Hardware-native, draggable, collapsible Liquid Glass Floating Voice Control HUD rendered over
+ * other apps during an active Voice Control session.
+ *
+ * Crash-safety guarantees:
+ * - Every `clickable` / `combinedClickable` supplies explicit `interactionSource` + `indication`.
+ * - [VoiceControlVisualizer] and [liquidGlassSurface] guard against `<= 1px` frames during collapse.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -94,6 +93,7 @@ fun FloatingGeminiLiveDockContent(
     liveState: GeminiLiveUiState,
     collapsed: Boolean,
     textInputExpanded: Boolean,
+    hardwareBlurEnabled: Boolean = false,
     onToggleCollapsed: () -> Unit,
     onSetTextInputExpanded: (Boolean) -> Unit,
     onToggleMicMute: () -> Unit,
@@ -123,32 +123,33 @@ fun FloatingGeminiLiveDockContent(
     }
 
     val statusAccent = when (liveState.status) {
-        LiveSessionStatus.SPEAKING -> GeminiCyan
-        LiveSessionStatus.LISTENING -> GeminiBlue
-        LiveSessionStatus.EXECUTING_TOOL -> GeminiEmerald
-        LiveSessionStatus.CONNECTING -> GeminiViolet
-        LiveSessionStatus.PAUSED -> GeminiAmber
-        LiveSessionStatus.ERROR -> GeminiCrimson
-        LiveSessionStatus.IDLE -> GeminiBlue
+        LiveSessionStatus.SPEAKING -> VoiceAccentTeal
+        LiveSessionStatus.LISTENING -> VoiceAccentBlue
+        LiveSessionStatus.EXECUTING_TOOL -> VoiceAccentMint
+        LiveSessionStatus.CONNECTING -> VoiceSilverText
+        LiveSessionStatus.PAUSED -> VoiceAccentAmber
+        LiveSessionStatus.ERROR -> VoiceAccentRed
+        LiveSessionStatus.IDLE -> VoiceSilverText
     }
+
+    val hudTintAlpha = if (hardwareBlurEnabled) 0.54f else 0.86f
 
     AnimatedContent(
         targetState = collapsed,
         transitionSpec = {
-            (fadeIn() + scaleIn(initialScale = 0.88f, animationSpec = spring(stiffness = Spring.StiffnessMedium))) togetherWith
-                (fadeOut() + scaleOut(targetScale = 0.88f))
+            (fadeIn() + scaleIn(initialScale = 0.90f, animationSpec = spring(stiffness = Spring.StiffnessMedium))) togetherWith
+                (fadeOut() + scaleOut(targetScale = 0.90f))
         },
-        label = "floatingDockCollapse",
+        label = "floatingHudCollapse",
         modifier = modifier
     ) { isCollapsed ->
         if (isCollapsed) {
-            // Tiny draggable optical-glass Live Mini Orb chip (never blocks underlying app nav bars)
             val miniInteraction = remember { MutableInteractionSource() }
             Box(
                 modifier = Modifier
-                    .padding(6.dp)
+                    .padding(4.dp)
                     .tactilePressScale(0.92f, miniInteraction)
-                    .size(56.dp)
+                    .size(52.dp)
                     .pointerInput(Unit) {
                         detectDragGestures(
                             onDragEnd = { onDragEnd() },
@@ -158,43 +159,19 @@ fun FloatingGeminiLiveDockContent(
                             onDragBy(dragAmount.x, dragAmount.y)
                         }
                     }
-                    .drawWithCache {
-                        val r = size.minDimension / 2f
-                        val c = Offset(size.width / 2f, size.height / 2f)
-                        val glassBg = Brush.radialGradient(
-                            colors = listOf(
-                                Color(0xFF152038).copy(alpha = 0.88f),
-                                Color(0xFF060912).copy(alpha = 0.92f)
-                            ),
-                            center = c,
-                            radius = r
-                        )
-                        val fresnel = Brush.linearGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = 0.72f),
-                                statusAccent.copy(alpha = 0.65f),
-                                GeminiViolet.copy(alpha = 0.40f),
-                                Color.White.copy(alpha = 0.32f)
-                            ),
-                            start = Offset(0f, 0f),
-                            end = Offset(size.width, size.height)
-                        )
-                        val strokePx = 1.3.dp.toPx()
-                        onDrawBehind {
-                            drawCircle(brush = glassBg, radius = r, center = c)
-                            drawCircle(
-                                brush = fresnel,
-                                radius = r - strokePx / 2f,
-                                center = c,
-                                style = Stroke(width = strokePx)
-                            )
-                        }
-                    }
                     .clip(CircleShape)
-                    .semantics { contentDescription = "Expand Gemini Live Floating Controls" }
+                    .liquidGlassSurface(
+                        cornerRadius = 26.dp,
+                        tintColor = VoiceGlassDarkFill,
+                        tintAlpha = hudTintAlpha,
+                        highlightAccent = statusAccent,
+                        highlightStrength = 0.34f
+                    )
+                    .semantics { contentDescription = "Expand Voice Control floating controls" }
                     .combinedClickable(
+                        role = Role.Button,
                         interactionSource = miniInteraction,
-                        indication = ripple(bounded = true, color = statusAccent),
+                        indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.45f)),
                         onClick = {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onToggleCollapsed()
@@ -207,12 +184,13 @@ fun FloatingGeminiLiveDockContent(
                     .testTag("floating_live_mini_orb"),
                 contentAlignment = Alignment.Center
             ) {
-                GeminiLiveFluidOrb(
+                VoiceControlVisualizer(
                     status = liveState.status,
                     inputLevel = liveState.inputAudioLevel,
                     outputLevel = liveState.outputAudioLevel,
                     activeToolName = null,
-                    size = 46.dp
+                    size = 42.dp,
+                    compact = true
                 )
             }
         } else {
@@ -220,36 +198,39 @@ fun FloatingGeminiLiveDockContent(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
-                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                    .padding(horizontal = 6.dp, vertical = 4.dp)
                     .testTag("floating_live_dock")
             ) {
-                // Instant Barge-In chip when Gemini is actively speaking
+                // Instant Barge-In pill when speaking
                 AnimatedVisibility(
                     visible = liveState.status == LiveSessionStatus.SPEAKING && !textInputExpanded,
                     enter = fadeIn() + expandVertically(),
                     exit = fadeOut() + shrinkVertically()
                 ) {
-                    OpticalGlassPillButton(
+                    LiquidGlassPillButton(
                         text = "INTERRUPT",
                         leadingIcon = Icons.Default.StopCircle,
                         onClick = onInterrupt,
-                        accentColor = GeminiAmber,
+                        accentColor = VoiceAccentAmber,
                         highlighted = true,
+                        hardwareBlurEnabled = hardwareBlurEnabled,
                         testTag = "floating_live_interrupt_button"
                     )
                 }
 
-                // Quick 1-line optical glass TEXT prompt field (requests window focus only while visible)
+                // Inline quick silent prompt field
                 AnimatedVisibility(
                     visible = textInputExpanded,
                     enter = fadeIn() + expandVertically(),
                     exit = fadeOut() + shrinkVertically()
                 ) {
-                    OpticalGlassCard(
-                        cornerRadius = 999.dp,
-                        accentColor = GeminiViolet,
+                    LiquidGlassCard(
+                        cornerRadius = 24.dp,
+                        accentColor = VoiceAccentBlue,
+                        hardwareBlurEnabled = hardwareBlurEnabled,
+                        tintAlphaOverride = if (hardwareBlurEnabled) 0.64f else 0.90f,
                         modifier = Modifier
-                            .widthIn(min = 280.dp, max = 336.dp)
+                            .widthIn(min = 276.dp, max = 330.dp)
                             .testTag("floating_live_text_bar")
                     ) {
                         Row(
@@ -261,10 +242,10 @@ fun FloatingGeminiLiveDockContent(
                                 onValueChange = { draftPrompt = it },
                                 singleLine = true,
                                 textStyle = MaterialTheme.typography.bodySmall.copy(
-                                    color = Color.White,
+                                    color = VoiceSilverText,
                                     fontSize = 13.sp
                                 ),
-                                cursorBrush = SolidColor(GeminiCyan),
+                                cursorBrush = SolidColor(VoiceAccentBlue),
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                                 keyboardActions = KeyboardActions(
                                     onSend = {
@@ -279,9 +260,9 @@ fun FloatingGeminiLiveDockContent(
                                 decorationBox = { inner ->
                                     if (draftPrompt.isEmpty()) {
                                         Text(
-                                            text = "Tell Gemini silently…",
+                                            text = "Send silent command…",
                                             style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
-                                            color = Color.White.copy(alpha = 0.48f)
+                                            color = VoiceMutedText
                                         )
                                     }
                                     inner()
@@ -292,9 +273,9 @@ fun FloatingGeminiLiveDockContent(
                                     .testTag("floating_live_text_input")
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            OpticalGlassLensButton(
+                            LiquidGlassIconButton(
                                 icon = Icons.AutoMirrored.Filled.Send,
-                                contentDescription = "Send prompt to Gemini Live",
+                                contentDescription = "Send command to Voice Control",
                                 onClick = {
                                     val clean = draftPrompt.trim()
                                     if (clean.isNotEmpty()) {
@@ -303,31 +284,35 @@ fun FloatingGeminiLiveDockContent(
                                         onSetTextInputExpanded(false)
                                     }
                                 },
-                                size = 36.dp,
-                                iconSize = 16.dp,
+                                size = 34.dp,
+                                iconSize = 15.dp,
                                 active = draftPrompt.isNotBlank(),
                                 enabled = draftPrompt.isNotBlank(),
-                                accentColor = GeminiCyan,
+                                accentColor = VoiceAccentBlue,
+                                hardwareBlurEnabled = hardwareBlurEnabled,
                                 testTag = "floating_live_send_button"
                             )
                             Spacer(modifier = Modifier.width(4.dp))
-                            OpticalGlassLensButton(
+                            LiquidGlassIconButton(
                                 icon = Icons.Default.Close,
-                                contentDescription = "Dismiss prompt input",
+                                contentDescription = "Dismiss command input",
                                 onClick = { onSetTextInputExpanded(false) },
                                 size = 34.dp,
                                 iconSize = 15.dp,
-                                accentColor = Color.White,
+                                accentColor = VoiceSilverText,
+                                hardwareBlurEnabled = hardwareBlurEnabled,
                                 testTag = "floating_live_text_close_button"
                             )
                         }
                     }
                 }
 
-                // Main Compact Floating Optical-Glass 5-Button Control Pill
-                OpticalGlassCard(
-                    cornerRadius = 32.dp,
-                    accentColor = statusAccent,
+                // Main Compact Frosted-Glass Capsule HUD
+                LiquidGlassCard(
+                    cornerRadius = 28.dp,
+                    accentColor = null,
+                    hardwareBlurEnabled = hardwareBlurEnabled,
+                    tintAlphaOverride = hudTintAlpha,
                     modifier = Modifier
                         .pointerInput(Unit) {
                             detectDragGestures(
@@ -343,18 +328,23 @@ fun FloatingGeminiLiveDockContent(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                     ) {
-                        // Subtle top header strip: open full app | drag handle + status | minimize chevron
+                        // Top micro header: open full screen | handle + status | collapse
+                        val openInteraction = remember { MutableInteractionSource() }
+                        val collapseInteraction = remember { MutableInteractionSource() }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.padding(bottom = 4.dp)
+                            modifier = Modifier.padding(bottom = 5.dp)
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(24.dp)
+                                    .size(26.dp)
                                     .clip(CircleShape)
-                                    .semantics { contentDescription = "Open full Gemini Live screen" }
+                                    .semantics { contentDescription = "Open full Voice Control screen" }
                                     .combinedClickable(
+                                        role = Role.Button,
+                                        interactionSource = openInteraction,
+                                        indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.35f)),
                                         onClick = {
                                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             onOpenLiveScreen()
@@ -366,41 +356,43 @@ fun FloatingGeminiLiveDockContent(
                                 Icon(
                                     imageVector = Icons.Default.OpenInFull,
                                     contentDescription = null,
-                                    tint = Color.White.copy(alpha = 0.62f),
+                                    tint = VoiceSilverText.copy(alpha = 0.64f),
                                     modifier = Modifier.size(13.dp)
                                 )
                             }
 
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .width(26.dp)
-                                        .height(3.dp)
-                                        .clip(RoundedCornerShape(99.dp))
-                                        .background(Color.White.copy(alpha = 0.34f))
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(statusAccent)
                                 )
                                 Text(
                                     text = liveState.activeToolName ?: liveState.status.label,
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         fontFamily = JetBrainsMonoFamily,
                                         fontSize = 8.5.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        letterSpacing = 0.5.sp
+                                        fontWeight = FontWeight.SemiBold,
+                                        letterSpacing = 0.6.sp
                                     ),
-                                    color = statusAccent.copy(alpha = 0.92f),
+                                    color = VoiceSilverText.copy(alpha = 0.86f),
                                     maxLines = 1
                                 )
                             }
 
                             Box(
                                 modifier = Modifier
-                                    .size(24.dp)
+                                    .size(26.dp)
                                     .clip(CircleShape)
-                                    .semantics { contentDescription = "Minimize floating dock to mini orb" }
+                                    .semantics { contentDescription = "Minimize Voice Control HUD" }
                                     .combinedClickable(
+                                        role = Role.Button,
+                                        interactionSource = collapseInteraction,
+                                        indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.35f)),
                                         onClick = {
                                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             onSetTextInputExpanded(false)
@@ -413,90 +405,70 @@ fun FloatingGeminiLiveDockContent(
                                 Icon(
                                     imageVector = Icons.Default.KeyboardArrowDown,
                                     contentDescription = null,
-                                    tint = Color.White.copy(alpha = 0.70f),
+                                    tint = VoiceSilverText.copy(alpha = 0.72f),
                                     modifier = Modifier.size(16.dp)
                                 )
                             }
                         }
 
-                        // 5 Optical Glass Controls: MIC, PAUSE, LIVE/STOP ORB, TEXT, AUDIO
+                        // 5 Crisp Minimal Liquid Glass Controls
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            OpticalGlassLensButton(
+                            LiquidGlassIconButton(
                                 icon = if (liveState.micMuted) Icons.Default.MicOff else Icons.Default.Mic,
                                 contentDescription = if (liveState.micMuted) "Unmute Microphone" else "Mute Microphone",
                                 onClick = onToggleMicMute,
-                                size = 44.dp,
-                                iconSize = 19.dp,
+                                size = 42.dp,
+                                iconSize = 18.dp,
                                 active = liveState.isConnected && !liveState.micMuted && !liveState.isPaused,
-                                accentColor = if (liveState.micMuted) GeminiAmber else GeminiCyan,
-                                tintColor = if (liveState.micMuted) GeminiAmber else Color.White,
+                                accentColor = if (liveState.micMuted) VoiceAccentAmber else VoiceAccentBlue,
+                                tintColor = if (liveState.micMuted) VoiceAccentAmber else VoiceSilverText,
+                                hardwareBlurEnabled = hardwareBlurEnabled,
                                 testTag = "floating_live_mic_button"
                             )
 
-                            OpticalGlassLensButton(
+                            LiquidGlassIconButton(
                                 icon = if (liveState.isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
-                                contentDescription = if (liveState.isPaused) "Resume Gemini Live" else "Pause Gemini Live",
+                                contentDescription = if (liveState.isPaused) "Resume Voice Control" else "Pause Voice Control",
                                 onClick = onTogglePause,
-                                size = 44.dp,
-                                iconSize = 19.dp,
+                                size = 42.dp,
+                                iconSize = 18.dp,
                                 active = liveState.isPaused,
                                 enabled = liveState.isConnected,
-                                accentColor = GeminiAmber,
-                                tintColor = if (liveState.isPaused) GeminiAmber else Color.White,
+                                accentColor = VoiceAccentAmber,
+                                tintColor = if (liveState.isPaused) VoiceAccentAmber else VoiceSilverText,
+                                hardwareBlurEnabled = hardwareBlurEnabled,
                                 testTag = "floating_live_pause_button"
                             )
 
-                            // Center LIVE/STOP reactive optical-glass orb (tap to stop/reconnect, long-press to collapse)
+                            // Center reactive waveform button (tap to stop/reconnect, long-press to collapse)
                             val centerInteraction = remember { MutableInteractionSource() }
                             val isActive = liveState.isConnected || liveState.status == LiveSessionStatus.CONNECTING
                             Box(
                                 modifier = Modifier
-                                    .tactilePressScale(0.90f, centerInteraction)
-                                    .size(52.dp)
-                                    .drawWithCache {
-                                        val r = size.minDimension / 2f
-                                        val c = Offset(size.width / 2f, size.height / 2f)
-                                        val rimColor = if (isActive) GeminiCrimson else GeminiCyan
-                                        val rim = Brush.linearGradient(
-                                            colors = listOf(
-                                                Color.White.copy(alpha = 0.80f),
-                                                rimColor.copy(alpha = 0.72f),
-                                                statusAccent.copy(alpha = 0.48f),
-                                                Color.White.copy(alpha = 0.36f)
-                                            ),
-                                            start = Offset(0f, 0f),
-                                            end = Offset(size.width, size.height)
-                                        )
-                                        val strokePx = 1.4.dp.toPx()
-                                        onDrawBehind {
-                                            drawCircle(
-                                                color = Color(0xFF0A101E).copy(alpha = 0.72f),
-                                                radius = r,
-                                                center = c
-                                            )
-                                            drawCircle(
-                                                brush = rim,
-                                                radius = r - strokePx / 2f,
-                                                center = c,
-                                                style = Stroke(width = strokePx)
-                                            )
-                                        }
-                                    }
+                                    .tactilePressScale(0.91f, centerInteraction)
+                                    .size(48.dp)
                                     .clip(CircleShape)
+                                    .liquidGlassSurface(
+                                        cornerRadius = 24.dp,
+                                        tintColor = VoiceGlassDarkFill,
+                                        tintAlpha = if (hardwareBlurEnabled) 0.56f else 0.78f,
+                                        highlightAccent = if (isActive) VoiceAccentRed else VoiceAccentBlue,
+                                        highlightStrength = 0.36f
+                                    )
                                     .semantics {
                                         contentDescription = if (isActive) {
-                                            "Stop Gemini Live session. Long press to collapse floating dock."
+                                            "Stop Voice Control session. Long press to minimize HUD."
                                         } else {
-                                            "Reconnect Gemini Live session"
+                                            "Reconnect Voice Control session"
                                         }
                                     }
                                     .combinedClickable(
                                         role = Role.Button,
                                         interactionSource = centerInteraction,
-                                        indication = ripple(bounded = true, color = if (isActive) GeminiCrimson else GeminiCyan),
+                                        indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.45f)),
                                         onClick = {
                                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             onStopOrReconnect()
@@ -510,51 +482,56 @@ fun FloatingGeminiLiveDockContent(
                                     .testTag("floating_live_center_button"),
                                 contentAlignment = Alignment.Center
                             ) {
-                                GeminiLiveFluidOrb(
+                                VoiceControlVisualizer(
                                     status = liveState.status,
                                     inputLevel = liveState.inputAudioLevel,
                                     outputLevel = liveState.outputAudioLevel,
                                     activeToolName = null,
-                                    size = 44.dp
+                                    size = 40.dp,
+                                    compact = true
                                 )
                                 if (isActive) {
                                     Box(
                                         modifier = Modifier
-                                            .size(16.dp)
+                                            .align(Alignment.BottomEnd)
+                                            .padding(3.dp)
+                                            .size(14.dp)
                                             .clip(CircleShape)
-                                            .background(Color(0xB8090D16)),
+                                            .background(Color(0xD60C1018)),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Icon(
                                             imageVector = Icons.Default.Close,
                                             contentDescription = null,
-                                            tint = GeminiCrimson,
-                                            modifier = Modifier.size(11.dp)
+                                            tint = VoiceAccentRed,
+                                            modifier = Modifier.size(9.dp)
                                         )
                                     }
                                 }
                             }
 
-                            OpticalGlassLensButton(
+                            LiquidGlassIconButton(
                                 icon = Icons.Default.Keyboard,
-                                contentDescription = "Toggle Quick Silent Text Input",
+                                contentDescription = "Toggle silent text input",
                                 onClick = { onSetTextInputExpanded(!textInputExpanded) },
-                                size = 44.dp,
+                                size = 42.dp,
                                 iconSize = 18.dp,
                                 active = textInputExpanded,
-                                accentColor = GeminiViolet,
+                                accentColor = VoiceAccentBlue,
+                                hardwareBlurEnabled = hardwareBlurEnabled,
                                 testTag = "floating_live_text_button"
                             )
 
-                            OpticalGlassLensButton(
+                            LiquidGlassIconButton(
                                 icon = if (liveState.speakerMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
                                 contentDescription = if (liveState.speakerMuted) "Unmute Speaker" else "Mute Speaker",
                                 onClick = onToggleSpeakerMute,
-                                size = 44.dp,
+                                size = 42.dp,
                                 iconSize = 18.dp,
                                 active = liveState.speakerMuted,
-                                accentColor = GeminiAmber,
-                                tintColor = if (liveState.speakerMuted) GeminiAmber else Color.White,
+                                accentColor = VoiceAccentAmber,
+                                tintColor = if (liveState.speakerMuted) VoiceAccentAmber else VoiceSilverText,
+                                hardwareBlurEnabled = hardwareBlurEnabled,
                                 testTag = "floating_live_speaker_button"
                             )
                         }

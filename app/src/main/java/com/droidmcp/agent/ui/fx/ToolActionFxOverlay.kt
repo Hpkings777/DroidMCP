@@ -168,6 +168,7 @@ class ToolActionFxOverlayController @Inject constructor(
                 OVERLAY_FLAGS,
                 PixelFormat.TRANSLUCENT
             ).apply {
+                title = com.droidmcp.agent.accessibility.McpAccessibilityService.OVERLAY_TITLE_ACTION_FX
                 gravity = Gravity.TOP or Gravity.START
                 x = 0
                 y = 0

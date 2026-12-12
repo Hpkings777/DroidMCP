@@ -29,11 +29,13 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.droidmcp.agent.security.AgentActivityBus
+import com.droidmcp.agent.service.GeminiLiveFloatingDockController
 import com.droidmcp.agent.service.McpNotificationListenerService
 import com.droidmcp.agent.ui.fx.FxRect
 import com.droidmcp.agent.ui.fx.NavCueKind
 import com.droidmcp.agent.ui.fx.SystemPulseKind
 import com.droidmcp.agent.ui.fx.ToolActionFxBus
+import dagger.Lazy
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -80,7 +82,8 @@ class DeviceAutomationBridge @Inject constructor(
     private val treeSerializer: AccessibilityTreeSerializer,
     private val systemDeviceTools: SystemDeviceTools,
     private val actionFxBus: ToolActionFxBus,
-    private val activityBus: AgentActivityBus
+    private val activityBus: AgentActivityBus,
+    private val floatingDockController: Lazy<GeminiLiveFloatingDockController>
 ) : DeviceToolExecutor {
 
     private val json = Json {
@@ -180,7 +183,7 @@ class DeviceAutomationBridge @Inject constructor(
     private fun getCurrentActivity(): ToolExecutionResult {
         val svc = requireAccessibilityService()
             ?: return errorResult("ERR_ACCESSIBILITY_DISABLED: Enable DroidMCP Accessibility Service in Android Settings.")
-        val windows = runCatching { svc.windows.orEmpty() }.getOrDefault(emptyList())
+        val windows = svc.getFilteredWindows()
         val activeWindow = windows.firstOrNull {
             it.isActive && it.type == AccessibilityWindowInfo.TYPE_APPLICATION
         } ?: windows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
@@ -416,14 +419,27 @@ class DeviceAutomationBridge @Inject constructor(
         val crop = parseCropRect(args)
         val maxDimension = args.intArgOrNull("max_dimension")?.coerceIn(128, 4096)
 
-        // Temporarily hide AgentPill (alpha = 0f) during capture so it never obscures top UI elements.
-        // 48ms (~3 frames at 60Hz) guarantees SurfaceFlinger composites the hidden frame before capture.
-        activityBus.setTemporarilyHidden(true)
-        val captureResult = try {
-            delay(48L)
-            svc.captureScreenshotBitmap()
-        } finally {
-            activityBus.setTemporarilyHidden(false)
+        // Zero-flicker Android 14+ per-window capture: SurfaceFlinger renders only the active
+        // target app window, automatically excluding DroidMCP overlays with zero alpha blink.
+        val windowCaptureResult = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            svc.findActiveAppWindowId()?.let { windowId ->
+                svc.captureWindowScreenshotBitmap(windowId)
+            }
+        } else {
+            null
+        }
+
+        val captureResult = if (windowCaptureResult != null && windowCaptureResult.isSuccess) {
+            windowCaptureResult
+        } else {
+            // Fallback for Android 11-13 or multi-window / secure window edge cases
+            activityBus.setTemporarilyHidden(true)
+            try {
+                delay(48L)
+                svc.captureScreenshotBitmap()
+            } finally {
+                activityBus.setTemporarilyHidden(false)
+            }
         }
         val rawBitmap = captureResult.getOrElse { err ->
             return errorResult("ERR_SCREENSHOT_FAILED: ${err.message}")
@@ -641,7 +657,9 @@ class DeviceAutomationBridge @Inject constructor(
         }
         val stroke = GestureDescription.StrokeDescription(path, 0L, 55L)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        return svc.dispatchGestureSuspend(gesture)
+        return floatingDockController.get().withAgentGesturePassthrough(listOf(x to y)) {
+            svc.dispatchGestureSuspend(gesture)
+        }
     }
 
     private fun resolveTargetPoint(args: JsonObject): Pair<Float, Float>? {
@@ -693,7 +711,9 @@ class DeviceAutomationBridge @Inject constructor(
             .addStroke(stroke1)
             .addStroke(stroke2)
             .build()
-        val ok = svc.dispatchGestureSuspend(gesture)
+        val ok = floatingDockController.get().withAgentGesturePassthrough(listOf(x to y)) {
+            svc.dispatchGestureSuspend(gesture)
+        }
         if (ok) invalidateUiTreeState()
         return if (ok) {
             textResult(
@@ -723,7 +743,9 @@ class DeviceAutomationBridge @Inject constructor(
         }
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        val ok = svc.dispatchGestureSuspend(gesture, timeoutMs = durationMs + 3_000L)
+        val ok = floatingDockController.get().withAgentGesturePassthrough(listOf(x to y)) {
+            svc.dispatchGestureSuspend(gesture, timeoutMs = durationMs + 3_000L)
+        }
         if (ok) invalidateUiTreeState()
         return if (ok) {
             textResult(
@@ -782,7 +804,11 @@ class DeviceAutomationBridge @Inject constructor(
         }
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        val ok = svc.dispatchGestureSuspend(gesture, timeoutMs = durationMs + 3_000L)
+        val ok = floatingDockController.get().withAgentGesturePassthrough(
+            listOf(startX to startY, controlX to controlY, endX to endY)
+        ) {
+            svc.dispatchGestureSuspend(gesture, timeoutMs = durationMs + 3_000L)
+        }
         if (ok) invalidateUiTreeState()
         return if (ok) {
             textResult(
@@ -896,14 +922,18 @@ class DeviceAutomationBridge @Inject constructor(
                     targetNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                 } else {
                     // Fallback tap to focus custom view / WebView input
+                    val tapX = bounds.centerX.toFloat()
+                    val tapY = bounds.centerY.toFloat()
                     val tapPath = Path().apply {
-                        moveTo(bounds.centerX.toFloat(), bounds.centerY.toFloat())
+                        moveTo(tapX, tapY)
                     }
-                    svc.dispatchGestureSuspend(
-                        GestureDescription.Builder()
-                            .addStroke(GestureDescription.StrokeDescription(tapPath, 0L, 45L))
-                            .build()
-                    )
+                    floatingDockController.get().withAgentGesturePassthrough(listOf(tapX to tapY)) {
+                        svc.dispatchGestureSuspend(
+                            GestureDescription.Builder()
+                                .addStroke(GestureDescription.StrokeDescription(tapPath, 0L, 45L))
+                                .build()
+                        )
+                    }
                 }
                 delay(150L)
             }

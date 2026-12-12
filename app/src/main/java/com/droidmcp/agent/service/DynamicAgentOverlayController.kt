@@ -166,6 +166,7 @@ class DynamicAgentOverlayController @Inject constructor(
                 computeOverlayWindowFlags(isInteractive = initiallyInteractive),
                 PixelFormat.TRANSLUCENT
             ).apply {
+                title = com.droidmcp.agent.accessibility.McpAccessibilityService.OVERLAY_TITLE_DYNAMIC_PILL
                 gravity = gravityForPosition(cfg.pillAnchorPosition)
                 x = geometry.horizontalOffsetPx
                 y = geometry.topOffsetPx
