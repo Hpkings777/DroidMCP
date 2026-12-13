@@ -83,7 +83,8 @@ class GeminiLiveFloatingDockController @Inject constructor(
     private val geminiLiveController: Lazy<GeminiLiveSessionController>,
     private val configStore: SecureConfigStore,
     private val sensitiveOverlayGuard: SensitiveOverlayGuard,
-    private val activityBus: AgentActivityBus
+    private val activityBus: AgentActivityBus,
+    private val dynamicOverlayController: Lazy<DynamicAgentOverlayController>
 ) {
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -248,10 +249,15 @@ class GeminiLiveFloatingDockController @Inject constructor(
                         val textExpanded by _textInputExpanded.collectAsState()
                         val hidden by activityBus.temporarilyHidden.collectAsState()
                         val pillState by activityBus.pillState.collectAsState()
-                        val pendingHitl = pillState as? AgentPillState.AwaitingHitl
+                        val topPillAttached by dynamicOverlayController.get().isOverlayAttached.collectAsState()
+                        val pendingHitl = resolveFallbackHitl(
+                            pillState = pillState,
+                            isTopPillAttached = topPillAttached
+                        )
 
                         FloatingGeminiLiveDockContent(
                             liveState = liveState,
+                            audioLevelsFlow = geminiLiveController.get().audioLevels,
                             collapsed = collapsed,
                             textInputExpanded = textExpanded,
                             pendingHitl = pendingHitl,
@@ -515,6 +521,16 @@ class GeminiLiveFloatingDockController @Inject constructor(
             !isInGeminiLiveScreen &&
             !isSensitiveForeground &&
             canDrawOverlays
+
+        /**
+         * Single authoritative HITL surface: suppress the floating dock's fallback HITL pill
+         * whenever the top [DynamicAgentOverlayController] (`AgentPill`) is attached & active.
+         */
+        fun resolveFallbackHitl(
+            pillState: AgentPillState,
+            isTopPillAttached: Boolean
+        ): AgentPillState.AwaitingHitl? =
+            if (isTopPillAttached) null else (pillState as? AgentPillState.AwaitingHitl)
 
         /**
          * Tight non-blocking flags at rest:

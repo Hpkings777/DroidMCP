@@ -32,6 +32,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -58,9 +59,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -92,7 +93,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.droidmcp.agent.domain.AgentPillState
@@ -335,28 +335,13 @@ fun AgentPill(
         remember(staticAlpha) { mutableFloatStateOf(staticAlpha) }
     }
 
-    val expandSpring = remember(reducedMotion) {
-        if (reducedMotion) {
-            snap<IntSize>()
-        } else {
-            spring<IntSize>(dampingRatio = 0.74f, stiffness = 420f)
-        }
-    }
-    val collapseSpring = remember(reducedMotion) {
-        if (reducedMotion) {
-            snap<IntSize>()
-        } else {
-            spring<IntSize>(dampingRatio = 0.88f, stiffness = 560f)
-        }
-    }
-
     val contentAlign = when (cutoutGeometry.anchorPosition) {
         PillAnchorPosition.TOP_LEFT -> Alignment.TopStart
         PillAnchorPosition.TOP_RIGHT -> Alignment.TopEnd
         PillAnchorPosition.TOP_CENTER -> Alignment.TopCenter
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .widthIn(max = PillTheme.MaxPillWidthDp + 20.dp)
             .graphicsLayer { clip = false }
@@ -364,6 +349,12 @@ fun AgentPill(
             .testTag("agent_pill_root"),
         contentAlignment = contentAlign
     ) {
+        val hitlCardWidth = if (maxWidth.value.isFinite() && maxWidth > 0.dp) {
+            (maxWidth - 4.dp).coerceAtMost(320.dp).coerceAtLeast(248.dp)
+        } else {
+            320.dp
+        }
+
         Box(
             modifier = Modifier
                 .widthIn(max = PillTheme.MaxPillWidthDp)
@@ -388,6 +379,7 @@ fun AgentPill(
                 }
                 .drawBehind {
                     // Draw-phase-only OLED shell + luminous rim (zero per-frame Brush allocs)
+                    if (size.width <= 1f || size.height <= 1f) return@drawBehind
                     val cornerPx = cornerRadiusState.value.toPx().coerceAtMost(size.minDimension / 2f)
                     val cr = CornerRadius(cornerPx, cornerPx)
                     drawRoundRect(
@@ -413,7 +405,7 @@ fun AgentPill(
                     drawRoundRect(
                         color = rimColor,
                         topLeft = Offset(inset, inset),
-                        size = Size(size.width - strokePx, size.height - strokePx),
+                        size = Size((size.width - strokePx).coerceAtLeast(0f), (size.height - strokePx).coerceAtLeast(0f)),
                         cornerRadius = CornerRadius((cornerPx - inset).coerceAtLeast(0f)),
                         style = Stroke(width = strokePx)
                     )
@@ -435,21 +427,19 @@ fun AgentPill(
                     val contentTransition = if (reducedMotion) {
                         EnterTransition.None togetherWith ExitTransition.None
                     } else {
-                        val enterDelay = if (isExpanding) 55 else 30
-                        (fadeIn(animationSpec = tween(durationMillis = 155, delayMillis = enterDelay)) +
+                        (fadeIn(animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing)) +
                             scaleIn(
-                                initialScale = if (isExpanding) 0.93f else 0.97f,
+                                initialScale = if (isExpanding) 0.95f else 0.97f,
                                 animationSpec = tween(
-                                    durationMillis = 180,
-                                    delayMillis = enterDelay,
-                                    easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+                                    durationMillis = 175,
+                                    easing = FastOutSlowInEasing
                                 )
-                            )) togetherWith fadeOut(animationSpec = tween(durationMillis = 80))
+                            )) togetherWith fadeOut(animationSpec = tween(durationMillis = 95))
                     }
+                    // Snap window container bounds immediately (zero per-frame WindowManager relayout jitter)
+                    // while the inner content fades and scales cleanly at 60/120fps.
                     contentTransition.using(
-                        SizeTransform(clip = false) { _, _ ->
-                            if (isExpanding) expandSpring else collapseSpring
-                        }
+                        SizeTransform(clip = false) { _, _ -> snap() }
                     )
                 },
                 contentAlignment = contentAlign,
@@ -488,6 +478,7 @@ fun AgentPill(
                             request = pill.request,
                             colors = colors,
                             accentColor = targetAccent,
+                            cardWidth = hitlCardWidth,
                             reducedMotion = reducedMotion,
                             onDecision = { decision ->
                                 hitlAnswered = true
@@ -905,12 +896,13 @@ private fun AwaitingHitlCompactCardContent(
     request: HitlRequest,
     colors: PillColors,
     accentColor: Color,
+    cardWidth: Dp,
     reducedMotion: Boolean,
     onDecision: (HitlDecision) -> Unit
 ) {
     Column(
         modifier = Modifier
-            .fillMaxWidth()
+            .width(cardWidth)
             .padding(horizontal = 14.dp, vertical = 12.dp)
             .testTag("agent_pill_hitl")
     ) {
@@ -1148,23 +1140,38 @@ private fun HitlCountdownRing(
     trackColor: Color,
     reducedMotion: Boolean
 ) {
-    val remainingFractionState = remember(requestId) { mutableFloatStateOf(1f) }
     val clampedTimeoutSec = timeoutSec.coerceAtLeast(1)
+    // Native 60/120fps draw-phase-only arc animation (0 recompositions during countdown)
+    val sweepFraction = remember(requestId, clampedTimeoutSec) { Animatable(1f) }
+    var remainingSeconds by remember(requestId, clampedTimeoutSec) {
+        mutableIntStateOf(clampedTimeoutSec)
+    }
 
-    LaunchedEffect(requestId) {
-        val totalMs = clampedTimeoutSec * 1_000L
-        val started = System.currentTimeMillis()
-        val tickMs = if (reducedMotion) 250L else 50L
-        while (remainingFractionState.floatValue > 0f) {
-            val elapsed = System.currentTimeMillis() - started
-            remainingFractionState.floatValue = (1f - elapsed.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f)
-            delay(tickMs)
+    LaunchedEffect(requestId, clampedTimeoutSec, reducedMotion) {
+        sweepFraction.snapTo(1f)
+        if (!reducedMotion) {
+            sweepFraction.animateTo(
+                targetValue = 0f,
+                animationSpec = tween(
+                    durationMillis = clampedTimeoutSec * 1_000,
+                    easing = LinearEasing
+                )
+            )
         }
     }
 
-    val remainingSeconds by remember(requestId, clampedTimeoutSec) {
-        derivedStateOf {
-            kotlin.math.ceil(remainingFractionState.floatValue * clampedTimeoutSec).toInt().coerceAtLeast(0)
+    // Text label updates strictly at most once per second (1Hz)
+    LaunchedEffect(requestId, clampedTimeoutSec, reducedMotion) {
+        remainingSeconds = clampedTimeoutSec
+        val started = System.currentTimeMillis()
+        while (remainingSeconds > 0) {
+            delay(1_000L)
+            val elapsedSec = ((System.currentTimeMillis() - started) / 1_000L).toInt()
+            val next = (clampedTimeoutSec - elapsedSec).coerceAtLeast(0)
+            remainingSeconds = next
+            if (reducedMotion) {
+                sweepFraction.snapTo(next.toFloat() / clampedTimeoutSec.toFloat())
+            }
         }
     }
 
@@ -1175,9 +1182,10 @@ private fun HitlCountdownRing(
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
+            if (size.width <= 1f || size.height <= 1f) return@Canvas
             val strokePx = 2.4.dp.toPx()
             val inset = strokePx / 2f
-            val arcSize = Size(size.width - strokePx, size.height - strokePx)
+            val arcSize = Size((size.width - strokePx).coerceAtLeast(0f), (size.height - strokePx).coerceAtLeast(0f))
             drawArc(
                 color = trackColor,
                 startAngle = -90f,
@@ -1190,7 +1198,7 @@ private fun HitlCountdownRing(
             drawArc(
                 color = accentColor,
                 startAngle = -90f,
-                sweepAngle = 360f * remainingFractionState.floatValue,
+                sweepAngle = 360f * sweepFraction.value.coerceIn(0f, 1f),
                 useCenter = false,
                 topLeft = Offset(inset, inset),
                 size = arcSize,

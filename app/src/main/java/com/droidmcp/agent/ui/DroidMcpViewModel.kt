@@ -26,6 +26,7 @@ import com.droidmcp.agent.domain.TunnelProviderType
 import com.droidmcp.agent.domain.TunnelState
 import com.droidmcp.agent.domain.VoiceBehaviorPreset
 import com.droidmcp.agent.domain.WakeLockMode
+import com.droidmcp.agent.live.AudioLevelSnapshot
 import com.droidmcp.agent.live.GeminiLiveSessionController
 import com.droidmcp.agent.live.GeminiLiveUiState
 import com.droidmcp.agent.mcp.MacroRecorder
@@ -117,6 +118,7 @@ class DroidMcpViewModel @Inject constructor(
     val isActionFxOverlayAttached: StateFlow<Boolean> = actionFxOverlayController.isArmed
     val trafficEvents: StateFlow<List<McpTrafficEvent>> = trafficBus.events
     val geminiLiveState: StateFlow<GeminiLiveUiState> = geminiLiveController.uiState
+    val geminiLiveAudioLevels: StateFlow<AudioLevelSnapshot> = geminiLiveController.audioLevels
 
     val toolPolicies: StateFlow<List<ToolPolicyEntity>> = policyRepository.toolPolicies
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())

@@ -49,6 +49,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -117,7 +118,7 @@ fun SafetyAndProMcpSection(
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = palette.signalRed,
-                        contentColor = Color.White
+                        contentColor = if (palette.signalRed.luminance() > 0.5f) Color(0xFF09090B) else Color(0xFFFFFFFF)
                     ),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier

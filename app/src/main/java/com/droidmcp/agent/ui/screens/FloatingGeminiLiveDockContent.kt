@@ -2,8 +2,10 @@ package com.droidmcp.agent.ui.screens
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -25,6 +27,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -89,12 +92,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.droidmcp.agent.domain.AgentPillState
 import com.droidmcp.agent.domain.HitlDecision
+import com.droidmcp.agent.live.AudioLevelSnapshot
 import com.droidmcp.agent.live.GeminiLiveUiState
 import com.droidmcp.agent.live.InstantScreenAction
 import com.droidmcp.agent.live.LiveSessionStatus
 import com.droidmcp.agent.ui.theme.tactilePressScale
 import com.example.ui.theme.JetBrainsMonoFamily
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 
 /**
  * Crisp frosted optical-glass Floating Voice Control HUD rendered over a sharp, unblurred screen.
@@ -113,6 +118,7 @@ fun FloatingGeminiLiveDockContent(
     liveState: GeminiLiveUiState,
     collapsed: Boolean,
     textInputExpanded: Boolean,
+    audioLevelsFlow: StateFlow<AudioLevelSnapshot>? = null,
     pendingHitl: AgentPillState.AwaitingHitl? = null,
     onToggleCollapsed: () -> Unit,
     onSetTextInputExpanded: (Boolean) -> Unit,
@@ -165,19 +171,20 @@ fun FloatingGeminiLiveDockContent(
         }
     }
 
+    val voicePalette = rememberVoiceGlassPalette()
     val statusAccent = when {
-        liveState.isPttHolding -> VoiceAccentTeal
-        liveState.liveWatchEnabled -> VoiceAccentTeal
-        liveState.status == LiveSessionStatus.SPEAKING -> VoiceAccentTeal
-        liveState.status == LiveSessionStatus.LISTENING -> VoiceAccentBlue
-        liveState.status == LiveSessionStatus.EXECUTING_TOOL -> VoiceAccentMint
-        liveState.status == LiveSessionStatus.CONNECTING -> VoiceSilverText
-        liveState.status == LiveSessionStatus.PAUSED -> VoiceAccentAmber
-        liveState.status == LiveSessionStatus.ERROR -> VoiceAccentRed
-        else -> VoiceSilverText
+        liveState.isPttHolding -> voicePalette.accentTeal
+        liveState.liveWatchEnabled -> voicePalette.accentTeal
+        liveState.status == LiveSessionStatus.SPEAKING -> voicePalette.accentTeal
+        liveState.status == LiveSessionStatus.LISTENING -> voicePalette.accentBlue
+        liveState.status == LiveSessionStatus.EXECUTING_TOOL -> voicePalette.accentMint
+        liveState.status == LiveSessionStatus.CONNECTING -> voicePalette.primaryText
+        liveState.status == LiveSessionStatus.PAUSED -> voicePalette.accentAmber
+        liveState.status == LiveSessionStatus.ERROR -> voicePalette.accentRed
+        else -> voicePalette.primaryText
     }
 
-    val hudTintAlpha = 0.88f
+    val hudTintAlpha = if (voicePalette.isDark) 0.88f else 0.94f
 
     AnimatedContent(
         targetState = collapsed,
@@ -206,8 +213,8 @@ fun FloatingGeminiLiveDockContent(
                 ) {
                     LiquidGlassCard(
                         cornerRadius = 20.dp,
-                        accentColor = VoiceAccentBlue,
-                        tintAlphaOverride = 0.92f,
+                        accentColor = voicePalette.accentBlue,
+                        tintAlphaOverride = if (voicePalette.isDark) 0.92f else 0.96f,
                         modifier = Modifier
                             .widthIn(min = 216.dp, max = 264.dp)
                             .testTag("floating_instant_actions_menu")
@@ -229,7 +236,7 @@ fun FloatingGeminiLiveDockContent(
                                         fontWeight = FontWeight.Bold,
                                         letterSpacing = 0.7.sp
                                     ),
-                                    color = VoiceMutedText
+                                    color = voicePalette.mutedText
                                 )
                                 val openFullInteraction = remember { MutableInteractionSource() }
                                 Box(
@@ -238,7 +245,7 @@ fun FloatingGeminiLiveDockContent(
                                         .combinedClickable(
                                             role = Role.Button,
                                             interactionSource = openFullInteraction,
-                                            indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.35f)),
+                                            indication = ripple(bounded = true, color = voicePalette.rippleColor),
                                             onClick = {
                                                 miniActionsMenuOpen = false
                                                 onOpenLiveScreen()
@@ -254,7 +261,7 @@ fun FloatingGeminiLiveDockContent(
                                             fontSize = 8.5.sp,
                                             fontWeight = FontWeight.Bold
                                         ),
-                                        color = VoiceAccentBlue
+                                        color = voicePalette.accentBlue
                                     )
                                 }
                             }
@@ -265,7 +272,7 @@ fun FloatingGeminiLiveDockContent(
                                 InstantActionPill(
                                     icon = Icons.Default.AutoAwesome,
                                     label = InstantScreenAction.SUMMARIZE.label,
-                                    accent = VoiceAccentBlue,
+                                    accent = voicePalette.accentBlue,
                                     testTag = "instant_action_summarize",
                                     onClick = {
                                         miniActionsMenuOpen = false
@@ -275,7 +282,7 @@ fun FloatingGeminiLiveDockContent(
                                 InstantActionPill(
                                     icon = Icons.Default.Translate,
                                     label = InstantScreenAction.TRANSLATE.label,
-                                    accent = VoiceAccentTeal,
+                                    accent = voicePalette.accentTeal,
                                     testTag = "instant_action_translate",
                                     onClick = {
                                         miniActionsMenuOpen = false
@@ -285,7 +292,7 @@ fun FloatingGeminiLiveDockContent(
                                 InstantActionPill(
                                     icon = Icons.AutoMirrored.Filled.Reply,
                                     label = InstantScreenAction.DRAFT_REPLY.label,
-                                    accent = VoiceAccentMint,
+                                    accent = voicePalette.accentMint,
                                     testTag = "instant_action_draft_reply",
                                     onClick = {
                                         miniActionsMenuOpen = false
@@ -295,7 +302,7 @@ fun FloatingGeminiLiveDockContent(
                                 InstantActionPill(
                                     icon = Icons.Default.ContentPasteSearch,
                                     label = InstantScreenAction.EXTRACT_DETAILS.label,
-                                    accent = VoiceAccentAmber,
+                                    accent = voicePalette.accentAmber,
                                     testTag = "instant_action_extract",
                                     onClick = {
                                         miniActionsMenuOpen = false
@@ -325,7 +332,7 @@ fun FloatingGeminiLiveDockContent(
                         .clip(CircleShape)
                         .liquidGlassSurface(
                             cornerRadius = 27.dp,
-                            tintColor = VoiceGlassDarkFill,
+                            tintColor = voicePalette.glassFill,
                             tintAlpha = hudTintAlpha,
                             highlightAccent = statusAccent,
                             highlightStrength = 0.36f
@@ -334,7 +341,7 @@ fun FloatingGeminiLiveDockContent(
                         .combinedClickable(
                             role = Role.Button,
                             interactionSource = miniInteraction,
-                            indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.45f)),
+                            indication = ripple(bounded = true, color = voicePalette.rippleColor),
                             onClick = {
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 if (miniActionsMenuOpen) {
@@ -357,7 +364,8 @@ fun FloatingGeminiLiveDockContent(
                         outputLevel = liveState.outputAudioLevel,
                         activeToolName = null,
                         size = 42.dp,
-                        compact = true
+                        compact = true,
+                        audioLevelsFlow = audioLevelsFlow
                     )
                     if (liveState.liveWatchEnabled) {
                         Box(
@@ -366,7 +374,7 @@ fun FloatingGeminiLiveDockContent(
                                 .padding(6.dp)
                                 .size(8.dp)
                                 .clip(CircleShape)
-                                .background(VoiceAccentTeal)
+                                .background(voicePalette.accentTeal)
                         )
                     }
                 }
@@ -379,11 +387,13 @@ fun FloatingGeminiLiveDockContent(
                     .padding(horizontal = 6.dp, vertical = 4.dp)
                     .testTag("floating_live_dock")
             ) {
-                // High-priority HITL Approval Pill for sensitive actions (send/pay/delete/etc.)
+                // Fallback HITL Approval Pill (only shown when top AgentPill overlay is disabled/detached)
                 AnimatedVisibility(
                     visible = pendingHitl != null,
-                    enter = fadeIn() + scaleIn(initialScale = 0.94f) + expandVertically(),
-                    exit = fadeOut() + scaleOut(targetScale = 0.94f) + shrinkVertically()
+                    enter = fadeIn(tween(150, easing = FastOutSlowInEasing)) +
+                        scaleIn(initialScale = 0.95f, animationSpec = tween(165, easing = FastOutSlowInEasing)),
+                    exit = fadeOut(tween(100)) +
+                        scaleOut(targetScale = 0.95f, animationSpec = tween(100))
                 ) {
                     pendingHitl?.let { FloatingHitlApprovalPill(hitl = it) }
                 }
@@ -396,8 +406,8 @@ fun FloatingGeminiLiveDockContent(
                 ) {
                     LiquidGlassCard(
                         cornerRadius = 999.dp,
-                        accentColor = if (liveState.activeToolName != null) VoiceAccentMint else VoiceAccentBlue,
-                        tintAlphaOverride = 0.86f,
+                        accentColor = if (liveState.activeToolName != null) voicePalette.accentMint else voicePalette.accentBlue,
+                        tintAlphaOverride = if (voicePalette.isDark) 0.86f else 0.94f,
                         modifier = Modifier
                             .widthIn(max = 312.dp)
                             .testTag("floating_live_caption_chip")
@@ -411,7 +421,7 @@ fun FloatingGeminiLiveDockContent(
                                 modifier = Modifier
                                     .size(6.dp)
                                     .clip(CircleShape)
-                                    .background(if (liveState.activeToolName != null) VoiceAccentMint else VoiceAccentTeal)
+                                    .background(if (liveState.activeToolName != null) voicePalette.accentMint else voicePalette.accentTeal)
                             )
                             Text(
                                 text = liveState.lastCaptionLine,
@@ -419,7 +429,7 @@ fun FloatingGeminiLiveDockContent(
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Medium
                                 ),
-                                color = VoiceSilverText.copy(alpha = 0.92f),
+                                color = voicePalette.primaryText.copy(alpha = 0.92f),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -437,7 +447,7 @@ fun FloatingGeminiLiveDockContent(
                         text = "INTERRUPT",
                         leadingIcon = Icons.Default.StopCircle,
                         onClick = onInterrupt,
-                        accentColor = VoiceAccentAmber,
+                        accentColor = voicePalette.accentAmber,
                         highlighted = true,
                         testTag = "floating_live_interrupt_button"
                     )
@@ -451,8 +461,8 @@ fun FloatingGeminiLiveDockContent(
                 ) {
                     LiquidGlassCard(
                         cornerRadius = 24.dp,
-                        accentColor = VoiceAccentBlue,
-                        tintAlphaOverride = 0.92f,
+                        accentColor = voicePalette.accentBlue,
+                        tintAlphaOverride = if (voicePalette.isDark) 0.92f else 0.96f,
                         modifier = Modifier
                             .widthIn(min = 276.dp, max = 330.dp)
                             .testTag("floating_live_text_bar")
@@ -466,10 +476,10 @@ fun FloatingGeminiLiveDockContent(
                                 onValueChange = { draftPrompt = it },
                                 singleLine = true,
                                 textStyle = MaterialTheme.typography.bodySmall.copy(
-                                    color = VoiceSilverText,
+                                    color = voicePalette.primaryText,
                                     fontSize = 13.sp
                                 ),
-                                cursorBrush = SolidColor(VoiceAccentBlue),
+                                cursorBrush = SolidColor(voicePalette.accentBlue),
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                                 keyboardActions = KeyboardActions(
                                     onSend = {
@@ -486,7 +496,7 @@ fun FloatingGeminiLiveDockContent(
                                         Text(
                                             text = "Send silent command…",
                                             style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
-                                            color = VoiceMutedText
+                                            color = voicePalette.mutedText
                                         )
                                     }
                                     inner()
@@ -512,7 +522,7 @@ fun FloatingGeminiLiveDockContent(
                                 iconSize = 15.dp,
                                 active = draftPrompt.isNotBlank(),
                                 enabled = draftPrompt.isNotBlank(),
-                                accentColor = VoiceAccentBlue,
+                                accentColor = voicePalette.accentBlue,
                                 testTag = "floating_live_send_button"
                             )
                             Spacer(modifier = Modifier.width(4.dp))
@@ -522,7 +532,7 @@ fun FloatingGeminiLiveDockContent(
                                 onClick = { onSetTextInputExpanded(false) },
                                 size = 34.dp,
                                 iconSize = 15.dp,
-                                accentColor = VoiceSilverText,
+                                accentColor = voicePalette.primaryText,
                                 testTag = "floating_live_text_close_button"
                             )
                         }
@@ -565,7 +575,7 @@ fun FloatingGeminiLiveDockContent(
                                     .combinedClickable(
                                         role = Role.Button,
                                         interactionSource = openInteraction,
-                                        indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.35f)),
+                                        indication = ripple(bounded = true, color = voicePalette.rippleColor),
                                         onClick = {
                                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             onOpenLiveScreen()
@@ -577,7 +587,7 @@ fun FloatingGeminiLiveDockContent(
                                 Icon(
                                     imageVector = Icons.Default.OpenInFull,
                                     contentDescription = null,
-                                    tint = VoiceSilverText.copy(alpha = 0.64f),
+                                    tint = voicePalette.primaryText.copy(alpha = 0.68f),
                                     modifier = Modifier.size(13.dp)
                                 )
                             }
@@ -607,7 +617,7 @@ fun FloatingGeminiLiveDockContent(
                                         fontWeight = FontWeight.SemiBold,
                                         letterSpacing = 0.6.sp
                                     ),
-                                    color = VoiceSilverText.copy(alpha = 0.86f),
+                                    color = voicePalette.primaryText.copy(alpha = 0.88f),
                                     maxLines = 1
                                 )
                             }
@@ -620,7 +630,7 @@ fun FloatingGeminiLiveDockContent(
                                     .combinedClickable(
                                         role = Role.Button,
                                         interactionSource = collapseInteraction,
-                                        indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.35f)),
+                                        indication = ripple(bounded = true, color = voicePalette.rippleColor),
                                         onClick = {
                                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             onSetTextInputExpanded(false)
@@ -633,7 +643,7 @@ fun FloatingGeminiLiveDockContent(
                                 Icon(
                                     imageVector = Icons.Default.KeyboardArrowDown,
                                     contentDescription = null,
-                                    tint = VoiceSilverText.copy(alpha = 0.72f),
+                                    tint = voicePalette.primaryText.copy(alpha = 0.74f),
                                     modifier = Modifier.size(16.dp)
                                 )
                             }
@@ -641,20 +651,20 @@ fun FloatingGeminiLiveDockContent(
 
                         // 6 Crisp Minimal Liquid Glass Controls: Mic/PTT, Vision, Center Orb, Pause, Text, Speaker
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             if (liveState.pushToTalkEnabled) {
                                 // Push-to-Talk Hold Mic button
                                 Box(
                                     modifier = Modifier
-                                        .size(42.dp)
+                                        .size(40.dp)
                                         .clip(CircleShape)
                                         .liquidGlassSurface(
-                                            cornerRadius = 21.dp,
-                                            tintColor = VoiceGlassDarkFill,
+                                            cornerRadius = 20.dp,
+                                            tintColor = voicePalette.glassFill,
                                             tintAlpha = 0.82f,
-                                            highlightAccent = if (liveState.isPttHolding) VoiceAccentTeal else VoiceAccentBlue,
+                                            highlightAccent = if (liveState.isPttHolding) voicePalette.accentTeal else voicePalette.accentBlue,
                                             highlightStrength = if (liveState.isPttHolding) 0.56f else 0.24f
                                         )
                                         .semantics { contentDescription = "Hold to talk" }
@@ -677,7 +687,7 @@ fun FloatingGeminiLiveDockContent(
                                     Icon(
                                         imageVector = Icons.Default.Mic,
                                         contentDescription = null,
-                                        tint = if (liveState.isPttHolding) VoiceAccentTeal else VoiceSilverText,
+                                        tint = if (liveState.isPttHolding) voicePalette.accentTeal else voicePalette.primaryText,
                                         modifier = Modifier.size(18.dp)
                                     )
                                 }
@@ -686,11 +696,11 @@ fun FloatingGeminiLiveDockContent(
                                     icon = if (liveState.micMuted) Icons.Default.MicOff else Icons.Default.Mic,
                                     contentDescription = if (liveState.micMuted) "Unmute Microphone" else "Mute Microphone",
                                     onClick = onToggleMicMute,
-                                    size = 42.dp,
+                                    size = 40.dp,
                                     iconSize = 18.dp,
                                     active = liveState.isConnected && !liveState.micMuted && !liveState.isPaused,
-                                    accentColor = if (liveState.micMuted) VoiceAccentAmber else VoiceAccentBlue,
-                                    tintColor = if (liveState.micMuted) VoiceAccentAmber else VoiceSilverText,
+                                    accentColor = if (liveState.micMuted) voicePalette.accentAmber else voicePalette.accentBlue,
+                                    tintColor = if (liveState.micMuted) voicePalette.accentAmber else voicePalette.primaryText,
                                     testTag = "floating_live_mic_button"
                                 )
                             }
@@ -700,13 +710,13 @@ fun FloatingGeminiLiveDockContent(
                             Box(
                                 modifier = Modifier
                                     .tactilePressScale(0.92f, visionInteraction)
-                                    .size(42.dp)
+                                    .size(40.dp)
                                     .clip(CircleShape)
                                     .liquidGlassSurface(
-                                        cornerRadius = 21.dp,
-                                        tintColor = VoiceGlassDarkFill,
+                                        cornerRadius = 20.dp,
+                                        tintColor = voicePalette.glassFill,
                                         tintAlpha = 0.80f,
-                                        highlightAccent = if (liveState.liveWatchEnabled) VoiceAccentTeal else VoiceAccentBlue,
+                                        highlightAccent = if (liveState.liveWatchEnabled) voicePalette.accentTeal else voicePalette.accentBlue,
                                         highlightStrength = if (liveState.liveWatchEnabled) 0.52f else 0.22f
                                     )
                                     .semantics {
@@ -719,7 +729,7 @@ fun FloatingGeminiLiveDockContent(
                                     .combinedClickable(
                                         role = Role.Button,
                                         interactionSource = visionInteraction,
-                                        indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.4f)),
+                                        indication = ripple(bounded = true, color = voicePalette.rippleColor),
                                         onClick = {
                                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             onCaptureScreen()
@@ -735,17 +745,17 @@ fun FloatingGeminiLiveDockContent(
                                 Icon(
                                     imageVector = Icons.Default.RemoveRedEye,
                                     contentDescription = null,
-                                    tint = if (liveState.liveWatchEnabled) VoiceAccentTeal else VoiceSilverText,
+                                    tint = if (liveState.liveWatchEnabled) voicePalette.accentTeal else voicePalette.primaryText,
                                     modifier = Modifier.size(18.dp)
                                 )
                                 if (liveState.liveWatchEnabled) {
                                     Box(
                                         modifier = Modifier
                                             .align(Alignment.TopEnd)
-                                            .padding(7.dp)
+                                            .padding(6.dp)
                                             .size(6.dp)
                                             .clip(CircleShape)
-                                            .background(VoiceAccentTeal)
+                                            .background(voicePalette.accentTeal)
                                     )
                                 }
                             }
@@ -760,10 +770,10 @@ fun FloatingGeminiLiveDockContent(
                                     .clip(CircleShape)
                                     .liquidGlassSurface(
                                         cornerRadius = 23.dp,
-                                        tintColor = VoiceGlassDarkFill,
+                                        tintColor = voicePalette.glassFill,
                                         tintAlpha = 0.80f,
-                                        highlightAccent = if (isActive) VoiceAccentRed else VoiceAccentBlue,
-                                        highlightStrength = 0.36f
+                                        highlightAccent = if (isActive) voicePalette.accentRed else voicePalette.accentBlue,
+                                        highlightStrength = if (isActive) 0.42f else 0.34f
                                     )
                                     .semantics {
                                         contentDescription = if (isActive) {
@@ -775,7 +785,7 @@ fun FloatingGeminiLiveDockContent(
                                     .combinedClickable(
                                         role = Role.Button,
                                         interactionSource = centerInteraction,
-                                        indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.45f)),
+                                        indication = ripple(bounded = true, color = voicePalette.rippleColor),
                                         onClick = {
                                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             onStopOrReconnect()
@@ -795,26 +805,9 @@ fun FloatingGeminiLiveDockContent(
                                     outputLevel = liveState.outputAudioLevel,
                                     activeToolName = null,
                                     size = 38.dp,
-                                    compact = true
+                                    compact = true,
+                                    audioLevelsFlow = audioLevelsFlow
                                 )
-                                if (isActive) {
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.BottomEnd)
-                                            .padding(3.dp)
-                                            .size(14.dp)
-                                            .clip(CircleShape)
-                                            .background(Color(0xD60C1018)),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Close,
-                                            contentDescription = null,
-                                            tint = VoiceAccentRed,
-                                            modifier = Modifier.size(9.dp)
-                                        )
-                                    }
-                                }
                             }
 
                             LiquidGlassIconButton(
@@ -822,11 +815,11 @@ fun FloatingGeminiLiveDockContent(
                                 contentDescription = if (liveState.isPaused) "Resume Voice Control" else "Pause Voice Control",
                                 onClick = onTogglePause,
                                 size = 40.dp,
-                                iconSize = 17.dp,
+                                iconSize = 18.dp,
                                 active = liveState.isPaused,
                                 enabled = liveState.isConnected,
-                                accentColor = VoiceAccentAmber,
-                                tintColor = if (liveState.isPaused) VoiceAccentAmber else VoiceSilverText,
+                                accentColor = voicePalette.accentAmber,
+                                tintColor = if (liveState.isPaused) voicePalette.accentAmber else voicePalette.primaryText,
                                 testTag = "floating_live_pause_button"
                             )
 
@@ -835,9 +828,9 @@ fun FloatingGeminiLiveDockContent(
                                 contentDescription = "Toggle silent text input",
                                 onClick = { onSetTextInputExpanded(!textInputExpanded) },
                                 size = 40.dp,
-                                iconSize = 17.dp,
+                                iconSize = 18.dp,
                                 active = textInputExpanded,
-                                accentColor = VoiceAccentBlue,
+                                accentColor = voicePalette.accentBlue,
                                 testTag = "floating_live_text_button"
                             )
 
@@ -846,10 +839,10 @@ fun FloatingGeminiLiveDockContent(
                                 contentDescription = if (liveState.speakerMuted) "Unmute Speaker" else "Mute Speaker",
                                 onClick = onToggleSpeakerMute,
                                 size = 40.dp,
-                                iconSize = 17.dp,
+                                iconSize = 18.dp,
                                 active = liveState.speakerMuted,
-                                accentColor = VoiceAccentAmber,
-                                tintColor = if (liveState.speakerMuted) VoiceAccentAmber else VoiceSilverText,
+                                accentColor = voicePalette.accentAmber,
+                                tintColor = if (liveState.speakerMuted) voicePalette.accentAmber else voicePalette.primaryText,
                                 testTag = "floating_live_speaker_button"
                             )
                         }
@@ -869,6 +862,7 @@ private fun InstantActionPill(
     testTag: String,
     onClick: () -> Unit
 ) {
+    val voicePalette = rememberVoiceGlassPalette()
     val interaction = remember { MutableInteractionSource() }
     val shape = remember { RoundedCornerShape(12.dp) }
     Row(
@@ -877,7 +871,7 @@ private fun InstantActionPill(
         modifier = Modifier
             .tactilePressScale(0.94f, interaction)
             .clip(shape)
-            .background(accent.copy(alpha = 0.14f))
+            .background(accent.copy(alpha = if (voicePalette.isDark) 0.14f else 0.12f))
             .border(1.dp, accent.copy(alpha = 0.34f), shape)
             .combinedClickable(
                 role = Role.Button,
@@ -900,7 +894,7 @@ private fun InstantActionPill(
                 fontSize = 10.5.sp,
                 fontWeight = FontWeight.SemiBold
             ),
-            color = VoiceSilverText
+            color = voicePalette.primaryText
         )
     }
 }
@@ -910,6 +904,7 @@ private fun InstantActionPill(
 private fun FloatingHitlApprovalPill(
     hitl: AgentPillState.AwaitingHitl
 ) {
+    val voicePalette = rememberVoiceGlassPalette()
     val haptics = LocalHapticFeedback.current
     val approveInteraction = remember { MutableInteractionSource() }
     val blockInteraction = remember { MutableInteractionSource() }
@@ -917,24 +912,27 @@ private fun FloatingHitlApprovalPill(
 
     LiquidGlassCard(
         cornerRadius = 20.dp,
-        accentColor = VoiceAccentAmber,
-        tintAlphaOverride = 0.94f,
+        accentColor = voicePalette.accentAmber,
+        tintAlphaOverride = if (voicePalette.isDark) 0.94f else 0.97f,
         modifier = Modifier
-            .widthIn(min = 248.dp, max = 332.dp)
+            .width(308.dp)
             .testTag("floating_hitl_approval_pill")
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Icon(
                     imageVector = Icons.Default.Shield,
                     contentDescription = "Approval required",
-                    tint = VoiceAccentAmber,
+                    tint = voicePalette.accentAmber,
                     modifier = Modifier.size(15.dp)
                 )
                 Text(
@@ -945,7 +943,7 @@ private fun FloatingHitlApprovalPill(
                         fontWeight = FontWeight.Bold,
                         letterSpacing = 0.6.sp
                     ),
-                    color = VoiceAccentAmber,
+                    color = voicePalette.accentAmber,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -956,11 +954,12 @@ private fun FloatingHitlApprovalPill(
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium
                 ),
-                color = VoiceSilverText,
+                color = voicePalette.primaryText,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -971,12 +970,12 @@ private fun FloatingHitlApprovalPill(
                         .weight(1f)
                         .tactilePressScale(0.95f, blockInteraction)
                         .clip(btnShape)
-                        .background(VoiceAccentRed.copy(alpha = 0.18f))
-                        .border(1.dp, VoiceAccentRed.copy(alpha = 0.45f), btnShape)
+                        .background(voicePalette.accentRed.copy(alpha = if (voicePalette.isDark) 0.18f else 0.12f))
+                        .border(1.dp, voicePalette.accentRed.copy(alpha = 0.45f), btnShape)
                         .combinedClickable(
                             role = Role.Button,
                             interactionSource = blockInteraction,
-                            indication = ripple(bounded = true, color = VoiceAccentRed.copy(alpha = 0.45f)),
+                            indication = ripple(bounded = true, color = voicePalette.accentRed.copy(alpha = 0.45f)),
                             onClick = {
                                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                 hitl.onDecision(HitlDecision.DENY)
@@ -988,7 +987,7 @@ private fun FloatingHitlApprovalPill(
                     Icon(
                         imageVector = Icons.Default.Block,
                         contentDescription = null,
-                        tint = VoiceAccentRed,
+                        tint = voicePalette.accentRed,
                         modifier = Modifier.size(14.dp)
                     )
                     Spacer(modifier = Modifier.width(5.dp))
@@ -999,7 +998,7 @@ private fun FloatingHitlApprovalPill(
                             fontSize = 10.5.sp,
                             fontWeight = FontWeight.Bold
                         ),
-                        color = VoiceAccentRed
+                        color = voicePalette.accentRed
                     )
                 }
 
@@ -1010,12 +1009,12 @@ private fun FloatingHitlApprovalPill(
                         .weight(1f)
                         .tactilePressScale(0.95f, approveInteraction)
                         .clip(btnShape)
-                        .background(VoiceAccentMint.copy(alpha = 0.22f))
-                        .border(1.dp, VoiceAccentMint.copy(alpha = 0.50f), btnShape)
+                        .background(voicePalette.accentMint.copy(alpha = if (voicePalette.isDark) 0.22f else 0.14f))
+                        .border(1.dp, voicePalette.accentMint.copy(alpha = 0.50f), btnShape)
                         .combinedClickable(
                             role = Role.Button,
                             interactionSource = approveInteraction,
-                            indication = ripple(bounded = true, color = VoiceAccentMint.copy(alpha = 0.45f)),
+                            indication = ripple(bounded = true, color = voicePalette.accentMint.copy(alpha = 0.45f)),
                             onClick = {
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 hitl.onDecision(HitlDecision.ALLOW_ONCE)
@@ -1027,7 +1026,7 @@ private fun FloatingHitlApprovalPill(
                     Icon(
                         imageVector = Icons.Default.Check,
                         contentDescription = null,
-                        tint = VoiceAccentMint,
+                        tint = voicePalette.accentMint,
                         modifier = Modifier.size(14.dp)
                     )
                     Spacer(modifier = Modifier.width(5.dp))
@@ -1038,7 +1037,7 @@ private fun FloatingHitlApprovalPill(
                             fontSize = 10.5.sp,
                             fontWeight = FontWeight.Bold
                         ),
-                        color = VoiceAccentMint
+                        color = voicePalette.accentMint
                     )
                 }
             }

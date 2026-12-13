@@ -20,10 +20,12 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -94,7 +96,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -102,6 +104,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -112,6 +115,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.droidmcp.agent.domain.VoiceBehaviorPreset
+import com.droidmcp.agent.live.AudioLevelSnapshot
 import com.droidmcp.agent.live.AudioOutputRoute
 import com.droidmcp.agent.live.GeminiLiveModelInfo
 import com.droidmcp.agent.live.GeminiLiveUiState
@@ -124,13 +128,16 @@ import com.droidmcp.agent.live.VoiceOption
 import com.example.ui.theme.DotoDisplayFamily
 import com.example.ui.theme.JetBrainsMonoFamily
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun GeminiLiveScreen(
     liveState: GeminiLiveUiState,
     savedApiKey: String,
-    bottomBarInsetDp: Int = 86,
+    audioLevelsFlow: StateFlow<AudioLevelSnapshot>? = null,
+    bottomBarInsetDp: Int = 84,
+    showBackButton: Boolean = false,
     onClose: () -> Unit,
     onConnectVoice: () -> Unit,
     onDisconnect: () -> Unit,
@@ -203,15 +210,16 @@ fun GeminiLiveScreen(
         }
     }
 
+    val voicePalette = rememberVoiceGlassPalette()
     val isSessionActive = liveState.isConnected || liveState.status == LiveSessionStatus.CONNECTING
     val statusAccent = when (liveState.status) {
-        LiveSessionStatus.SPEAKING -> VoiceAccentTeal
-        LiveSessionStatus.LISTENING -> VoiceAccentBlue
-        LiveSessionStatus.EXECUTING_TOOL -> VoiceAccentMint
-        LiveSessionStatus.CONNECTING -> VoiceSilverText
-        LiveSessionStatus.PAUSED -> VoiceAccentAmber
-        LiveSessionStatus.ERROR -> VoiceAccentRed
-        LiveSessionStatus.IDLE -> VoiceSilverText
+        LiveSessionStatus.SPEAKING -> voicePalette.accentTeal
+        LiveSessionStatus.LISTENING -> voicePalette.accentBlue
+        LiveSessionStatus.EXECUTING_TOOL -> voicePalette.accentMint
+        LiveSessionStatus.CONNECTING -> voicePalette.primaryText
+        LiveSessionStatus.PAUSED -> voicePalette.accentAmber
+        LiveSessionStatus.ERROR -> voicePalette.accentRed
+        LiveSessionStatus.IDLE -> voicePalette.primaryText
     }
 
     val backdrop = rememberLiquidGlassBackdrop()
@@ -219,7 +227,7 @@ fun GeminiLiveScreen(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(VoiceObsidianBase)
+            .background(voicePalette.backdropBase)
             .testTag("gemini_live_screen"),
         contentAlignment = Alignment.TopCenter
     ) {
@@ -228,43 +236,49 @@ fun GeminiLiveScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .liquidGlassBackdropSource(backdrop)
-                .drawBehind {
-                    if (size.width <= 1f || size.height <= 1f) return@drawBehind
-                    drawRect(
-                        brush = Brush.verticalGradient(
-                            colors = listOf(VoiceObsidianTop, VoiceObsidianBase, VoiceObsidianBottom)
+                .drawWithCache {
+                    if (size.width <= 1f || size.height <= 1f) {
+                        return@drawWithCache onDrawBehind {}
+                    }
+                    val bgBrush = Brush.verticalGradient(
+                        colors = listOf(
+                            voicePalette.backdropTop,
+                            voicePalette.backdropBase,
+                            voicePalette.backdropBottom
                         )
                     )
-                    // Subtle architectural graphite light field so AGSL glass lenses refract real depth
+                    val topCenter = Offset(size.width * 0.50f, size.height * 0.24f)
                     val topRadius = (size.maxDimension * 0.58f).coerceAtLeast(1f)
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                statusAccent.copy(alpha = if (isSessionActive) 0.14f else 0.08f),
-                                Color(0xFF1A2233).copy(alpha = 0.12f),
-                                Color.Transparent
-                            ),
-                            center = Offset(size.width * 0.50f, size.height * 0.24f),
-                            radius = topRadius
+                    val topBrush = Brush.radialGradient(
+                        colors = listOf(
+                            statusAccent.copy(alpha = if (isSessionActive) (if (voicePalette.isDark) 0.14f else 0.10f) else (if (voicePalette.isDark) 0.08f else 0.05f)),
+                            voicePalette.ambientGlowTop.copy(alpha = if (voicePalette.isDark) 0.12f else 0.36f),
+                            Color.Transparent
                         ),
-                        radius = topRadius,
-                        center = Offset(size.width * 0.50f, size.height * 0.24f)
+                        center = topCenter,
+                        radius = topRadius
                     )
+                    val bottomCenter = Offset(size.width * 0.50f, size.height * 0.94f)
                     val bottomRadius = (size.width * 0.85f).coerceAtLeast(1f)
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                Color(0xFF1B2436).copy(alpha = 0.28f),
-                                Color.Transparent
-                            ),
-                            center = Offset(size.width * 0.50f, size.height * 0.94f),
-                            radius = bottomRadius
+                    val bottomBrush = Brush.radialGradient(
+                        colors = listOf(
+                            voicePalette.ambientGlowBottom.copy(alpha = if (voicePalette.isDark) 0.28f else 0.42f),
+                            Color.Transparent
                         ),
-                        radius = bottomRadius,
-                        center = Offset(size.width * 0.50f, size.height * 0.94f)
+                        center = bottomCenter,
+                        radius = bottomRadius
                     )
+                    onDrawBehind {
+                        drawRect(brush = bgBrush)
+                        drawCircle(brush = topBrush, radius = topRadius, center = topCenter)
+                        drawCircle(brush = bottomBrush, radius = bottomRadius, center = bottomCenter)
+                    }
                 }
         )
+
+        val density = LocalDensity.current
+        val imeVisible = WindowInsets.ime.getBottom(density) > 0
+        val effectiveBottomPadding = if (imeVisible) 8.dp else bottomBarInsetDp.coerceAtLeast(10).dp
 
         Column(
             modifier = Modifier
@@ -273,7 +287,7 @@ fun GeminiLiveScreen(
                 .navigationBarsPadding()
                 .imePadding()
                 .widthIn(max = 680.dp)
-                .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = (10 + bottomBarInsetDp).dp),
+                .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = effectiveBottomPadding),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             // 1. Compact Liquid Glass Header Bar with Progressive-Disclosure Voice & Model Pill
@@ -292,15 +306,60 @@ fun GeminiLiveScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                LiquidGlassIconButton(
-                    icon = Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = "Back to Control",
-                    onClick = onClose,
-                    size = 42.dp,
-                    iconSize = 18.dp,
-                    backdrop = backdrop,
-                    testTag = "live_close_button"
-                )
+                if (showBackButton) {
+                    LiquidGlassIconButton(
+                        icon = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Back to Control",
+                        onClick = onClose,
+                        size = 42.dp,
+                        iconSize = 18.dp,
+                        backdrop = backdrop,
+                        testTag = "live_close_button"
+                    )
+                } else {
+                    val badgeLabel = when (liveState.status) {
+                        LiveSessionStatus.SPEAKING,
+                        LiveSessionStatus.LISTENING,
+                        LiveSessionStatus.EXECUTING_TOOL -> "LIVE"
+                        LiveSessionStatus.CONNECTING -> "SYNC"
+                        LiveSessionStatus.PAUSED -> "HOLD"
+                        LiveSessionStatus.ERROR -> "ERR"
+                        LiveSessionStatus.IDLE -> "READY"
+                    }
+                    Row(
+                        modifier = Modifier
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(statusAccent.copy(alpha = if (isSessionActive) 0.16f else 0.10f))
+                            .border(
+                                width = 1.dp,
+                                color = statusAccent.copy(alpha = if (isSessionActive) 0.45f else 0.24f),
+                                shape = RoundedCornerShape(999.dp)
+                            )
+                            .padding(horizontal = 10.dp)
+                            .testTag("live_status_chip"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(statusAccent)
+                        )
+                        Text(
+                            text = badgeLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 9.5.sp,
+                                letterSpacing = 0.5.sp
+                            ),
+                            color = statusAccent,
+                            maxLines = 1
+                        )
+                    }
+                }
 
                 val headerPillInteraction = remember { MutableInteractionSource() }
                 Column(
@@ -313,21 +372,21 @@ fun GeminiLiveScreen(
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
                             .background(
-                                if (setupExpanded || savedApiKey.isBlank()) VoiceAccentBlue.copy(alpha = 0.16f)
-                                else Color.White.copy(alpha = 0.07f)
+                                if (setupExpanded || savedApiKey.isBlank()) voicePalette.accentBlue.copy(alpha = 0.14f)
+                                else voicePalette.subtleSurface
                             )
                             .border(
                                 width = 1.dp,
                                 color = when {
-                                    savedApiKey.isBlank() -> VoiceAccentAmber.copy(alpha = 0.65f)
-                                    setupExpanded -> VoiceAccentBlue.copy(alpha = 0.58f)
-                                    else -> Color.White.copy(alpha = 0.16f)
+                                    savedApiKey.isBlank() -> voicePalette.accentAmber.copy(alpha = 0.65f)
+                                    setupExpanded -> voicePalette.accentBlue.copy(alpha = 0.58f)
+                                    else -> voicePalette.subtleBorder
                                 },
                                 shape = RoundedCornerShape(999.dp)
                             )
                             .clickable(
                                 interactionSource = headerPillInteraction,
-                                indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.35f)),
+                                indication = ripple(bounded = true, color = voicePalette.rippleColor),
                                 onClick = { setupExpanded = !setupExpanded }
                             )
                             .padding(horizontal = 12.dp, vertical = 7.dp)
@@ -339,7 +398,7 @@ fun GeminiLiveScreen(
                             modifier = Modifier
                                 .size(7.dp)
                                 .clip(CircleShape)
-                                .background(if (savedApiKey.isBlank()) VoiceAccentAmber else statusAccent)
+                                .background(if (savedApiKey.isBlank()) voicePalette.accentAmber else statusAccent)
                         )
                         Text(
                             text = "${liveState.selectedVoiceName} • $shortModelLabel",
@@ -348,14 +407,14 @@ fun GeminiLiveScreen(
                                 fontWeight = FontWeight.SemiBold,
                                 fontSize = 11.5.sp
                             ),
-                            color = VoiceSilverText,
+                            color = voicePalette.primaryText,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                         Icon(
                             imageVector = if (setupExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
                             contentDescription = "Voice Control Settings",
-                            tint = VoiceMutedText,
+                            tint = voicePalette.mutedText,
                             modifier = Modifier.size(15.dp)
                         )
                     }
@@ -382,7 +441,7 @@ fun GeminiLiveScreen(
                         size = 42.dp,
                         iconSize = 18.dp,
                         active = liveState.audioRoute == AudioOutputRoute.BLUETOOTH || liveState.bluetoothAvailable,
-                        accentColor = if (liveState.audioRoute == AudioOutputRoute.BLUETOOTH) VoiceAccentTeal else VoiceAccentBlue,
+                        accentColor = if (liveState.audioRoute == AudioOutputRoute.BLUETOOTH) voicePalette.accentTeal else voicePalette.accentBlue,
                         backdrop = backdrop,
                         testTag = "live_audio_route_button"
                     )
@@ -404,7 +463,7 @@ fun GeminiLiveScreen(
                             size = 42.dp,
                             iconSize = 18.dp,
                             active = setupExpanded || savedApiKey.isBlank(),
-                            accentColor = if (savedApiKey.isBlank()) VoiceAccentAmber else VoiceAccentBlue,
+                            accentColor = if (savedApiKey.isBlank()) voicePalette.accentAmber else voicePalette.accentBlue,
                             backdrop = backdrop,
                             testTag = "live_settings_button"
                         )
@@ -481,7 +540,7 @@ fun GeminiLiveScreen(
                         text = "VOICE: ${liveState.selectedVoiceName.uppercase()} • RECONNECT TO APPLY",
                         leadingIcon = Icons.Default.Refresh,
                         onClick = onReconnect,
-                        accentColor = VoiceAccentBlue,
+                        accentColor = voicePalette.accentBlue,
                         highlighted = true,
                         backdrop = backdrop,
                         testTag = "voice_reconnect_banner_button"
@@ -496,7 +555,7 @@ fun GeminiLiveScreen(
                 exit = shrinkVertically() + fadeOut()
             ) {
                 LiquidGlassCard(
-                    accentColor = VoiceAccentRed,
+                    accentColor = voicePalette.accentRed,
                     cornerRadius = 14.dp,
                     backdrop = backdrop,
                     modifier = Modifier
@@ -513,14 +572,14 @@ fun GeminiLiveScreen(
                         Icon(
                             imageVector = Icons.Default.ErrorOutline,
                             contentDescription = null,
-                            tint = VoiceAccentRed,
+                            tint = voicePalette.accentRed,
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = liveState.errorMessage.orEmpty(),
                             style = MaterialTheme.typography.bodySmall,
-                            color = VoiceSilverText,
+                            color = voicePalette.primaryText,
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -542,6 +601,7 @@ fun GeminiLiveScreen(
                 activeToolName = liveState.activeToolName,
                 size = visualizerSize,
                 backdrop = backdrop,
+                audioLevelsFlow = audioLevelsFlow,
                 modifier = Modifier.padding(vertical = if (hasTranscript) 4.dp else 12.dp)
             )
 
@@ -562,7 +622,7 @@ fun GeminiLiveScreen(
                             else -> "Tap START or pick an instant prompt below"
                         },
                         style = MaterialTheme.typography.bodyMedium,
-                        color = VoiceMutedText,
+                        color = voicePalette.mutedText,
                         modifier = Modifier.padding(horizontal = 16.dp)
                     )
                     Spacer(modifier = Modifier.height(14.dp))
@@ -585,14 +645,14 @@ fun GeminiLiveScreen(
                             LiquidGlassPillButton(
                                 text = "Check my latest notifications",
                                 onClick = { triggerStarter("Check my latest notifications and give me a quick summary.") },
-                                accentColor = VoiceAccentBlue,
+                                accentColor = voicePalette.accentBlue,
                                 backdrop = backdrop,
                                 testTag = "live_starter_notifications"
                             )
                             LiquidGlassPillButton(
                                 text = "Open YouTube",
                                 onClick = { triggerStarter("Open YouTube on my phone.") },
-                                accentColor = VoiceAccentTeal,
+                                accentColor = voicePalette.accentTeal,
                                 backdrop = backdrop,
                                 testTag = "live_starter_youtube"
                             )
@@ -605,7 +665,7 @@ fun GeminiLiveScreen(
                                         triggerStarter("What is currently visible on my screen? Summarize it briefly.")
                                     }
                                 },
-                                accentColor = VoiceAccentMint,
+                                accentColor = voicePalette.accentMint,
                                 backdrop = backdrop,
                                 testTag = "live_starter_screen"
                             )
@@ -642,17 +702,17 @@ fun GeminiLiveScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     // Vision pill: tap = See Screen snapshot, long-press = toggle Live Watch (~0.5 FPS)
-                    val visionColor = if (liveState.liveWatchEnabled) VoiceAccentMint else VoiceAccentTeal
+                    val visionColor = if (liveState.liveWatchEnabled) voicePalette.accentMint else voicePalette.accentTeal
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
                             .background(
-                                if (liveState.liveWatchEnabled) visionColor.copy(alpha = 0.22f)
-                                else Color.White.copy(alpha = 0.08f)
+                                if (liveState.liveWatchEnabled) visionColor.copy(alpha = 0.18f)
+                                else voicePalette.subtleSurface
                             )
                             .border(
                                 width = 1.dp,
-                                color = visionColor.copy(alpha = if (liveState.liveWatchEnabled) 0.72f else 0.36f),
+                                color = visionColor.copy(alpha = if (liveState.liveWatchEnabled) 0.72f else 0.40f),
                                 shape = RoundedCornerShape(999.dp)
                             )
                             .pointerInput(liveState.isConnected, liveState.liveWatchEnabled) {
@@ -689,7 +749,7 @@ fun GeminiLiveScreen(
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 10.sp
                             ),
-                            color = if (liveState.liveWatchEnabled) visionColor else VoiceSilverText
+                            color = if (liveState.liveWatchEnabled) visionColor else voicePalette.primaryText
                         )
                     }
 
@@ -697,7 +757,7 @@ fun GeminiLiveScreen(
                         text = "FLOAT OVER APPS",
                         leadingIcon = Icons.Default.PictureInPictureAlt,
                         onClick = onMinimizeToFloatingHud,
-                        accentColor = VoiceAccentBlue,
+                        accentColor = voicePalette.accentBlue,
                         highlighted = true,
                         backdrop = backdrop,
                         testTag = "live_float_handoff_button"
@@ -708,7 +768,7 @@ fun GeminiLiveScreen(
                             text = "STOP",
                             leadingIcon = Icons.Default.StopCircle,
                             onClick = onInterrupt,
-                            accentColor = VoiceAccentAmber,
+                            accentColor = voicePalette.accentAmber,
                             highlighted = true,
                             backdrop = backdrop,
                             testTag = "live_interrupt_button"
@@ -725,7 +785,7 @@ fun GeminiLiveScreen(
             ) {
                 LiquidGlassCard(
                     cornerRadius = 999.dp,
-                    accentColor = VoiceAccentBlue,
+                    accentColor = voicePalette.accentBlue,
                     backdrop = backdrop,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -741,8 +801,8 @@ fun GeminiLiveScreen(
                             value = textPrompt,
                             onValueChange = { textPrompt = it },
                             singleLine = true,
-                            textStyle = MaterialTheme.typography.bodyMedium.copy(color = VoiceSilverText),
-                            cursorBrush = SolidColor(VoiceAccentBlue),
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(color = voicePalette.primaryText),
+                            cursorBrush = SolidColor(voicePalette.accentBlue),
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                             keyboardActions = KeyboardActions(
                                 onSend = {
@@ -757,7 +817,7 @@ fun GeminiLiveScreen(
                                     Text(
                                         text = if (liveState.isConnected) "Type a silent command…" else "Start Voice Control to send text…",
                                         style = MaterialTheme.typography.bodyMedium,
-                                        color = VoiceMutedText
+                                        color = voicePalette.mutedText
                                     )
                                 }
                                 inner()
@@ -780,7 +840,7 @@ fun GeminiLiveScreen(
                             iconSize = 17.dp,
                             active = textPrompt.isNotBlank() && liveState.isConnected,
                             enabled = textPrompt.isNotBlank() && liveState.isConnected,
-                            accentColor = VoiceAccentBlue,
+                            accentColor = voicePalette.accentBlue,
                             backdrop = backdrop,
                             testTag = "live_send_text_button"
                         )
@@ -806,12 +866,12 @@ fun GeminiLiveScreen(
                                 .size(52.dp)
                                 .clip(CircleShape)
                                 .background(
-                                    if (liveState.isPttHolding) VoiceAccentBlue.copy(alpha = 0.28f)
-                                    else Color.White.copy(alpha = 0.08f)
+                                    if (liveState.isPttHolding) voicePalette.accentBlue.copy(alpha = 0.24f)
+                                    else voicePalette.subtleSurface
                                 )
                                 .border(
                                     width = if (liveState.isPttHolding) 1.5.dp else 1.dp,
-                                    color = if (liveState.isPttHolding) VoiceAccentBlue else Color.White.copy(alpha = 0.20f),
+                                    color = if (liveState.isPttHolding) voicePalette.accentBlue else voicePalette.subtleBorder,
                                     shape = CircleShape
                                 )
                                 .pointerInput(liveState.isConnected) {
@@ -835,7 +895,7 @@ fun GeminiLiveScreen(
                             Icon(
                                 imageVector = if (liveState.isPttHolding) Icons.Default.Mic else Icons.Default.MicOff,
                                 contentDescription = "Hold to Talk",
-                                tint = if (liveState.isPttHolding) VoiceAccentBlue else VoiceSilverText,
+                                tint = if (liveState.isPttHolding) voicePalette.accentBlue else voicePalette.primaryText,
                                 modifier = Modifier.size(20.dp)
                             )
                         }
@@ -846,7 +906,7 @@ fun GeminiLiveScreen(
                                 fontSize = 9.sp,
                                 fontWeight = FontWeight.SemiBold
                             ),
-                            color = if (liveState.isPttHolding) VoiceAccentBlue else VoiceMutedText
+                            color = if (liveState.isPttHolding) voicePalette.accentBlue else voicePalette.mutedText
                         )
                     }
                 } else {
@@ -858,8 +918,8 @@ fun GeminiLiveScreen(
                         size = 52.dp,
                         iconSize = 20.dp,
                         active = liveState.isConnected && !liveState.micMuted && !liveState.isPaused,
-                        accentColor = if (liveState.micMuted) VoiceAccentAmber else VoiceAccentBlue,
-                        tintColor = if (liveState.micMuted) VoiceAccentAmber else VoiceSilverText,
+                        accentColor = if (liveState.micMuted) voicePalette.accentAmber else voicePalette.accentBlue,
+                        tintColor = if (liveState.micMuted) voicePalette.accentAmber else voicePalette.primaryText,
                         backdrop = backdrop,
                         testTag = "live_mic_button"
                     )
@@ -874,8 +934,8 @@ fun GeminiLiveScreen(
                     iconSize = 20.dp,
                     active = liveState.isPaused,
                     enabled = liveState.isConnected,
-                    accentColor = VoiceAccentAmber,
-                    tintColor = if (liveState.isPaused) VoiceAccentAmber else VoiceSilverText,
+                    accentColor = voicePalette.accentAmber,
+                    tintColor = if (liveState.isPaused) voicePalette.accentAmber else voicePalette.primaryText,
                     backdrop = backdrop,
                     testTag = "live_pause_button"
                 )
@@ -893,8 +953,8 @@ fun GeminiLiveScreen(
                     size = 64.dp,
                     iconSize = 26.dp,
                     active = true,
-                    accentColor = if (isSessionActive) VoiceAccentRed else VoiceAccentBlue,
-                    tintColor = if (isSessionActive) VoiceAccentRed else VoiceSilverText,
+                    accentColor = if (isSessionActive) voicePalette.accentRed else voicePalette.accentBlue,
+                    tintColor = if (isSessionActive) voicePalette.accentRed else voicePalette.primaryText,
                     backdrop = backdrop,
                     testTag = "live_connect_button"
                 )
@@ -907,7 +967,7 @@ fun GeminiLiveScreen(
                     size = 52.dp,
                     iconSize = 20.dp,
                     active = textBarVisible,
-                    accentColor = VoiceAccentBlue,
+                    accentColor = voicePalette.accentBlue,
                     backdrop = backdrop,
                     testTag = "live_keyboard_button"
                 )
@@ -920,8 +980,8 @@ fun GeminiLiveScreen(
                     size = 52.dp,
                     iconSize = 20.dp,
                     active = liveState.speakerMuted,
-                    accentColor = VoiceAccentAmber,
-                    tintColor = if (liveState.speakerMuted) VoiceAccentAmber else VoiceSilverText,
+                    accentColor = voicePalette.accentAmber,
+                    tintColor = if (liveState.speakerMuted) voicePalette.accentAmber else voicePalette.primaryText,
                     backdrop = backdrop,
                     testTag = "live_speaker_button"
                 )
@@ -1016,6 +1076,7 @@ private fun VoiceSetupGlassPanel(
     onCollapse: () -> Unit,
     backdrop: LiquidGlassBackdropState
 ) {
+    val voicePalette = rememberVoiceGlassPalette()
     var showAllVoices by rememberSaveable { mutableStateOf(false) }
     var customDraft by remember(customInstructions) { mutableStateOf(customInstructions) }
     var memoryDraft by remember { mutableStateOf("") }
@@ -1047,7 +1108,7 @@ private fun VoiceSetupGlassPanel(
                         Icon(
                             imageVector = Icons.Default.RecordVoiceOver,
                             contentDescription = null,
-                            tint = VoiceAccentBlue,
+                            tint = voicePalette.accentBlue,
                             modifier = Modifier.size(15.dp)
                         )
                         Spacer(modifier = Modifier.width(7.dp))
@@ -1059,7 +1120,7 @@ private fun VoiceSetupGlassPanel(
                                 fontSize = 10.5.sp,
                                 letterSpacing = 0.8.sp
                             ),
-                            color = VoiceSilverText
+                            color = voicePalette.primaryText
                         )
                     }
                     Text(
@@ -1069,7 +1130,7 @@ private fun VoiceSetupGlassPanel(
                             fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold
                         ),
-                        color = VoiceAccentTeal
+                        color = voicePalette.accentTeal
                     )
                 }
 
@@ -1093,11 +1154,11 @@ private fun VoiceSetupGlassPanel(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
-                        .background(Color.White.copy(alpha = 0.04f))
-                        .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(10.dp))
+                        .background(voicePalette.subtleSurface)
+                        .border(1.dp, voicePalette.subtleBorder, RoundedCornerShape(10.dp))
                         .clickable(
                             interactionSource = expandInteraction,
-                            indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.3f)),
+                            indication = ripple(bounded = true, color = voicePalette.rippleColor),
                             onClick = { showAllVoices = !showAllVoices }
                         )
                         .padding(horizontal = 10.dp, vertical = 7.dp)
@@ -1111,12 +1172,12 @@ private fun VoiceSetupGlassPanel(
                             fontFamily = JetBrainsMonoFamily,
                             fontSize = 10.sp
                         ),
-                        color = VoiceMutedText
+                        color = voicePalette.mutedText
                     )
                     Icon(
                         imageVector = if (showAllVoices) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
                         contentDescription = if (showAllVoices) "Collapse voice list" else "Expand all 30 HD voices",
-                        tint = VoiceMutedText,
+                        tint = voicePalette.mutedText,
                         modifier = Modifier.size(16.dp)
                     )
                 }
@@ -1142,7 +1203,7 @@ private fun VoiceSetupGlassPanel(
                         text = "RECONNECT TO APPLY ${selectedVoiceName.uppercase()}",
                         leadingIcon = Icons.Default.Refresh,
                         onClick = onReconnect,
-                        accentColor = VoiceAccentBlue,
+                        accentColor = voicePalette.accentBlue,
                         highlighted = true,
                         backdrop = backdrop,
                         testTag = "voice_apply_reconnect_button",
@@ -1162,7 +1223,7 @@ private fun VoiceSetupGlassPanel(
                         Icon(
                             imageVector = Icons.Default.Key,
                             contentDescription = null,
-                            tint = VoiceAccentBlue,
+                            tint = voicePalette.accentBlue,
                             modifier = Modifier.size(15.dp)
                         )
                         Spacer(modifier = Modifier.width(7.dp))
@@ -1174,7 +1235,7 @@ private fun VoiceSetupGlassPanel(
                                 fontSize = 10.5.sp,
                                 letterSpacing = 0.8.sp
                             ),
-                            color = VoiceSilverText
+                            color = voicePalette.primaryText
                         )
                     }
                     Text(
@@ -1183,7 +1244,7 @@ private fun VoiceSetupGlassPanel(
                             fontFamily = JetBrainsMonoFamily,
                             fontSize = 9.5.sp
                         ),
-                        color = VoiceAccentMint
+                        color = voicePalette.accentMint
                     )
                 }
 
@@ -1191,8 +1252,8 @@ private fun VoiceSetupGlassPanel(
                     value = apiKeyDraft,
                     onValueChange = onApiKeyChange,
                     singleLine = true,
-                    label = { Text("Gemini API Key (AI Studio)", color = VoiceMutedText) },
-                    placeholder = { Text("AIza…", color = Color.White.copy(alpha = 0.30f)) },
+                    label = { Text("Gemini API Key (AI Studio)", color = voicePalette.mutedText) },
+                    placeholder = { Text("AIza…", color = voicePalette.placeholderText) },
                     visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
                     trailingIcon = {
                         Row {
@@ -1200,7 +1261,7 @@ private fun VoiceSetupGlassPanel(
                                 Icon(
                                     imageVector = Icons.Default.ContentPaste,
                                     contentDescription = "Paste API Key",
-                                    tint = VoiceSilverText.copy(alpha = 0.78f),
+                                    tint = voicePalette.primaryText.copy(alpha = 0.78f),
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
@@ -1208,18 +1269,18 @@ private fun VoiceSetupGlassPanel(
                                 Icon(
                                     imageVector = if (showApiKey) Icons.Default.VisibilityOff else Icons.Default.Visibility,
                                     contentDescription = if (showApiKey) "Hide API Key" else "Show API Key",
-                                    tint = VoiceSilverText.copy(alpha = 0.78f),
+                                    tint = voicePalette.primaryText.copy(alpha = 0.78f),
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
                         }
                     },
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = VoiceSilverText,
-                        unfocusedTextColor = VoiceSilverText,
-                        focusedBorderColor = VoiceAccentBlue,
-                        unfocusedBorderColor = Color.White.copy(alpha = 0.20f),
-                        cursorColor = VoiceAccentBlue
+                        focusedTextColor = voicePalette.primaryText,
+                        unfocusedTextColor = voicePalette.primaryText,
+                        focusedBorderColor = voicePalette.accentBlue,
+                        unfocusedBorderColor = voicePalette.subtleBorder,
+                        cursorColor = voicePalette.accentBlue
                     ),
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
@@ -1236,7 +1297,7 @@ private fun VoiceSetupGlassPanel(
                         text = if (fetchingModels) "LOADING…" else "SAVE & FETCH MODELS",
                         leadingIcon = Icons.Default.AutoAwesome,
                         onClick = onSaveAndFetch,
-                        accentColor = VoiceAccentBlue,
+                        accentColor = voicePalette.accentBlue,
                         highlighted = true,
                         enabled = apiKeyDraft.isNotBlank() && !fetchingModels,
                         backdrop = backdrop,
@@ -1261,14 +1322,14 @@ private fun VoiceSetupGlassPanel(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         CircularProgressIndicator(
-                            color = VoiceAccentBlue,
+                            color = voicePalette.accentBlue,
                             strokeWidth = 2.dp,
                             modifier = Modifier.size(14.dp)
                         )
                         Text(
                             text = "Querying voice-capable models (bidiGenerateContent)…",
                             style = MaterialTheme.typography.bodySmall,
-                            color = VoiceMutedText
+                            color = voicePalette.mutedText
                         )
                     }
                 }
@@ -1277,7 +1338,7 @@ private fun VoiceSetupGlassPanel(
                     Text(
                         text = modelsError,
                         style = MaterialTheme.typography.bodySmall,
-                        color = VoiceAccentRed
+                        color = voicePalette.accentRed
                     )
                 }
 
@@ -1290,7 +1351,7 @@ private fun VoiceSetupGlassPanel(
                                 fontSize = 9.5.sp,
                                 letterSpacing = 0.6.sp
                             ),
-                            color = VoiceMutedText
+                            color = voicePalette.mutedText
                         )
                         availableModels.take(5).forEach { model ->
                             val selected = model.id == selectedModelId
@@ -1300,17 +1361,17 @@ private fun VoiceSetupGlassPanel(
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(
-                                        if (selected) VoiceAccentBlue.copy(alpha = 0.14f)
-                                        else Color.White.copy(alpha = 0.04f)
+                                        if (selected) voicePalette.accentBlue.copy(alpha = 0.14f)
+                                        else voicePalette.subtleSurface
                                     )
                                     .border(
                                         1.dp,
-                                        if (selected) VoiceAccentBlue.copy(alpha = 0.54f) else Color.White.copy(alpha = 0.12f),
+                                        if (selected) voicePalette.accentBlue.copy(alpha = 0.54f) else voicePalette.subtleBorder,
                                         RoundedCornerShape(12.dp)
                                     )
                                     .clickable(
                                         interactionSource = rowInteraction,
-                                        indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.3f)),
+                                        indication = ripple(bounded = true, color = voicePalette.rippleColor),
                                         onClick = { onSelectModel(model.id) }
                                     )
                                     .padding(horizontal = 12.dp, vertical = 9.dp)
@@ -1323,7 +1384,7 @@ private fun VoiceSetupGlassPanel(
                                         Text(
                                             text = model.displayName,
                                             style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
-                                            color = VoiceSilverText,
+                                            color = voicePalette.primaryText,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
@@ -1336,7 +1397,7 @@ private fun VoiceSetupGlassPanel(
                                                     fontSize = 8.5.sp,
                                                     fontWeight = FontWeight.Bold
                                                 ),
-                                                color = VoiceAccentMint
+                                                color = voicePalette.accentMint
                                             )
                                         }
                                     }
@@ -1346,7 +1407,7 @@ private fun VoiceSetupGlassPanel(
                                             fontFamily = JetBrainsMonoFamily,
                                             fontSize = 10.sp
                                         ),
-                                        color = VoiceMutedText,
+                                        color = voicePalette.mutedText,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -1355,7 +1416,7 @@ private fun VoiceSetupGlassPanel(
                                     Icon(
                                         imageVector = Icons.Default.CheckCircle,
                                         contentDescription = "Selected Model",
-                                        tint = VoiceAccentBlue,
+                                        tint = voicePalette.accentBlue,
                                         modifier = Modifier.size(16.dp)
                                     )
                                 }
@@ -1370,8 +1431,8 @@ private fun VoiceSetupGlassPanel(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
-                    .background(Color.White.copy(alpha = 0.04f))
-                    .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(12.dp))
+                    .background(voicePalette.subtleSurface)
+                    .border(1.dp, voicePalette.subtleBorder, RoundedCornerShape(12.dp))
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -1380,7 +1441,7 @@ private fun VoiceSetupGlassPanel(
                     Text(
                         text = "Float Controls Over Apps",
                         style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = VoiceSilverText
+                        color = voicePalette.primaryText
                     )
                     Text(
                         text = if (overlayGranted) {
@@ -1389,7 +1450,7 @@ private fun VoiceSetupGlassPanel(
                             "Requires Overlay permission — tap to grant"
                         },
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                        color = if (overlayGranted) VoiceMutedText else VoiceAccentAmber,
+                        color = if (overlayGranted) voicePalette.mutedText else voicePalette.accentAmber,
                         modifier = if (!overlayGranted) Modifier.clickable(onClick = onRequestOverlayPermission) else Modifier
                     )
                 }
@@ -1403,10 +1464,10 @@ private fun VoiceSetupGlassPanel(
                         }
                     },
                     colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = VoiceAccentBlue.copy(alpha = 0.72f),
-                        uncheckedThumbColor = Color.White.copy(alpha = 0.72f),
-                        uncheckedTrackColor = Color.White.copy(alpha = 0.14f)
+                        checkedThumbColor = voicePalette.switchCheckedThumb,
+                        checkedTrackColor = voicePalette.accentBlue.copy(alpha = 0.78f),
+                        uncheckedThumbColor = voicePalette.switchUncheckedThumb,
+                        uncheckedTrackColor = voicePalette.switchUncheckedTrack
                     ),
                     modifier = Modifier.testTag("live_float_dock_switch")
                 )
@@ -1417,8 +1478,8 @@ private fun VoiceSetupGlassPanel(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
-                    .background(Color.White.copy(alpha = 0.04f))
-                    .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(12.dp))
+                    .background(voicePalette.subtleSurface)
+                    .border(1.dp, voicePalette.subtleBorder, RoundedCornerShape(12.dp))
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -1427,7 +1488,7 @@ private fun VoiceSetupGlassPanel(
                     Text(
                         text = "Push-to-Talk Mode",
                         style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = VoiceSilverText
+                        color = voicePalette.primaryText
                     )
                     Text(
                         text = if (pushToTalkEnabled) {
@@ -1436,17 +1497,17 @@ private fun VoiceSetupGlassPanel(
                             "Hands-Free VAD listening continuously when unmuted"
                         },
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                        color = VoiceMutedText
+                        color = voicePalette.mutedText
                     )
                 }
                 Switch(
                     checked = pushToTalkEnabled,
                     onCheckedChange = onTogglePushToTalk,
                     colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = VoiceAccentTeal.copy(alpha = 0.72f),
-                        uncheckedThumbColor = Color.White.copy(alpha = 0.72f),
-                        uncheckedTrackColor = Color.White.copy(alpha = 0.14f)
+                        checkedThumbColor = voicePalette.switchCheckedThumb,
+                        checkedTrackColor = voicePalette.accentTeal.copy(alpha = 0.78f),
+                        uncheckedThumbColor = voicePalette.switchUncheckedThumb,
+                        uncheckedTrackColor = voicePalette.switchUncheckedTrack
                     ),
                     modifier = Modifier.testTag("live_ptt_switch")
                 )
@@ -1457,8 +1518,8 @@ private fun VoiceSetupGlassPanel(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
-                    .background(Color.White.copy(alpha = 0.04f))
-                    .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(12.dp))
+                    .background(voicePalette.subtleSurface)
+                    .border(1.dp, voicePalette.subtleBorder, RoundedCornerShape(12.dp))
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -1467,22 +1528,22 @@ private fun VoiceSetupGlassPanel(
                     Text(
                         text = "Pocket Mode (Screen Off)",
                         style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = VoiceSilverText
+                        color = voicePalette.primaryText
                     )
                     Text(
                         text = "Keep Voice Control & Bluetooth earbuds active when the screen turns off",
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                        color = VoiceMutedText
+                        color = voicePalette.mutedText
                     )
                 }
                 Switch(
                     checked = pocketModeEnabled,
                     onCheckedChange = onTogglePocketMode,
                     colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = VoiceAccentMint.copy(alpha = 0.72f),
-                        uncheckedThumbColor = Color.White.copy(alpha = 0.72f),
-                        uncheckedTrackColor = Color.White.copy(alpha = 0.14f)
+                        checkedThumbColor = voicePalette.switchCheckedThumb,
+                        checkedTrackColor = voicePalette.accentMint.copy(alpha = 0.78f),
+                        uncheckedThumbColor = voicePalette.switchUncheckedThumb,
+                        uncheckedTrackColor = voicePalette.switchUncheckedTrack
                     ),
                     modifier = Modifier.testTag("live_pocket_mode_switch")
                 )
@@ -1493,8 +1554,8 @@ private fun VoiceSetupGlassPanel(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
-                    .background(Color.White.copy(alpha = 0.04f))
-                    .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(12.dp))
+                    .background(voicePalette.subtleSurface)
+                    .border(1.dp, voicePalette.subtleBorder, RoundedCornerShape(12.dp))
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -1503,22 +1564,22 @@ private fun VoiceSetupGlassPanel(
                     Text(
                         text = "Instant Local Fast-Path",
                         style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = VoiceSilverText
+                        color = voicePalette.primaryText
                     )
                     Text(
                         text = "Execute volume, flashlight, home, back, screenshot & app launches in <50ms locally",
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                        color = VoiceMutedText
+                        color = voicePalette.mutedText
                     )
                 }
                 Switch(
                     checked = localFastPathEnabled,
                     onCheckedChange = onToggleLocalFastPath,
                     colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = VoiceAccentBlue.copy(alpha = 0.72f),
-                        uncheckedThumbColor = Color.White.copy(alpha = 0.72f),
-                        uncheckedTrackColor = Color.White.copy(alpha = 0.14f)
+                        checkedThumbColor = voicePalette.switchCheckedThumb,
+                        checkedTrackColor = voicePalette.accentBlue.copy(alpha = 0.78f),
+                        uncheckedThumbColor = voicePalette.switchUncheckedThumb,
+                        uncheckedTrackColor = voicePalette.switchUncheckedTrack
                     ),
                     modifier = Modifier.testTag("live_local_fast_path_switch")
                 )
@@ -1529,8 +1590,8 @@ private fun VoiceSetupGlassPanel(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
-                    .background(Color.White.copy(alpha = 0.04f))
-                    .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(12.dp))
+                    .background(voicePalette.subtleSurface)
+                    .border(1.dp, voicePalette.subtleBorder, RoundedCornerShape(12.dp))
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -1539,22 +1600,22 @@ private fun VoiceSetupGlassPanel(
                     Text(
                         text = "Auto-Copy 6-Digit OTPs",
                         style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = VoiceSilverText
+                        color = voicePalette.primaryText
                     )
                     Text(
                         text = "Automatically copy verification codes from incoming notifications to Android's sensitive clipboard",
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                        color = VoiceMutedText
+                        color = voicePalette.mutedText
                     )
                 }
                 Switch(
                     checked = otpAutoCopyEnabled,
                     onCheckedChange = onToggleOtpAutoCopy,
                     colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = VoiceAccentTeal.copy(alpha = 0.72f),
-                        uncheckedThumbColor = Color.White.copy(alpha = 0.72f),
-                        uncheckedTrackColor = Color.White.copy(alpha = 0.14f)
+                        checkedThumbColor = voicePalette.switchCheckedThumb,
+                        checkedTrackColor = voicePalette.accentTeal.copy(alpha = 0.78f),
+                        uncheckedThumbColor = voicePalette.switchUncheckedThumb,
+                        uncheckedTrackColor = voicePalette.switchUncheckedTrack
                     ),
                     modifier = Modifier.testTag("live_otp_auto_copy_switch")
                 )
@@ -1565,8 +1626,8 @@ private fun VoiceSetupGlassPanel(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
-                    .background(Color.White.copy(alpha = 0.04f))
-                    .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(12.dp))
+                    .background(voicePalette.subtleSurface)
+                    .border(1.dp, voicePalette.subtleBorder, RoundedCornerShape(12.dp))
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -1578,7 +1639,7 @@ private fun VoiceSetupGlassPanel(
                         fontSize = 10.sp,
                         letterSpacing = 0.6.sp
                     ),
-                    color = VoiceSilverText
+                    color = voicePalette.primaryText
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1592,17 +1653,17 @@ private fun VoiceSetupGlassPanel(
                                 .weight(1f)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(
-                                    if (selected) VoiceAccentBlue.copy(alpha = 0.20f)
-                                    else Color.White.copy(alpha = 0.04f)
+                                    if (selected) voicePalette.accentBlue.copy(alpha = 0.18f)
+                                    else voicePalette.subtleSurface
                                 )
                                 .border(
                                     width = 1.dp,
-                                    color = if (selected) VoiceAccentBlue.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.12f),
+                                    color = if (selected) voicePalette.accentBlue.copy(alpha = 0.65f) else voicePalette.subtleBorder,
                                     shape = RoundedCornerShape(10.dp)
                                 )
                                 .clickable(
                                     interactionSource = chipInteraction,
-                                    indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.35f)),
+                                    indication = ripple(bounded = true, color = voicePalette.rippleColor),
                                     onClick = { onSelectBehaviorPreset(preset) }
                                 )
                                 .padding(vertical = 8.dp, horizontal = 6.dp)
@@ -1615,7 +1676,7 @@ private fun VoiceSetupGlassPanel(
                                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                                     fontSize = 10.5.sp
                                 ),
-                                color = if (selected) VoiceSilverText else VoiceMutedText,
+                                color = if (selected) voicePalette.primaryText else voicePalette.mutedText,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -1626,14 +1687,14 @@ private fun VoiceSetupGlassPanel(
                     value = customDraft,
                     onValueChange = { customDraft = it },
                     maxLines = 3,
-                    label = { Text("Custom Instructions (optional)", color = VoiceMutedText) },
-                    placeholder = { Text("e.g. Always confirm before sending messages…", color = Color.White.copy(alpha = 0.30f)) },
+                    label = { Text("Custom Instructions (optional)", color = voicePalette.mutedText) },
+                    placeholder = { Text("e.g. Always confirm before sending messages…", color = voicePalette.placeholderText) },
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = VoiceSilverText,
-                        unfocusedTextColor = VoiceSilverText,
-                        focusedBorderColor = VoiceAccentBlue,
-                        unfocusedBorderColor = Color.White.copy(alpha = 0.18f),
-                        cursorColor = VoiceAccentBlue
+                        focusedTextColor = voicePalette.primaryText,
+                        unfocusedTextColor = voicePalette.primaryText,
+                        focusedBorderColor = voicePalette.accentBlue,
+                        unfocusedBorderColor = voicePalette.subtleBorder,
+                        cursorColor = voicePalette.accentBlue
                     ),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
@@ -1644,7 +1705,7 @@ private fun VoiceSetupGlassPanel(
                     LiquidGlassPillButton(
                         text = "SAVE INSTRUCTIONS",
                         onClick = { onSaveCustomInstructions(customDraft) },
-                        accentColor = VoiceAccentBlue,
+                        accentColor = voicePalette.accentBlue,
                         highlighted = true,
                         backdrop = backdrop,
                         testTag = "voice_save_instructions_button"
@@ -1657,8 +1718,8 @@ private fun VoiceSetupGlassPanel(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
-                    .background(Color.White.copy(alpha = 0.04f))
-                    .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(12.dp))
+                    .background(voicePalette.subtleSurface)
+                    .border(1.dp, voicePalette.subtleBorder, RoundedCornerShape(12.dp))
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -1670,13 +1731,13 @@ private fun VoiceSetupGlassPanel(
                         fontSize = 10.sp,
                         letterSpacing = 0.6.sp
                     ),
-                    color = VoiceSilverText
+                    color = voicePalette.primaryText
                 )
                 if (personalMemory.isEmpty()) {
                     Text(
                         text = "Add concise personal facts (e.g. \"Home city is Austin\", \"Prefer WhatsApp over SMS\") appended to Voice Control.",
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                        color = VoiceMutedText
+                        color = voicePalette.mutedText
                     )
                 } else {
                     FlowRow(
@@ -1689,11 +1750,11 @@ private fun VoiceSetupGlassPanel(
                             Row(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(999.dp))
-                                    .background(VoiceAccentTeal.copy(alpha = 0.14f))
-                                    .border(1.dp, VoiceAccentTeal.copy(alpha = 0.40f), RoundedCornerShape(999.dp))
+                                    .background(voicePalette.accentTeal.copy(alpha = 0.14f))
+                                    .border(1.dp, voicePalette.accentTeal.copy(alpha = 0.40f), RoundedCornerShape(999.dp))
                                     .clickable(
                                         interactionSource = removeInteraction,
-                                        indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.3f)),
+                                        indication = ripple(bounded = true, color = voicePalette.rippleColor),
                                         onClick = { onRemovePersonalMemory(fact) }
                                     )
                                     .padding(horizontal = 10.dp, vertical = 5.dp),
@@ -1703,14 +1764,14 @@ private fun VoiceSetupGlassPanel(
                                 Text(
                                     text = fact,
                                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
-                                    color = VoiceSilverText,
+                                    color = voicePalette.primaryText,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Icon(
                                     imageVector = Icons.Default.Close,
                                     contentDescription = "Remove memory item",
-                                    tint = VoiceMutedText,
+                                    tint = voicePalette.mutedText,
                                     modifier = Modifier.size(12.dp)
                                 )
                             }
@@ -1726,13 +1787,13 @@ private fun VoiceSetupGlassPanel(
                         value = memoryDraft,
                         onValueChange = { memoryDraft = it },
                         singleLine = true,
-                        placeholder = { Text("Add a memory fact…", color = Color.White.copy(alpha = 0.30f)) },
+                        placeholder = { Text("Add a memory fact…", color = voicePalette.placeholderText) },
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = VoiceSilverText,
-                            unfocusedTextColor = VoiceSilverText,
-                            focusedBorderColor = VoiceAccentTeal,
-                            unfocusedBorderColor = Color.White.copy(alpha = 0.18f),
-                            cursorColor = VoiceAccentTeal
+                            focusedTextColor = voicePalette.primaryText,
+                            unfocusedTextColor = voicePalette.primaryText,
+                            focusedBorderColor = voicePalette.accentTeal,
+                            unfocusedBorderColor = voicePalette.subtleBorder,
+                            cursorColor = voicePalette.accentTeal
                         ),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
@@ -1748,7 +1809,7 @@ private fun VoiceSetupGlassPanel(
                             }
                         },
                         enabled = memoryDraft.isNotBlank(),
-                        accentColor = VoiceAccentTeal,
+                        accentColor = voicePalette.accentTeal,
                         highlighted = true,
                         backdrop = backdrop,
                         testTag = "voice_memory_add_button"
@@ -1764,7 +1825,7 @@ private fun VoiceSetupGlassPanel(
                 Text(
                     text = "Encrypted on-device via Tink • Honors ACLs, Privacy Shield & HITL",
                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                    color = Color.White.copy(alpha = 0.45f),
+                    color = voicePalette.mutedText,
                     modifier = Modifier.weight(1f)
                 )
                 if (apiKeyDraft.isNotBlank()) {
@@ -1774,7 +1835,7 @@ private fun VoiceSetupGlassPanel(
                             fontFamily = JetBrainsMonoFamily,
                             fontWeight = FontWeight.Bold
                         ),
-                        color = VoiceAccentBlue,
+                        color = voicePalette.accentBlue,
                         modifier = Modifier
                             .clickable(onClick = onCollapse)
                             .padding(horizontal = 8.dp, vertical = 4.dp)
@@ -1791,23 +1852,24 @@ private fun VoiceChoiceChip(
     selected: Boolean,
     onClick: () -> Unit
 ) {
+    val voicePalette = rememberVoiceGlassPalette()
     val interaction = remember { MutableInteractionSource() }
     val shape = remember { RoundedCornerShape(12.dp) }
     Row(
         modifier = Modifier
             .clip(shape)
             .background(
-                if (selected) VoiceAccentBlue.copy(alpha = 0.18f)
-                else Color.White.copy(alpha = 0.045f)
+                if (selected) voicePalette.accentBlue.copy(alpha = 0.16f)
+                else voicePalette.subtleSurface
             )
             .border(
                 width = 1.dp,
-                color = if (selected) VoiceAccentBlue.copy(alpha = 0.62f) else Color.White.copy(alpha = 0.12f),
+                color = if (selected) voicePalette.accentBlue.copy(alpha = 0.62f) else voicePalette.subtleBorder,
                 shape = shape
             )
             .clickable(
                 interactionSource = interaction,
-                indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.35f)),
+                indication = ripple(bounded = true, color = voicePalette.rippleColor),
                 onClick = onClick
             )
             .padding(horizontal = 10.dp, vertical = 7.dp)
@@ -1821,7 +1883,7 @@ private fun VoiceChoiceChip(
                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                 fontSize = 11.5.sp
             ),
-            color = if (selected) VoiceSilverText else VoiceSilverText.copy(alpha = 0.86f)
+            color = if (selected) voicePalette.primaryText else voicePalette.primaryText.copy(alpha = 0.88f)
         )
         Text(
             text = option.toneTag,
@@ -1829,7 +1891,7 @@ private fun VoiceChoiceChip(
                 fontFamily = JetBrainsMonoFamily,
                 fontSize = 9.sp
             ),
-            color = if (selected) VoiceAccentTeal else Color.White.copy(alpha = 0.48f)
+            color = if (selected) voicePalette.accentTeal else voicePalette.mutedText
         )
     }
 }
@@ -1839,6 +1901,7 @@ private fun TranscriptBubbleRow(
     item: LiveTranscriptItem,
     backdrop: LiquidGlassBackdropState
 ) {
+    val voicePalette = rememberVoiceGlassPalette()
     when (item.role) {
         TranscriptRole.USER -> {
             Row(
@@ -1847,14 +1910,14 @@ private fun TranscriptBubbleRow(
             ) {
                 LiquidGlassCard(
                     cornerRadius = 16.dp,
-                    accentColor = VoiceAccentBlue,
+                    accentColor = voicePalette.accentBlue,
                     backdrop = backdrop,
                     modifier = Modifier.widthIn(max = 310.dp)
                 ) {
                     Text(
                         text = item.text,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = VoiceSilverText,
+                        color = voicePalette.primaryText,
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                     )
                 }
@@ -1875,7 +1938,7 @@ private fun TranscriptBubbleRow(
                     Text(
                         text = item.text,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = VoiceSilverText.copy(alpha = 0.94f),
+                        color = voicePalette.primaryText.copy(alpha = 0.94f),
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                     )
                 }
@@ -1884,11 +1947,11 @@ private fun TranscriptBubbleRow(
 
         TranscriptRole.TOOL -> {
             val phaseColor = when (item.toolPhase) {
-                ToolCallPhase.RUNNING -> VoiceAccentBlue
-                ToolCallPhase.SUCCEEDED -> VoiceAccentMint
-                ToolCallPhase.FAILED -> VoiceAccentRed
-                ToolCallPhase.CANCELLED -> VoiceAccentAmber
-                null -> VoiceMutedText
+                ToolCallPhase.RUNNING -> voicePalette.accentBlue
+                ToolCallPhase.SUCCEEDED -> voicePalette.accentMint
+                ToolCallPhase.FAILED -> voicePalette.accentRed
+                ToolCallPhase.CANCELLED -> voicePalette.accentAmber
+                null -> voicePalette.mutedText
             }
             val phaseIcon = when (item.toolPhase) {
                 ToolCallPhase.SUCCEEDED -> Icons.Default.CheckCircle
@@ -1900,8 +1963,8 @@ private fun TranscriptBubbleRow(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
-                    .background(Color.White.copy(alpha = 0.04f))
-                    .border(1.dp, phaseColor.copy(alpha = 0.28f), RoundedCornerShape(12.dp))
+                    .background(voicePalette.subtleSurface)
+                    .border(1.dp, phaseColor.copy(alpha = 0.30f), RoundedCornerShape(12.dp))
                     .padding(horizontal = 11.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1942,7 +2005,7 @@ private fun TranscriptBubbleRow(
                                     fontSize = 9.5.sp,
                                     fontFeatureSettings = "tnum"
                                 ),
-                                color = VoiceMutedText
+                                color = voicePalette.mutedText
                             )
                         }
                     }
@@ -1950,7 +2013,7 @@ private fun TranscriptBubbleRow(
                         Text(
                             text = item.text,
                             style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                            color = VoiceSilverText.copy(alpha = 0.72f),
+                            color = voicePalette.primaryText.copy(alpha = 0.78f),
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -1972,7 +2035,7 @@ private fun TranscriptBubbleRow(
                         fontFamily = JetBrainsMonoFamily,
                         fontSize = 10.sp
                     ),
-                    color = VoiceMutedText,
+                    color = voicePalette.mutedText,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )

@@ -5,12 +5,12 @@ import android.graphics.RuntimeShader
 import android.graphics.Shader
 import android.os.Build
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
@@ -37,8 +37,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -76,25 +79,116 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.droidmcp.agent.live.AudioLevelSnapshot
 import com.droidmcp.agent.live.LiveSessionStatus
 import com.droidmcp.agent.ui.theme.tactilePressScale
 import com.example.ui.theme.JetBrainsMonoFamily
+import com.example.ui.theme.LocalLiquidGlass
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sin
 
-// Restrained, hardware-native dark glass palette (Apple iOS-26 inspired — zero neon halos)
-internal val VoiceObsidianTop = Color(0xFF0C1017)
-internal val VoiceObsidianBase = Color(0xFF07090D)
-internal val VoiceObsidianBottom = Color(0xFF030406)
-internal val VoiceSilverText = Color(0xFFF3F6FA)
-internal val VoiceMutedText = Color(0x99D6DFEC)
-internal val VoiceAccentBlue = Color(0xFF60A5FA)
-internal val VoiceAccentTeal = Color(0xFF38D4C4)
-internal val VoiceAccentMint = Color(0xFF34D399)
-internal val VoiceAccentAmber = Color(0xFFF5B74F)
-internal val VoiceAccentRed = Color(0xFFFF5A65)
-internal val VoiceGlassDarkFill = Color(0xFF141923)
+/**
+ * Theme-aware optical glass palette for Voice Control screen and Floating Voice HUD.
+ * Resolves to obsidian glass + silver ink in Dark Mode, and frosted alabaster/chalk glass +
+ * deep charcoal ink in Light Mode.
+ */
+@Immutable
+data class VoiceGlassPalette(
+    val isDark: Boolean,
+    val backdropTop: Color,
+    val backdropBase: Color,
+    val backdropBottom: Color,
+    val ambientGlowTop: Color,
+    val ambientGlowBottom: Color,
+    val glassFill: Color,
+    val subtleSurface: Color,
+    val subtleBorder: Color,
+    val rimStrokeBase: Color,
+    val sheenColor: Color,
+    val rippleColor: Color,
+    val primaryText: Color,
+    val mutedText: Color,
+    val placeholderText: Color,
+    val accentBlue: Color,
+    val accentTeal: Color,
+    val accentMint: Color,
+    val accentAmber: Color,
+    val accentRed: Color,
+    val switchCheckedThumb: Color,
+    val switchUncheckedThumb: Color,
+    val switchUncheckedTrack: Color,
+    val badgeScrim: Color,
+    val centerWaveBarColor: Color
+)
+
+object VoiceGlassTheme {
+    val Dark = VoiceGlassPalette(
+        isDark = true,
+        backdropTop = Color(0xFF0C1017),
+        backdropBase = Color(0xFF07090D),
+        backdropBottom = Color(0xFF030406),
+        ambientGlowTop = Color(0xFF1A2233),
+        ambientGlowBottom = Color(0xFF1B2436),
+        glassFill = Color(0xFF141923),
+        subtleSurface = Color(0x0CFFFFFF),
+        subtleBorder = Color(0x21FFFFFF),
+        rimStrokeBase = Color(0xFFFFFFFF),
+        sheenColor = Color(0xFFFFFFFF),
+        rippleColor = Color(0x59FFFFFF),
+        primaryText = Color(0xFFF3F6FA),
+        mutedText = Color(0x99D6DFEC),
+        placeholderText = Color(0x52D6DFEC),
+        accentBlue = Color(0xFF60A5FA),
+        accentTeal = Color(0xFF38D4C4),
+        accentMint = Color(0xFF34D399),
+        accentAmber = Color(0xFFF5B74F),
+        accentRed = Color(0xFFFF5A65),
+        switchCheckedThumb = Color(0xFFFFFFFF),
+        switchUncheckedThumb = Color(0xB8FFFFFF),
+        switchUncheckedTrack = Color(0x24FFFFFF),
+        badgeScrim = Color(0xD60C1018),
+        centerWaveBarColor = Color(0xF5FFFFFF)
+    )
+
+    val Light = VoiceGlassPalette(
+        isDark = false,
+        backdropTop = Color(0xFFF7F8FC),
+        backdropBase = Color(0xFFF1F3F8),
+        backdropBottom = Color(0xFFE7EBF3),
+        ambientGlowTop = Color(0xFFD8E4F8),
+        ambientGlowBottom = Color(0xFFDCE2EE),
+        glassFill = Color(0xFFFBFCFE),
+        subtleSurface = Color(0x0D0F172A),
+        subtleBorder = Color(0x240F172A),
+        rimStrokeBase = Color(0xFF0F172A),
+        sheenColor = Color(0xFFFFFFFF),
+        rippleColor = Color(0x2E0F172A),
+        primaryText = Color(0xFF0F172A),
+        mutedText = Color(0xFF475569),
+        placeholderText = Color(0xFF64748B),
+        accentBlue = Color(0xFF2563EB),
+        accentTeal = Color(0xFF0D9488),
+        accentMint = Color(0xFF059669),
+        accentAmber = Color(0xFFD97706),
+        accentRed = Color(0xFFDC2626),
+        switchCheckedThumb = Color(0xFFFFFFFF),
+        switchUncheckedThumb = Color(0xFF475569),
+        switchUncheckedTrack = Color(0x260F172A),
+        badgeScrim = Color(0xF0FFFFFF),
+        centerWaveBarColor = Color(0xFF0F172A)
+    )
+
+    fun resolve(isDark: Boolean): VoiceGlassPalette = if (isDark) Dark else Light
+}
+
+@Composable
+fun rememberVoiceGlassPalette(): VoiceGlassPalette {
+    val isDark = LocalLiquidGlass.current.isDark
+    return remember(isDark) { VoiceGlassTheme.resolve(isDark) }
+}
 
 /**
  * AGSL (Android 13+ / API 33+) physical Liquid Glass refraction shader:
@@ -163,7 +257,16 @@ class LiquidGlassBackdropState(
 ) {
     var rootOffsetInWindow by mutableStateOf(Offset.Zero)
         internal set
+
+    var backdropVersion by mutableIntStateOf(0)
+        internal set
 }
+
+private class GlassRecordCache(
+    var lastRelOffset: Offset = Offset.Unspecified,
+    var lastSize: Size = Size.Unspecified,
+    var lastBackdropVersion: Int = -1
+)
 
 @Composable
 fun rememberLiquidGlassBackdrop(): LiquidGlassBackdropState {
@@ -178,13 +281,17 @@ fun rememberLiquidGlassBackdrop(): LiquidGlassBackdropState {
 fun Modifier.liquidGlassBackdropSource(state: LiquidGlassBackdropState): Modifier =
     this
         .onGloballyPositioned { coords ->
-            state.rootOffsetInWindow = coords.positionInWindow()
+            val pos = coords.positionInWindow()
+            if (state.rootOffsetInWindow != pos) {
+                state.rootOffsetInWindow = pos
+            }
         }
         .drawWithContent {
             if (size.width > 1f && size.height > 1f) {
                 state.graphicsLayer.record {
                     this@drawWithContent.drawContent()
                 }
+                state.backdropVersion += 1
                 drawLayer(state.graphicsLayer)
             } else {
                 drawContent()
@@ -193,147 +300,209 @@ fun Modifier.liquidGlassBackdropSource(state: LiquidGlassBackdropState): Modifie
 
 /**
  * Renders a real Android 13+ AGSL blurred & refracted Liquid Glass surface when [backdrop] is
- * provided, or a hardware-blur-ready translucent dark-glass surface when rendered inside a
- * `TYPE_APPLICATION_OVERLAY` window (where Android 12+ `FLAG_BLUR_BEHIND` blurs behind the window).
+ * provided, or a crisp frosted optical-glass surface when rendered inside an overlay window.
+ *
+ * Uses [drawWithCache] so clip paths, gradient brushes, and AGSL [RenderEffect] chains are built
+ * ONLY when size, theme, or tint parameters change — never per frame — and caches [GraphicsLayer]
+ * backdrop recordings until position, size, or backdrop content actually changes.
  *
  * Strictly guarded against <=1px layout/collapse frames so it can never throw during transitions.
  */
 fun Modifier.liquidGlassSurface(
     cornerRadius: Dp,
     backdrop: LiquidGlassBackdropState? = null,
-    tintColor: Color = VoiceGlassDarkFill,
+    tintColor: Color = Color.Unspecified,
     tintAlpha: Float = 0.56f,
     highlightAccent: Color? = null,
     highlightStrength: Float = 0.28f,
     blurRadiusDp: Dp = 18.dp,
     refractionDp: Dp = 9.dp
 ): Modifier = composed {
-    val localGlassLayer = rememberGraphicsLayer()
+    val voicePalette = rememberVoiceGlassPalette()
+    val resolvedTint = if (tintColor == Color.Unspecified) voicePalette.glassFill else tintColor
+    val isDark = voicePalette.isDark
+    val localGlassLayer = if (backdrop != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        rememberGraphicsLayer()
+    } else {
+        null
+    }
     var itemOffsetInWindow by remember { mutableStateOf(Offset.Zero) }
-    val runtimeShader = remember {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    val recordCache = remember { GlassRecordCache() }
+    val runtimeShader = remember(backdrop != null) {
+        if (backdrop != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             runCatching { RuntimeShader(LIQUID_GLASS_AGSL_SRC) }.getOrNull()
         } else {
             null
         }
     }
 
-    this
-        .onGloballyPositioned { coords ->
-            itemOffsetInWindow = coords.positionInWindow()
+    val positionedModifier = if (backdrop != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        this.onGloballyPositioned { coords ->
+            val pos = coords.positionInWindow()
+            if (itemOffsetInWindow != pos) {
+                itemOffsetInWindow = pos
+            }
         }
-        .drawWithContent {
-            val w = size.width
-            val h = size.height
-            if (w <= 1f || h <= 1f) {
-                drawContent()
-                return@drawWithContent
-            }
+    } else {
+        this
+    }
 
-            val radiusPx = cornerRadius.toPx().coerceIn(0f, minOf(w, h) / 2f)
-            val cr = CornerRadius(radiusPx, radiusPx)
-            val clipShapePath = Path().apply {
-                addRoundRect(RoundRect(0f, 0f, w, h, cr, cr))
-            }
+    positionedModifier.drawWithCache {
+        val w = size.width
+        val h = size.height
+        if (w <= 1f || h <= 1f) {
+            return@drawWithCache onDrawWithContent { drawContent() }
+        }
 
-            // 1. Live refracted & blurred backdrop sampling (API 33+ AGSL RenderEffect)
-            if (backdrop != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val radiusPx = cornerRadius.toPx().coerceIn(0f, minOf(w, h) / 2f)
+        val cr = CornerRadius(radiusPx, radiusPx)
+        val clipShapePath = if (localGlassLayer != null) {
+            Path().apply { addRoundRect(RoundRect(0f, 0f, w, h, cr, cr)) }
+        } else {
+            null
+        }
+
+        // 1. Pre-build Android 13+ AGSL RenderEffect chain strictly when geometry/blur/refraction changes
+        val cachedEffect = if (localGlassLayer != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val blurPx = blurRadiusDp.toPx().coerceAtLeast(1f)
+            val refractPx = refractionDp.toPx().coerceAtLeast(1f)
+            val bezelPx = (minOf(w, h) * 0.24f).coerceIn(8f, 28f)
+            runCatching {
+                val blurEffect = RenderEffect.createBlurEffect(
+                    blurPx,
+                    blurPx,
+                    Shader.TileMode.CLAMP
+                )
+                if (runtimeShader != null) {
+                    runtimeShader.setFloatUniform("resolution", w, h)
+                    runtimeShader.setFloatUniform("cornerRadius", radiusPx.coerceAtLeast(1f))
+                    runtimeShader.setFloatUniform("bezelWidth", bezelPx)
+                    runtimeShader.setFloatUniform("refractionStrength", refractPx)
+                    val lensEffect = RenderEffect.createRuntimeShaderEffect(runtimeShader, "content")
+                    RenderEffect.createChainEffect(lensEffect, blurEffect).asComposeRenderEffect()
+                } else {
+                    blurEffect.asComposeRenderEffect()
+                }
+            }.getOrNull()
+        } else {
+            null
+        }
+        if (localGlassLayer != null && cachedEffect != null) {
+            localGlassLayer.renderEffect = cachedEffect
+        }
+
+        // 2. Cached frosted glass body tint gradient
+        val effectiveAlpha = if (isDark) tintAlpha else (tintAlpha + 0.14f).coerceAtMost(0.95f)
+        val topTint = resolvedTint.copy(alpha = (effectiveAlpha * 0.90f).coerceIn(0.10f, 0.96f))
+        val bottomTint = resolvedTint.copy(alpha = (effectiveAlpha * 1.08f).coerceIn(0.14f, 0.98f))
+        val bodyBrush = Brush.verticalGradient(colors = listOf(topTint, bottomTint))
+
+        val accentBrush = highlightAccent?.let { accent ->
+            Brush.verticalGradient(
+                colors = listOf(
+                    accent.copy(alpha = if (isDark) 0.16f else 0.12f),
+                    accent.copy(alpha = if (isDark) 0.05f else 0.04f)
+                )
+            )
+        }
+
+        // 3. Cached top internal glass depth sheen
+        val sheenAlpha = if (isDark) {
+            (highlightStrength * 0.32f).coerceIn(0.03f, 0.16f)
+        } else {
+            0.55f
+        }
+        val sheenBrush = Brush.verticalGradient(
+            colors = listOf(
+                voicePalette.sheenColor.copy(alpha = sheenAlpha),
+                Color.Transparent
+            ),
+            startY = 0f,
+            endY = (h * 0.42f).coerceAtLeast(1f)
+        )
+
+        // 4. Cached 1px directional specular rim
+        val strokePx = 1.dp.toPx()
+        val rimBase = voicePalette.rimStrokeBase
+        val rimBrush = if (isDark) {
+            val rimAccent = highlightAccent?.copy(alpha = (highlightStrength * 1.25f).coerceIn(0.22f, 0.56f))
+                ?: rimBase.copy(alpha = highlightStrength.coerceIn(0.16f, 0.44f))
+            Brush.linearGradient(
+                colors = listOf(
+                    rimBase.copy(alpha = (highlightStrength * 1.15f).coerceIn(0.18f, 0.48f)),
+                    rimAccent.copy(alpha = (highlightStrength * 0.42f).coerceIn(0.06f, 0.24f)),
+                    rimBase.copy(alpha = 0.06f),
+                    rimBase.copy(alpha = (highlightStrength * 0.55f).coerceIn(0.08f, 0.22f))
+                ),
+                start = Offset(0f, 0f),
+                end = Offset(w, h)
+            )
+        } else {
+            val rimAccent = highlightAccent?.copy(alpha = 0.42f) ?: rimBase.copy(alpha = 0.16f)
+            Brush.linearGradient(
+                colors = listOf(
+                    rimAccent,
+                    rimBase.copy(alpha = 0.12f),
+                    rimBase.copy(alpha = 0.18f)
+                ),
+                start = Offset(0f, 0f),
+                end = Offset(w, h)
+            )
+        }
+        val rimTopLeft = Offset(strokePx / 2f, strokePx / 2f)
+        val rimSize = Size((w - strokePx).coerceAtLeast(1f), (h - strokePx).coerceAtLeast(1f))
+        val rimCornerRadius = CornerRadius(
+            (radiusPx - strokePx / 2f).coerceAtLeast(0f),
+            (radiusPx - strokePx / 2f).coerceAtLeast(0f)
+        )
+        val rimStroke = Stroke(width = strokePx)
+
+        onDrawWithContent {
+            // 1. Live refracted backdrop layer (re-recorded ONLY when backdrop/position/size changes)
+            if (backdrop != null && localGlassLayer != null && cachedEffect != null && clipShapePath != null) {
                 val relOffset = itemOffsetInWindow - backdrop.rootOffsetInWindow
-                val blurPx = blurRadiusDp.toPx().coerceAtLeast(1f)
-                val refractPx = refractionDp.toPx().coerceAtLeast(1f)
-                val bezelPx = (minOf(w, h) * 0.24f).coerceIn(8f, 28f)
-
-                val effect = runCatching {
-                    val blurEffect = RenderEffect.createBlurEffect(
-                        blurPx,
-                        blurPx,
-                        Shader.TileMode.CLAMP
-                    )
-                    if (runtimeShader != null) {
-                        runtimeShader.setFloatUniform("resolution", w, h)
-                        runtimeShader.setFloatUniform("cornerRadius", radiusPx.coerceAtLeast(1f))
-                        runtimeShader.setFloatUniform("bezelWidth", bezelPx)
-                        runtimeShader.setFloatUniform("refractionStrength", refractPx)
-                        val lensEffect = RenderEffect.createRuntimeShaderEffect(runtimeShader, "content")
-                        RenderEffect.createChainEffect(lensEffect, blurEffect).asComposeRenderEffect()
-                    } else {
-                        blurEffect.asComposeRenderEffect()
-                    }
-                }.getOrNull()
-
-                if (effect != null) {
-                    localGlassLayer.renderEffect = effect
+                val version = backdrop.backdropVersion
+                if (
+                    recordCache.lastRelOffset != relOffset ||
+                    recordCache.lastSize != size ||
+                    recordCache.lastBackdropVersion != version
+                ) {
                     localGlassLayer.record {
                         translate(left = -relOffset.x, top = -relOffset.y) {
                             drawLayer(backdrop.graphicsLayer)
                         }
                     }
-                    clipPath(clipShapePath) {
-                        drawLayer(localGlassLayer)
-                    }
+                    recordCache.lastRelOffset = relOffset
+                    recordCache.lastSize = size
+                    recordCache.lastBackdropVersion = version
+                }
+                clipPath(clipShapePath) {
+                    drawLayer(localGlassLayer)
                 }
             }
 
-            // 2. Refined frosted glass body tint (subtle vertical depth gradient — zero neon wash)
-            val topTint = tintColor.copy(alpha = (tintAlpha * 0.88f).coerceIn(0.08f, 0.94f))
-            val bottomTint = tintColor.copy(alpha = (tintAlpha * 1.12f).coerceIn(0.12f, 0.96f))
-            drawRoundRect(
-                brush = Brush.verticalGradient(colors = listOf(topTint, bottomTint)),
-                cornerRadius = cr
-            )
-
-            // Optional whisper of semantic tint when a control is active (never neon)
-            if (highlightAccent != null) {
-                drawRoundRect(
-                    brush = Brush.verticalGradient(
-                        colors = listOf(
-                            highlightAccent.copy(alpha = 0.16f),
-                            highlightAccent.copy(alpha = 0.05f)
-                        )
-                    ),
-                    cornerRadius = cr
-                )
+            // 2. Frosted body tint + optional semantic whisper
+            drawRoundRect(brush = bodyBrush, cornerRadius = cr)
+            if (accentBrush != null) {
+                drawRoundRect(brush = accentBrush, cornerRadius = cr)
             }
 
-            // 3. Top internal glass depth sheen (subtle white bounce along upper lip)
-            val sheenBrush = Brush.verticalGradient(
-                colors = listOf(
-                    Color.White.copy(alpha = (highlightStrength * 0.32f).coerceIn(0.03f, 0.16f)),
-                    Color.Transparent
-                ),
-                startY = 0f,
-                endY = (h * 0.42f).coerceAtLeast(1f)
-            )
+            // 3. Top internal glass depth sheen
             drawRoundRect(brush = sheenBrush, cornerRadius = cr)
 
-            // 4. Crisp 1px directional specular rim (top-left bright white -> bottom-right subtle)
-            val strokePx = 1.dp.toPx()
-            val rimTopLeft = highlightAccent?.copy(alpha = (highlightStrength * 1.25f).coerceIn(0.22f, 0.56f))
-                ?: Color.White.copy(alpha = highlightStrength.coerceIn(0.16f, 0.44f))
-            val rimBrush = Brush.linearGradient(
-                colors = listOf(
-                    Color.White.copy(alpha = (highlightStrength * 1.15f).coerceIn(0.18f, 0.48f)),
-                    rimTopLeft.copy(alpha = (highlightStrength * 0.42f).coerceIn(0.06f, 0.24f)),
-                    Color.White.copy(alpha = 0.06f),
-                    Color.White.copy(alpha = (highlightStrength * 0.55f).coerceIn(0.08f, 0.22f))
-                ),
-                start = Offset(0f, 0f),
-                end = Offset(w, h)
-            )
+            // 4. Crisp 1px directional specular rim
             drawRoundRect(
                 brush = rimBrush,
-                topLeft = Offset(strokePx / 2f, strokePx / 2f),
-                size = Size((w - strokePx).coerceAtLeast(1f), (h - strokePx).coerceAtLeast(1f)),
-                cornerRadius = CornerRadius(
-                    (radiusPx - strokePx / 2f).coerceAtLeast(0f),
-                    (radiusPx - strokePx / 2f).coerceAtLeast(0f)
-                ),
-                style = Stroke(width = strokePx)
+                topLeft = rimTopLeft,
+                size = rimSize,
+                cornerRadius = rimCornerRadius,
+                style = rimStroke
             )
 
             // 5. Foreground content
             drawContent()
         }
+    }
 }
 
 /**
@@ -348,18 +517,21 @@ fun LiquidGlassIconButton(
     label: String? = null,
     size: Dp = 54.dp,
     iconSize: Dp = 21.dp,
-    tintColor: Color = VoiceSilverText,
-    accentColor: Color = VoiceAccentBlue,
+    tintColor: Color = Color.Unspecified,
+    accentColor: Color = Color.Unspecified,
     active: Boolean = false,
     enabled: Boolean = true,
     backdrop: LiquidGlassBackdropState? = null,
     hardwareBlurEnabled: Boolean = false,
     testTag: String? = null
 ) {
+    val voicePalette = rememberVoiceGlassPalette()
+    val resolvedTint = if (tintColor == Color.Unspecified) voicePalette.primaryText else tintColor
+    val resolvedAccent = if (accentColor == Color.Unspecified) voicePalette.accentBlue else accentColor
     val haptics = LocalHapticFeedback.current
     val interaction = remember { MutableInteractionSource() }
     val animatedTint by animateColorAsState(
-        targetValue = if (active) tintColor else tintColor.copy(alpha = 0.86f),
+        targetValue = if (active) resolvedTint else resolvedTint.copy(alpha = 0.86f),
         animationSpec = tween(180),
         label = "glassBtnTint"
     )
@@ -383,9 +555,9 @@ fun LiquidGlassIconButton(
                 .liquidGlassSurface(
                     cornerRadius = size / 2f,
                     backdrop = backdrop,
-                    tintColor = VoiceGlassDarkFill,
+                    tintColor = voicePalette.glassFill,
                     tintAlpha = baseFillAlpha,
-                    highlightAccent = if (active) accentColor else null,
+                    highlightAccent = if (active) resolvedAccent else null,
                     highlightStrength = if (active) 0.38f else 0.24f,
                     blurRadiusDp = 16.dp,
                     refractionDp = 8.dp
@@ -396,7 +568,7 @@ fun LiquidGlassIconButton(
                     enabled = enabled,
                     role = Role.Button,
                     interactionSource = interaction,
-                    indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.45f)),
+                    indication = ripple(bounded = true, color = voicePalette.rippleColor),
                     onClick = {
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onClick()
@@ -422,7 +594,7 @@ fun LiquidGlassIconButton(
                     fontWeight = FontWeight.Medium,
                     letterSpacing = 0.5.sp
                 ),
-                color = VoiceSilverText.copy(alpha = if (active) 0.92f else 0.56f),
+                color = voicePalette.primaryText.copy(alpha = if (active) 0.92f else 0.62f),
                 maxLines = 1
             )
         }
@@ -438,13 +610,15 @@ fun LiquidGlassPillButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     leadingIcon: ImageVector? = null,
-    accentColor: Color = VoiceAccentBlue,
+    accentColor: Color = Color.Unspecified,
     highlighted: Boolean = false,
     enabled: Boolean = true,
     backdrop: LiquidGlassBackdropState? = null,
     hardwareBlurEnabled: Boolean = false,
     testTag: String? = null
 ) {
+    val voicePalette = rememberVoiceGlassPalette()
+    val resolvedAccent = if (accentColor == Color.Unspecified) voicePalette.accentBlue else accentColor
     val haptics = LocalHapticFeedback.current
     val interaction = remember { MutableInteractionSource() }
     val shape = remember { RoundedCornerShape(999.dp) }
@@ -462,9 +636,9 @@ fun LiquidGlassPillButton(
             .liquidGlassSurface(
                 cornerRadius = 999.dp,
                 backdrop = backdrop,
-                tintColor = VoiceGlassDarkFill,
+                tintColor = voicePalette.glassFill,
                 tintAlpha = fillAlpha,
-                highlightAccent = if (highlighted) accentColor else null,
+                highlightAccent = if (highlighted) resolvedAccent else null,
                 highlightStrength = if (highlighted) 0.36f else 0.22f,
                 blurRadiusDp = 16.dp,
                 refractionDp = 7.dp
@@ -474,7 +648,7 @@ fun LiquidGlassPillButton(
                 enabled = enabled,
                 role = Role.Button,
                 interactionSource = interaction,
-                indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.40f)),
+                indication = ripple(bounded = true, color = voicePalette.rippleColor),
                 onClick = {
                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     onClick()
@@ -491,7 +665,7 @@ fun LiquidGlassPillButton(
                 Icon(
                     imageVector = leadingIcon,
                     contentDescription = null,
-                    tint = if (highlighted) accentColor else VoiceSilverText.copy(alpha = if (enabled) 0.88f else 0.38f),
+                    tint = if (highlighted) resolvedAccent else voicePalette.primaryText.copy(alpha = if (enabled) 0.88f else 0.38f),
                     modifier = Modifier.size(15.dp)
                 )
                 Spacer(modifier = Modifier.width(6.dp))
@@ -504,7 +678,7 @@ fun LiquidGlassPillButton(
                     fontWeight = FontWeight.SemiBold,
                     letterSpacing = 0.4.sp
                 ),
-                color = VoiceSilverText.copy(alpha = if (enabled) 0.94f else 0.40f),
+                color = voicePalette.primaryText.copy(alpha = if (enabled) 0.94f else 0.40f),
                 maxLines = 1
             )
         }
@@ -512,7 +686,7 @@ fun LiquidGlassPillButton(
 }
 
 /**
- * Architectural Liquid Glass container card with live AGSL refraction (or cross-window blur in overlays).
+ * Architectural Liquid Glass container card with live AGSL refraction (or frosted glass in overlays).
  */
 @Composable
 fun LiquidGlassCard(
@@ -524,6 +698,7 @@ fun LiquidGlassCard(
     tintAlphaOverride: Float? = null,
     content: @Composable BoxScope.() -> Unit
 ) {
+    val voicePalette = rememberVoiceGlassPalette()
     val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
     val tintAlpha = tintAlphaOverride ?: when {
         backdrop != null -> 0.56f
@@ -537,7 +712,7 @@ fun LiquidGlassCard(
             .liquidGlassSurface(
                 cornerRadius = cornerRadius,
                 backdrop = backdrop,
-                tintColor = VoiceGlassDarkFill,
+                tintColor = voicePalette.glassFill,
                 tintAlpha = tintAlpha,
                 highlightAccent = accentColor,
                 highlightStrength = if (accentColor != null) 0.32f else 0.24f,
@@ -551,24 +726,28 @@ fun LiquidGlassCard(
 /**
  * Minimal, restrained Apple-inspired audio-reactive Voice Control visualizer.
  *
- * Strictly crash-proof at every size (including 0px collapse animation frames):
- * - Early-returns when `size.width <= 1f || size.height <= 1f`
- * - Clamps all radial gradient radii with `.coerceAtLeast(1f)`
- * - Ensures `minBarH <= maxBarH` before calling `coerceIn(...)`
+ * 120fps draw-phase architecture:
+ * - Collects high-frequency [audioLevelsFlow] inside a [LaunchedEffect] driving a draw-phase-only
+ *   [Animatable] so audio RMS updates NEVER trigger recomposition of parent screens or overlays.
+ * - Defers `phaseState.value`, `breatheState.value`, and `smoothEnergy.value` reads strictly inside
+ *   `Canvas { ... }`.
+ * - Strictly guarded against <=1px collapse frames and unsafe `coerceIn` ranges.
  */
 @Composable
 fun VoiceControlVisualizer(
     status: LiveSessionStatus,
-    inputLevel: Float,
-    outputLevel: Float,
+    inputLevel: Float = 0f,
+    outputLevel: Float = 0f,
     activeToolName: String?,
     size: Dp,
     modifier: Modifier = Modifier,
     backdrop: LiquidGlassBackdropState? = null,
-    compact: Boolean = false
+    compact: Boolean = false,
+    audioLevelsFlow: StateFlow<AudioLevelSnapshot>? = null
 ) {
+    val voicePalette = rememberVoiceGlassPalette()
     val infinite = rememberInfiniteTransition(label = "voiceVisualizer")
-    val phase by infinite.animateFloat(
+    val phaseState = infinite.animateFloat(
         initialValue = 0f,
         targetValue = (2.0 * PI).toFloat(),
         animationSpec = infiniteRepeatable(
@@ -577,7 +756,7 @@ fun VoiceControlVisualizer(
         ),
         label = "voicePhase"
     )
-    val breathe by infinite.animateFloat(
+    val breatheState = infinite.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
@@ -587,30 +766,44 @@ fun VoiceControlVisualizer(
         label = "voiceBreathe"
     )
 
-    val rawEnergy = when (status) {
-        LiveSessionStatus.SPEAKING -> (0.24f + outputLevel * 0.90f).coerceIn(0.18f, 1f)
-        LiveSessionStatus.LISTENING -> (0.12f + inputLevel * 0.88f).coerceIn(0.08f, 1f)
-        LiveSessionStatus.EXECUTING_TOOL -> 0.42f
-        LiveSessionStatus.CONNECTING -> 0.34f
-        LiveSessionStatus.PAUSED -> 0.04f
-        LiveSessionStatus.ERROR -> 0.14f
-        LiveSessionStatus.IDLE -> 0.04f
+    val smoothEnergy = remember { Animatable(0.04f) }
+    LaunchedEffect(status, audioLevelsFlow, inputLevel, outputLevel) {
+        fun computeTargetEnergy(inLvl: Float, outLvl: Float): Float = when (status) {
+            LiveSessionStatus.SPEAKING -> (0.24f + outLvl * 0.90f).coerceIn(0.18f, 1f)
+            LiveSessionStatus.LISTENING -> (0.12f + inLvl * 0.88f).coerceIn(0.08f, 1f)
+            LiveSessionStatus.EXECUTING_TOOL -> 0.42f
+            LiveSessionStatus.CONNECTING -> 0.34f
+            LiveSessionStatus.PAUSED -> 0.04f
+            LiveSessionStatus.ERROR -> 0.14f
+            LiveSessionStatus.IDLE -> 0.04f
+        }
+
+        if (audioLevelsFlow != null && (status == LiveSessionStatus.SPEAKING || status == LiveSessionStatus.LISTENING)) {
+            audioLevelsFlow.collectLatest { snap ->
+                val target = computeTargetEnergy(snap.inputLevel, snap.outputLevel)
+                smoothEnergy.animateTo(
+                    targetValue = target,
+                    animationSpec = tween(durationMillis = 70, easing = FastOutSlowInEasing)
+                )
+            }
+        } else {
+            val target = computeTargetEnergy(inputLevel, outputLevel)
+            smoothEnergy.animateTo(
+                targetValue = target,
+                animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow)
+            )
+        }
     }
-    val smoothEnergy by animateFloatAsState(
-        targetValue = rawEnergy,
-        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow),
-        label = "voiceEnergy"
-    )
 
     val statusTint by animateColorAsState(
         targetValue = when (status) {
-            LiveSessionStatus.SPEAKING -> VoiceAccentTeal
-            LiveSessionStatus.LISTENING -> VoiceAccentBlue
-            LiveSessionStatus.EXECUTING_TOOL -> VoiceAccentMint
-            LiveSessionStatus.CONNECTING -> VoiceSilverText
-            LiveSessionStatus.PAUSED -> VoiceAccentAmber
-            LiveSessionStatus.ERROR -> VoiceAccentRed
-            LiveSessionStatus.IDLE -> VoiceSilverText
+            LiveSessionStatus.SPEAKING -> voicePalette.accentTeal
+            LiveSessionStatus.LISTENING -> voicePalette.accentBlue
+            LiveSessionStatus.EXECUTING_TOOL -> voicePalette.accentMint
+            LiveSessionStatus.CONNECTING -> voicePalette.primaryText
+            LiveSessionStatus.PAUSED -> voicePalette.accentAmber
+            LiveSessionStatus.ERROR -> voicePalette.accentRed
+            LiveSessionStatus.IDLE -> voicePalette.primaryText
         },
         animationSpec = tween(260),
         label = "voiceStatusTint"
@@ -628,7 +821,7 @@ fun VoiceControlVisualizer(
                 .liquidGlassSurface(
                     cornerRadius = discSize / 2f,
                     backdrop = backdrop,
-                    tintColor = VoiceGlassDarkFill,
+                    tintColor = voicePalette.glassFill,
                     tintAlpha = if (compact) 0.56f else 0.48f,
                     highlightAccent = if (status != LiveSessionStatus.IDLE) statusTint else null,
                     highlightStrength = if (status != LiveSessionStatus.IDLE) 0.36f else 0.24f,
@@ -642,6 +835,10 @@ fun VoiceControlVisualizer(
             val h = this.size.height
             if (w <= 1f || h <= 1f) return@Canvas
 
+            val phase = phaseState.value
+            val breathe = breatheState.value
+            val energy = smoothEnergy.value
+
             val cx = w / 2f
             val cy = h / 2f
             val minDim = minOf(w, h)
@@ -649,11 +846,11 @@ fun VoiceControlVisualizer(
 
             // 1. Subtle monochrome acoustic breath ring (strictly guarded radius >= 1f)
             if (status == LiveSessionStatus.LISTENING || status == LiveSessionStatus.SPEAKING) {
-                val breathR = (discRadius * (1.06f + smoothEnergy * 0.14f + breathe * 0.03f))
+                val breathR = (discRadius * (1.06f + energy * 0.14f + breathe * 0.03f))
                     .coerceAtMost(minDim * 0.48f)
                     .coerceAtLeast(1f)
                 drawCircle(
-                    color = statusTint.copy(alpha = (0.12f + smoothEnergy * 0.22f).coerceIn(0.06f, 0.36f)),
+                    color = statusTint.copy(alpha = (0.14f + energy * 0.24f).coerceIn(0.08f, 0.38f)),
                     radius = breathR,
                     center = Offset(cx, cy),
                     style = Stroke(width = if (compact) 1.dp.toPx() else 1.25.dp.toPx())
@@ -669,7 +866,7 @@ fun VoiceControlVisualizer(
                         colors = listOf(
                             Color.Transparent,
                             statusTint.copy(alpha = 0.72f),
-                            Color.White.copy(alpha = 0.90f),
+                            voicePalette.centerWaveBarColor.copy(alpha = 0.90f),
                             Color.Transparent
                         ),
                         center = Offset(cx, cy)
@@ -688,7 +885,7 @@ fun VoiceControlVisualizer(
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        statusTint.copy(alpha = (0.08f + smoothEnergy * 0.14f).coerceIn(0.04f, 0.24f)),
+                        statusTint.copy(alpha = (0.08f + energy * 0.14f).coerceIn(0.04f, 0.24f)),
                         Color.Transparent
                     ),
                     center = Offset(cx, cy),
@@ -716,7 +913,7 @@ fun VoiceControlVisualizer(
                     LiveSessionStatus.SPEAKING,
                     LiveSessionStatus.LISTENING -> {
                         val wave = sin(phase * 3.0f + i * 0.95f) * 0.5f + 0.5f
-                        (0.14f + (smoothEnergy * 0.72f + wave * 0.18f) * envelope)
+                        (0.14f + (energy * 0.72f + wave * 0.18f) * envelope)
                     }
                     LiveSessionStatus.CONNECTING,
                     LiveSessionStatus.EXECUTING_TOOL -> {
@@ -732,10 +929,10 @@ fun VoiceControlVisualizer(
                 val barHeight = (maxBarH * motion).coerceIn(minBarH, maxBarH)
                 val bx = cx - totalWidth / 2f + i * barSpacing
                 val barColor = if (status == LiveSessionStatus.SPEAKING || status == LiveSessionStatus.LISTENING) {
-                    if (abs(i - centerIdx) <= 1f) Color.White.copy(alpha = 0.96f)
-                    else statusTint.copy(alpha = 0.82f)
+                    if (abs(i - centerIdx) <= 1f) voicePalette.centerWaveBarColor
+                    else statusTint.copy(alpha = 0.86f)
                 } else {
-                    statusTint.copy(alpha = if (status == LiveSessionStatus.IDLE) 0.58f else 0.84f)
+                    statusTint.copy(alpha = if (status == LiveSessionStatus.IDLE) 0.60f else 0.86f)
                 }
                 drawLine(
                     color = barColor,
@@ -761,7 +958,7 @@ fun VoiceControlVisualizer(
                         fontWeight = FontWeight.SemiBold,
                         letterSpacing = 0.4.sp
                     ),
-                    color = VoiceAccentMint
+                    color = voicePalette.accentMint
                 )
             }
         }

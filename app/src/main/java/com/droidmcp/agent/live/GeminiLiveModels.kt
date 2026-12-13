@@ -154,6 +154,16 @@ enum class InstantScreenAction(
     )
 }
 
+/**
+ * High-frequency (~20-30Hz) audio RMS meter decoupled from [GeminiLiveUiState] so live
+ * microphone/speaker energy updates animate strictly inside the visualizer's draw phase
+ * without recomposing screens, floating overlays, or notification observers.
+ */
+data class AudioLevelSnapshot(
+    val inputLevel: Float = 0f,
+    val outputLevel: Float = 0f
+)
+
 data class GeminiLiveUiState(
     val status: LiveSessionStatus = LiveSessionStatus.IDLE,
     val isConnected: Boolean = false,

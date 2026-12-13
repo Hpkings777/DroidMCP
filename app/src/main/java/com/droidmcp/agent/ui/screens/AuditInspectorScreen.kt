@@ -57,6 +57,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -240,8 +241,8 @@ fun AuditInspectorScreen(
                                 ActivityStatusFilter.ALL -> palette.invertedSurface
                             }
                             val activeFg = when (filter) {
-                                ActivityStatusFilter.ERRORS -> Color.White
-                                ActivityStatusFilter.DENIED -> Color(0xFF09090B)
+                                ActivityStatusFilter.ERRORS -> if (palette.signalRed.luminance() > 0.5f) Color(0xFF09090B) else Color(0xFFFFFFFF)
+                                ActivityStatusFilter.DENIED -> if (palette.amber.luminance() > 0.5f) Color(0xFF09090B) else Color(0xFFFFFFFF)
                                 ActivityStatusFilter.ALL -> palette.invertedText
                             }
                             DeckFilterChip(

@@ -212,8 +212,8 @@ fun DroidMcpRootApp(
     val tabs = remember(missingCorePermCount) {
         listOf(
             NavTabItem(ROUTE_DASHBOARD, "Control", Icons.Default.Dashboard),
-            NavTabItem(ROUTE_GEMINI_LIVE, "Voice", Icons.Default.GraphicEq),
             NavTabItem(ROUTE_TOOLS, "Tools", Icons.Default.Build),
+            NavTabItem(ROUTE_GEMINI_LIVE, "Voice", Icons.Default.GraphicEq),
             NavTabItem(ROUTE_AUDIT, "Activity", Icons.AutoMirrored.Filled.ReceiptLong),
             NavTabItem(ROUTE_SURVIVAL, "System", Icons.Default.Settings, badgeCount = missingCorePermCount)
         )
@@ -284,7 +284,8 @@ fun DroidMcpRootApp(
 
                             ROUTE_GEMINI_LIVE -> GeminiLiveRoute(
                                 viewModel = viewModel,
-                                bottomBarInsetDp = if (useRail) 0 else 86,
+                                bottomBarInsetDp = if (useRail) 10 else 84,
+                                showBackButton = false,
                                 onClose = { currentRoute = ROUTE_DASHBOARD },
                                 onRequestAudioPermission = { action ->
                                     pendingAudioPermissionAction = action
@@ -301,7 +302,8 @@ fun DroidMcpRootApp(
                     )
 
                     if (!useRail) {
-                        LiquidGlassBottomPillBar(
+                        BottomNavDockHost(
+                            viewModel = viewModel,
                             tabs = tabs,
                             selectedRoute = currentRoute,
                             onSelect = { currentRoute = it },
@@ -315,6 +317,30 @@ fun DroidMcpRootApp(
             FallbackActionFxHost(viewModel = viewModel)
         }
     }
+}
+
+@Composable
+private fun BottomNavDockHost(
+    viewModel: DroidMcpViewModel,
+    tabs: List<NavTabItem>,
+    selectedRoute: String,
+    onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val isVoiceSessionActive by remember(viewModel) {
+        viewModel.geminiLiveState
+            .map { it.isConnected || it.status == com.droidmcp.agent.live.LiveSessionStatus.CONNECTING }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
+
+    LiquidGlassBottomPillBar(
+        tabs = tabs,
+        selectedRoute = selectedRoute,
+        onSelect = onSelect,
+        centerRoute = ROUTE_GEMINI_LIVE,
+        centerActiveSession = isVoiceSessionActive,
+        modifier = modifier
+    )
 }
 
 @Composable
@@ -423,7 +449,8 @@ private fun DashboardRoute(
 @Composable
 private fun GeminiLiveRoute(
     viewModel: DroidMcpViewModel,
-    bottomBarInsetDp: Int = 86,
+    bottomBarInsetDp: Int = 84,
+    showBackButton: Boolean = false,
     onClose: () -> Unit,
     onRequestAudioPermission: (String) -> Unit
 ) {
@@ -435,8 +462,10 @@ private fun GeminiLiveRoute(
 
     GeminiLiveScreen(
         liveState = liveState,
+        audioLevelsFlow = viewModel.geminiLiveAudioLevels,
         savedApiKey = config.geminiApiKey,
         bottomBarInsetDp = bottomBarInsetDp,
+        showBackButton = showBackButton,
         onClose = onClose,
         onConnectVoice = {
             if (liveState.micPermissionGranted) {

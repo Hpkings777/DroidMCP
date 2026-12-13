@@ -82,6 +82,30 @@ class GeminiLiveSessionController @Inject constructor(
     )
     val uiState: StateFlow<GeminiLiveUiState> = _uiState.asStateFlow()
 
+    private val _audioLevels = MutableStateFlow(AudioLevelSnapshot())
+    val audioLevels: StateFlow<AudioLevelSnapshot> = _audioLevels.asStateFlow()
+
+    private fun updateInputAudioLevel(level: Float) {
+        val clamped = level.coerceIn(0f, 1f)
+        _audioLevels.update { cur ->
+            if (kotlin.math.abs(cur.inputLevel - clamped) < 0.004f) cur else cur.copy(inputLevel = clamped)
+        }
+    }
+
+    private fun updateOutputAudioLevel(level: Float) {
+        val clamped = level.coerceIn(0f, 1f)
+        _audioLevels.update { cur ->
+            if (kotlin.math.abs(cur.outputLevel - clamped) < 0.004f) cur else cur.copy(outputLevel = clamped)
+        }
+    }
+
+    private fun resetAudioLevels() {
+        val cur = _audioLevels.value
+        if (cur.inputLevel != 0f || cur.outputLevel != 0f) {
+            _audioLevels.value = AudioLevelSnapshot()
+        }
+    }
+
     private val sessionGeneration = AtomicLong(0L)
     private val setupAcknowledged = AtomicBoolean(false)
     private val userInitiatedStop = AtomicBoolean(false)
@@ -253,7 +277,7 @@ class GeminiLiveSessionController @Inject constructor(
         val s = _uiState.value
         if (s.isConnected && !s.isPaused) {
             if (enabled) {
-                audioEngine.stopCapture { lvl -> _uiState.update { it.copy(inputAudioLevel = lvl) } }
+                audioEngine.stopCapture { lvl -> updateInputAudioLevel(lvl) }
                 activeWebSocket?.send(GeminiLiveProtocol.buildAudioStreamEndMessage())
             } else if (!s.micMuted && setupAcknowledged.get()) {
                 startMicCaptureIfAllowed()
@@ -284,7 +308,7 @@ class GeminiLiveSessionController @Inject constructor(
             startMicCaptureIfAllowed()
         } else {
             _uiState.update { it.copy(isPttHolding = false) }
-            audioEngine.stopCapture { lvl -> _uiState.update { it.copy(inputAudioLevel = lvl) } }
+            audioEngine.stopCapture { lvl -> updateInputAudioLevel(lvl) }
             activeWebSocket?.send(GeminiLiveProtocol.buildAudioStreamEndMessage())
         }
     }
@@ -556,11 +580,10 @@ class GeminiLiveSessionController @Inject constructor(
                 selectedVoiceName = voiceName,
                 voiceChangedPendingReconnect = false,
                 errorMessage = null,
-                activeToolName = null,
-                inputAudioLevel = 0f,
-                outputAudioLevel = 0f
+                activeToolName = null
             )
         }
+        resetAudioLevels()
 
         // Ensure foreground service keeps Voice Control session alive in background across apps
         runCatching { McpHostForegroundService.startLiveSession(context) }
@@ -605,7 +628,7 @@ class GeminiLiveSessionController @Inject constructor(
         }
         audioEngine.setSpeakerMuted(_uiState.value.speakerMuted)
         audioEngine.startPlaybackLoop { outRms ->
-            _uiState.update { it.copy(outputAudioLevel = outRms) }
+            updateOutputAudioLevel(outRms)
         }
 
         val req = Request.Builder()
@@ -703,7 +726,7 @@ class GeminiLiveSessionController @Inject constructor(
         _uiState.update { it.copy(micMuted = nextMuted, isPaused = false, errorMessage = null) }
         if (!current.isConnected) return
         if (nextMuted) {
-            audioEngine.stopCapture { lvl -> _uiState.update { it.copy(inputAudioLevel = lvl) } }
+            audioEngine.stopCapture { lvl -> updateInputAudioLevel(lvl) }
             activeWebSocket?.send(GeminiLiveProtocol.buildAudioStreamEndMessage())
         } else {
             startMicCaptureIfAllowed()
@@ -715,16 +738,15 @@ class GeminiLiveSessionController @Inject constructor(
         if (!current.isConnected) return
         val nextPaused = !current.isPaused
         if (nextPaused) {
-            audioEngine.stopCapture { lvl -> _uiState.update { it.copy(inputAudioLevel = lvl) } }
+            audioEngine.stopCapture { lvl -> updateInputAudioLevel(lvl) }
             audioEngine.flushPlayback()
             audioEngine.releaseSessionAudio()
             activeWebSocket?.send(GeminiLiveProtocol.buildAudioStreamEndMessage())
+            resetAudioLevels()
             _uiState.update {
                 it.copy(
                     isPaused = true,
-                    status = LiveSessionStatus.PAUSED,
-                    inputAudioLevel = 0f,
-                    outputAudioLevel = 0f
+                    status = LiveSessionStatus.PAUSED
                 )
             }
         } else {
@@ -745,14 +767,15 @@ class GeminiLiveSessionController @Inject constructor(
     fun toggleSpeakerMute() {
         val nextMuted = !_uiState.value.speakerMuted
         audioEngine.setSpeakerMuted(nextMuted)
-        _uiState.update { it.copy(speakerMuted = nextMuted, outputAudioLevel = if (nextMuted) 0f else it.outputAudioLevel) }
+        if (nextMuted) updateOutputAudioLevel(0f)
+        _uiState.update { it.copy(speakerMuted = nextMuted) }
     }
 
     fun interruptPlayback() {
         audioEngine.flushPlayback()
+        updateOutputAudioLevel(0f)
         _uiState.update {
             it.copy(
-                outputAudioLevel = 0f,
                 status = if (it.isConnected && !it.isPaused) LiveSessionStatus.LISTENING else it.status
             )
         }
@@ -870,7 +893,7 @@ class GeminiLiveSessionController @Inject constructor(
                 }
             },
             onInputLevel = { lvl ->
-                _uiState.update { it.copy(inputAudioLevel = lvl) }
+                updateInputAudioLevel(lvl)
             }
         )
         if (!started) {
@@ -948,9 +971,9 @@ class GeminiLiveSessionController @Inject constructor(
                 GeminiLiveServerEvent.Interrupted -> {
                     audioEngine.flushPlayback()
                     finalizePartials()
+                    updateOutputAudioLevel(0f)
                     _uiState.update {
                         it.copy(
-                            outputAudioLevel = 0f,
                             status = if (it.isPaused) LiveSessionStatus.PAUSED else LiveSessionStatus.LISTENING
                         )
                     }
@@ -959,9 +982,9 @@ class GeminiLiveSessionController @Inject constructor(
                 GeminiLiveServerEvent.TurnComplete -> {
                     finalizePartials()
                     if (inFlightToolJobs.isEmpty()) {
+                        updateOutputAudioLevel(0f)
                         _uiState.update {
                             it.copy(
-                                outputAudioLevel = 0f,
                                 status = if (it.isPaused) LiveSessionStatus.PAUSED else LiveSessionStatus.LISTENING
                             )
                         }
@@ -1158,9 +1181,9 @@ class GeminiLiveSessionController @Inject constructor(
         speakingDecayJob = scope.launch {
             delay(1_100L)
             if (sessionGeneration.get() == myGen && _uiState.value.status == LiveSessionStatus.SPEAKING) {
+                updateOutputAudioLevel(0f)
                 _uiState.update {
                     it.copy(
-                        outputAudioLevel = 0f,
                         status = if (it.isPaused) LiveSessionStatus.PAUSED else LiveSessionStatus.LISTENING
                     )
                 }
@@ -1255,9 +1278,10 @@ class GeminiLiveSessionController @Inject constructor(
         runCatching { ws?.close(1000, "Voice Control session ended") }
 
         audioEngine.stopAll(
-            onInputLevel = { lvl -> _uiState.update { it.copy(inputAudioLevel = lvl) } },
-            onOutputLevel = { lvl -> _uiState.update { it.copy(outputAudioLevel = lvl) } }
+            onInputLevel = { lvl -> updateInputAudioLevel(lvl) },
+            onOutputLevel = { lvl -> updateOutputAudioLevel(lvl) }
         )
+        resetAudioLevels()
 
         finalizePartials()
         if (emitIdle) {
@@ -1271,8 +1295,6 @@ class GeminiLiveSessionController @Inject constructor(
                     isPttHolding = false,
                     voiceChangedPendingReconnect = false,
                     activeToolName = null,
-                    inputAudioLevel = 0f,
-                    outputAudioLevel = 0f,
                     sessionStartedAtMs = 0L
                 )
             }

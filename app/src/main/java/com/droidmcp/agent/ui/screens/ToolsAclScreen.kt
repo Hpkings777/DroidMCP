@@ -63,6 +63,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -365,8 +366,8 @@ fun ToolsAclScreen(
                                     else -> palette.invertedSurface
                                 },
                                 activeContent = when {
-                                    isPrivacy -> Color(0xFF09090B)
-                                    isMacros && isRecordingMacro -> Color.White
+                                    isPrivacy -> if (palette.amber.luminance() > 0.5f) Color(0xFF09090B) else Color(0xFFFFFFFF)
+                                    isMacros && isRecordingMacro -> if (palette.signalRed.luminance() > 0.5f) Color(0xFF09090B) else Color(0xFFFFFFFF)
                                     else -> palette.invertedText
                                 },
                                 modifier = Modifier.testTag("filter_${group.name.lowercase()}")
@@ -396,7 +397,7 @@ fun ToolsAclScreen(
                                         shape = RoundedCornerShape(10.dp),
                                         colors = ButtonDefaults.buttonColors(
                                             containerColor = palette.signalRed,
-                                            contentColor = Color.White
+                                            contentColor = if (palette.signalRed.luminance() > 0.5f) Color(0xFF09090B) else Color(0xFFFFFFFF)
                                         ),
                                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                         modifier = Modifier.testTag("macro_stop_save_button")
