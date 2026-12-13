@@ -8,10 +8,14 @@ import com.droidmcp.agent.data.config.SecureConfigStore
 import com.droidmcp.agent.data.db.AuditLogDao
 import com.droidmcp.agent.data.db.BlockedPackageDao
 import com.droidmcp.agent.data.db.DroidMcpDatabase
+import com.droidmcp.agent.data.db.MacroDao
+import com.droidmcp.agent.data.db.PolicyRepository
 import com.droidmcp.agent.data.db.ToolPolicyDao
+import com.droidmcp.agent.domain.AppPrivacyMode
 import com.droidmcp.agent.mcp.McpHttpServer
 import com.droidmcp.agent.mcp.McpJsonRpcHandler
 import com.droidmcp.agent.mcp.McpTrafficBus
+import com.droidmcp.agent.mcp.MirrorFrameResult
 import com.droidmcp.agent.security.AccessControlEngine
 import com.droidmcp.agent.security.AgentActivityBus
 import com.droidmcp.agent.security.AuditSink
@@ -20,6 +24,7 @@ import com.droidmcp.agent.security.PolicyProvider
 import com.droidmcp.agent.security.RoomAuditSink
 import com.droidmcp.agent.security.RoomPolicyProvider
 import com.droidmcp.agent.service.DynamicAgentOverlayController
+import com.droidmcp.agent.service.SensitiveOverlayGuard
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -40,7 +45,13 @@ object AppModule {
             context,
             DroidMcpDatabase::class.java,
             "droidmcp_database.db"
-        ).fallbackToDestructiveMigration(dropAllTables = false).build()
+        )
+            .addMigrations(
+                DroidMcpDatabase.MIGRATION_1_2,
+                DroidMcpDatabase.MIGRATION_2_3
+            )
+            .fallbackToDestructiveMigration(dropAllTables = false)
+            .build()
 
     @Provides
     fun provideToolPolicyDao(db: DroidMcpDatabase): ToolPolicyDao = db.toolPolicyDao()
@@ -50,6 +61,9 @@ object AppModule {
 
     @Provides
     fun provideAuditLogDao(db: DroidMcpDatabase): AuditLogDao = db.auditLogDao()
+
+    @Provides
+    fun provideMacroDao(db: DroidMcpDatabase): MacroDao = db.macroDao()
 
     @Provides
     @Singleton
@@ -84,7 +98,8 @@ object AppModule {
         hitlPrompter: HitlPrompter,
         toolExecutor: DeviceToolExecutor,
         activityBus: AgentActivityBus,
-        trafficBus: McpTrafficBus
+        trafficBus: McpTrafficBus,
+        macroRepository: com.droidmcp.agent.data.db.MacroRepository
     ): AccessControlEngine = AccessControlEngine(
         configProvider = { configStore.config.value },
         policyProvider = policyProvider,
@@ -92,7 +107,8 @@ object AppModule {
         hitlPrompter = hitlPrompter,
         toolExecutor = toolExecutor,
         activityBus = activityBus,
-        trafficBus = trafficBus
+        trafficBus = trafficBus,
+        macroLookup = { name -> macroRepository.findByName(name) }
     )
 
     @Provides
@@ -106,9 +122,30 @@ object AppModule {
     @Singleton
     fun provideMcpHttpServer(
         configStore: SecureConfigStore,
-        rpcHandler: McpJsonRpcHandler
+        rpcHandler: McpJsonRpcHandler,
+        policyRepository: PolicyRepository,
+        bridge: DeviceAutomationBridge
     ): McpHttpServer = McpHttpServer(
         configProvider = { configStore.config.value },
-        rpcHandler = rpcHandler
+        rpcHandler = rpcHandler,
+        mirrorFrameProvider = {
+            val fg = bridge.getForegroundPackage()
+            val isSystemSensitive = !fg.isNullOrBlank() && fg in SensitiveOverlayGuard.SYSTEM_SECURITY_PACKAGES
+            val privacyMode = if (!fg.isNullOrBlank()) {
+                policyRepository.getPackagePrivacyMode(fg)
+            } else {
+                AppPrivacyMode.FULL_CONTROL
+            }
+            if (isSystemSensitive || privacyMode == AppPrivacyMode.BLOCKED) {
+                MirrorFrameResult.PrivacyBlocked
+            } else {
+                val bytes = bridge.captureMirrorJpegBytes()
+                if (bytes != null && bytes.isNotEmpty()) {
+                    MirrorFrameResult.Frame(bytes)
+                } else {
+                    MirrorFrameResult.Unavailable
+                }
+            }
+        }
     )
 }

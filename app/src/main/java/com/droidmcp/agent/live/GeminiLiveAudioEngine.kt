@@ -5,12 +5,17 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
+import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -20,6 +25,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
@@ -29,15 +37,22 @@ import kotlin.math.sqrt
 
 /**
  * Full-duplex PCM audio engine for Voice Control (`16 kHz` 16-bit mono capture -> `24 kHz` 16-bit
- * mono playback) with hardware AEC/NS when available, real-time RMS metering, and lock-synchronized
- * non-blocking playback writes for stutter-free instantaneous barge-in flushes.
+ * mono playback) with:
+ * - Hardware AEC/NS when available and lock-synchronized non-blocking playback writes.
+ * - Proper `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK` lifecycle so background music ducks smoothly
+ *   during active sessions and resumes on pause/stop.
+ * - Modern Android 12+ (`setCommunicationDevice`) and API 29-30 Bluetooth SCO/LE headset +
+ *   speakerphone routing with live device availability tracking.
  */
 @Singleton
 class GeminiLiveAudioEngine @Inject constructor(
     @ApplicationContext private val context: Context
 ) {
     private val audioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val audioManager: AudioManager? =
+        runCatching { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }.getOrNull()
     private val trackLock = Any()
+    private val routingLock = Any()
 
     private var recordJob: Job? = null
     private var playbackJob: Job? = null
@@ -45,11 +60,41 @@ class GeminiLiveAudioEngine @Inject constructor(
     private var audioTrack: AudioTrack? = null
     private var echoCanceler: AcousticEchoCanceler? = null
     private var noiseSuppressor: NoiseSuppressor? = null
+    private var focusRequest: AudioFocusRequest? = null
+    private var deviceCallbackRegistered = false
+    private var onFocusLostCallback: (() -> Unit)? = null
 
     private val playbackQueue = Channel<ByteArray>(capacity = 256)
     private val isCapturing = AtomicBoolean(false)
     private val isSpeakerMuted = AtomicBoolean(false)
     private val isFlushing = AtomicBoolean(false)
+    private val isSessionAudioActive = AtomicBoolean(false)
+
+    private val _audioRoute = MutableStateFlow(AudioOutputRoute.AUTO)
+    val audioRoute: StateFlow<AudioOutputRoute> = _audioRoute.asStateFlow()
+
+    private val _bluetoothAvailable = MutableStateFlow(false)
+    val bluetoothAvailable: StateFlow<Boolean> = _bluetoothAvailable.asStateFlow()
+
+    private val deviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+            refreshBluetoothAvailability()
+            if (isSessionAudioActive.get() && _audioRoute.value == AudioOutputRoute.AUTO) {
+                applyAudioRoutingLocked(_audioRoute.value)
+            }
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+            refreshBluetoothAvailability()
+            if (isSessionAudioActive.get()) {
+                applyAudioRoutingLocked(_audioRoute.value)
+            }
+        }
+    }
+
+    init {
+        refreshBluetoothAvailability()
+    }
 
     fun hasRecordAudioPermission(): Boolean =
         ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
@@ -59,6 +104,65 @@ class GeminiLiveAudioEngine @Inject constructor(
         isSpeakerMuted.set(muted)
         if (muted) {
             flushPlayback()
+        }
+    }
+
+    fun refreshBluetoothAvailability(): Boolean {
+        val available = findPreferredBluetoothDevice() != null
+        _bluetoothAvailable.value = available
+        return available
+    }
+
+    fun setAudioRoute(route: AudioOutputRoute) {
+        val effective = if (route == AudioOutputRoute.BLUETOOTH && !refreshBluetoothAvailability()) {
+            AudioOutputRoute.AUTO
+        } else {
+            route
+        }
+        _audioRoute.value = effective
+        if (isSessionAudioActive.get()) {
+            synchronized(routingLock) {
+                applyAudioRoutingLocked(effective)
+            }
+        }
+    }
+
+    fun cycleAudioRoute(): AudioOutputRoute {
+        val btAvail = refreshBluetoothAvailability()
+        val next = when (_audioRoute.value) {
+            AudioOutputRoute.AUTO -> if (btAvail) AudioOutputRoute.BLUETOOTH else AudioOutputRoute.SPEAKER
+            AudioOutputRoute.BLUETOOTH -> AudioOutputRoute.SPEAKER
+            AudioOutputRoute.SPEAKER -> AudioOutputRoute.AUTO
+        }
+        setAudioRoute(next)
+        return _audioRoute.value
+    }
+
+    /**
+     * Requests `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK` and applies the active Bluetooth/Speaker
+     * communication route for the Voice Control session.
+     */
+    fun activateSessionAudio(onPermanentFocusLoss: (() -> Unit)? = null) {
+        onFocusLostCallback = onPermanentFocusLoss
+        isSessionAudioActive.set(true)
+        synchronized(routingLock) {
+            registerDeviceCallbackLocked()
+            requestAudioFocusLocked()
+            refreshBluetoothAvailability()
+            applyAudioRoutingLocked(_audioRoute.value)
+        }
+    }
+
+    /**
+     * Releases audio focus & communication device routing cleanly (called on pause or session stop)
+     * so background music/podcasts automatically unduck and resume.
+     */
+    fun releaseSessionAudio() {
+        isSessionAudioActive.set(false)
+        synchronized(routingLock) {
+            clearAudioRoutingLocked()
+            abandonAudioFocusLocked()
+            unregisterDeviceCallbackLocked()
         }
     }
 
@@ -162,7 +266,7 @@ class GeminiLiveAudioEngine @Inject constructor(
             AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
@@ -216,7 +320,7 @@ class GeminiLiveAudioEngine @Inject constructor(
                     }
                     when {
                         written > 0 -> offset += written
-                        written == 0 -> delay(4L) // Buffer momentarily full — yield without holding trackLock
+                        written == 0 -> delay(4L)
                         else -> break
                     }
                 }
@@ -270,7 +374,132 @@ class GeminiLiveAudioEngine @Inject constructor(
             runCatching { track?.release() }
         }
         isFlushing.set(false)
+        releaseSessionAudio()
         onOutputLevel?.invoke(0f)
+    }
+
+    private fun requestAudioFocusLocked() {
+        val am = audioManager ?: return
+        if (focusRequest != null) return
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            .setAudioAttributes(attrs)
+            .setAcceptsDelayedFocusGain(false)
+            .setOnAudioFocusChangeListener { focusChange ->
+                when (focusChange) {
+                    AudioManager.AUDIOFOCUS_LOSS -> {
+                        onFocusLostCallback?.invoke()
+                    }
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                        flushPlayback()
+                    }
+                }
+            }
+            .build()
+        val res = runCatching { am.requestAudioFocus(req) }.getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+        if (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            focusRequest = req
+        }
+    }
+
+    private fun abandonAudioFocusLocked() {
+        val am = audioManager ?: return
+        val req = focusRequest ?: return
+        focusRequest = null
+        runCatching { am.abandonAudioFocusRequest(req) }
+    }
+
+    private fun registerDeviceCallbackLocked() {
+        val am = audioManager ?: return
+        if (deviceCallbackRegistered) return
+        runCatching {
+            am.registerAudioDeviceCallback(deviceCallback, null)
+            deviceCallbackRegistered = true
+        }
+    }
+
+    private fun unregisterDeviceCallbackLocked() {
+        val am = audioManager ?: return
+        if (!deviceCallbackRegistered) return
+        runCatching { am.unregisterAudioDeviceCallback(deviceCallback) }
+        deviceCallbackRegistered = false
+    }
+
+    private fun findPreferredBluetoothDevice(): AudioDeviceInfo? {
+        val am = audioManager ?: return null
+        val devices = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching { am.availableCommunicationDevices }.getOrNull().orEmpty()
+        } else {
+            runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList() }.getOrNull().orEmpty()
+        }
+        return devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
+            ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+            ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLE_SPEAKER }
+            ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
+    }
+
+    private fun applyAudioRoutingLocked(route: AudioOutputRoute) {
+        val am = audioManager ?: return
+        runCatching { am.mode = AudioManager.MODE_IN_COMMUNICATION }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val commDevices = runCatching { am.availableCommunicationDevices }.getOrNull().orEmpty()
+            val targetDevice: AudioDeviceInfo? = when (route) {
+                AudioOutputRoute.BLUETOOTH -> findPreferredBluetoothDevice()
+                AudioOutputRoute.SPEAKER -> commDevices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                AudioOutputRoute.AUTO -> {
+                    findPreferredBluetoothDevice()
+                        ?: commDevices.firstOrNull {
+                            it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                                it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                        }
+                        ?: commDevices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                }
+            }
+            if (targetDevice != null) {
+                runCatching { am.setCommunicationDevice(targetDevice) }
+            }
+        } else {
+            applyLegacyAudioRouting(am, route)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyLegacyAudioRouting(am: AudioManager, route: AudioOutputRoute) {
+        val useBt = (route == AudioOutputRoute.BLUETOOTH) ||
+            (route == AudioOutputRoute.AUTO && findPreferredBluetoothDevice() != null)
+        runCatching {
+            if (useBt) {
+                am.isSpeakerphoneOn = false
+                am.startBluetoothSco()
+                am.isBluetoothScoOn = true
+            } else {
+                am.stopBluetoothSco()
+                am.isBluetoothScoOn = false
+                am.isSpeakerphoneOn = true
+            }
+        }
+    }
+
+    private fun clearAudioRoutingLocked() {
+        val am = audioManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching { am.clearCommunicationDevice() }
+        } else {
+            clearLegacyAudioRouting(am)
+        }
+        runCatching { am.mode = AudioManager.MODE_NORMAL }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun clearLegacyAudioRouting(am: AudioManager) {
+        runCatching {
+            am.stopBluetoothSco()
+            am.isBluetoothScoOn = false
+            am.isSpeakerphoneOn = false
+        }
     }
 
     companion object {

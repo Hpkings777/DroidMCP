@@ -1,8 +1,14 @@
 package com.droidmcp.agent.mcp
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color as AndroidColor
+import android.graphics.Paint
 import android.util.Log
 import com.droidmcp.agent.domain.AgentConfig
+import com.droidmcp.agent.domain.ScopedBearerToken
 import com.droidmcp.agent.domain.ServerMetrics
+import com.droidmcp.agent.domain.TokenScope
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -21,6 +27,7 @@ import io.ktor.server.request.header
 import io.ktor.server.request.path
 import io.ktor.server.request.receiveText
 import io.ktor.server.response.header
+import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
@@ -30,6 +37,8 @@ import io.ktor.server.routing.routing
 import io.ktor.server.sse.SSE
 import io.ktor.server.sse.sse
 import io.ktor.sse.ServerSentEvent
+import io.ktor.util.AttributeKey
+import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -151,12 +160,47 @@ object McpSecurityValidator {
     const val DEFAULT_AUTH_FAILURE_LIMIT_RPM = 20
 
     fun verifyBearerToken(authHeader: String?, expectedToken: String): Boolean {
-        if (expectedToken.isBlank() || authHeader.isNullOrBlank()) return false
-        if (!authHeader.startsWith("Bearer ", ignoreCase = false)) return false
+        return resolveBearerTokenScope(authHeader, expectedToken, emptyList()) != null
+    }
+
+    /**
+     * Constant-time verification against the primary full-control Bearer token and all
+     * active scoped Bearer tokens (`READ_ONLY` or `FULL_CONTROL`).
+     */
+    fun resolveBearerTokenScope(
+        authHeader: String?,
+        primaryToken: String,
+        scopedTokens: List<ScopedBearerToken> = emptyList()
+    ): TokenScope? {
+        if (authHeader.isNullOrBlank()) return null
+        if (!authHeader.startsWith("Bearer ", ignoreCase = false)) return null
         val provided = authHeader.removePrefix("Bearer ").trim()
-        val expectedBytes = expectedToken.toByteArray(Charsets.UTF_8)
-        val providedBytes = provided.toByteArray(Charsets.UTF_8)
-        return MessageDigest.isEqual(expectedBytes, providedBytes)
+        return resolveTokenStringScope(provided, primaryToken, scopedTokens)
+    }
+
+    fun resolveTokenStringScope(
+        providedToken: String?,
+        primaryToken: String,
+        scopedTokens: List<ScopedBearerToken> = emptyList()
+    ): TokenScope? {
+        val cleanProvided = providedToken?.trim().orEmpty()
+        if (cleanProvided.isBlank()) return null
+        val providedBytes = cleanProvided.toByteArray(Charsets.UTF_8)
+
+        if (primaryToken.isNotBlank()) {
+            val expectedBytes = primaryToken.toByteArray(Charsets.UTF_8)
+            if (MessageDigest.isEqual(expectedBytes, providedBytes)) {
+                return TokenScope.FULL_CONTROL
+            }
+        }
+        for (scoped in scopedTokens) {
+            if (scoped.token.isBlank()) continue
+            val scopedBytes = scoped.token.toByteArray(Charsets.UTF_8)
+            if (MessageDigest.isEqual(scopedBytes, providedBytes)) {
+                return scoped.scope
+            }
+        }
+        return null
     }
 
     /**
@@ -251,6 +295,108 @@ object McpSecurityValidator {
     }
 }
 
+sealed interface MirrorFrameResult {
+    data class Frame(val jpegBytes: ByteArray) : MirrorFrameResult
+    data object PrivacyBlocked : MirrorFrameResult
+    data object Unavailable : MirrorFrameResult
+}
+
+private val ATTR_TOKEN_SCOPE = AttributeKey<TokenScope>("DroidMcpTokenScope")
+
+internal fun buildPrivacyBlankJpegBytes(): ByteArray {
+    return runCatching {
+        val bmp = Bitmap.createBitmap(480, 270, Bitmap.Config.ARGB_8888)
+        try {
+            val canvas = Canvas(bmp)
+            canvas.drawColor(AndroidColor.rgb(12, 16, 24))
+            val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = AndroidColor.rgb(226, 232, 240)
+                textSize = 22f
+                textAlign = Paint.Align.CENTER
+                isFakeBoldText = true
+            }
+            val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = AndroidColor.rgb(148, 163, 184)
+                textSize = 14f
+                textAlign = Paint.Align.CENTER
+            }
+            canvas.drawText("PRIVACY SHIELD ACTIVE", 240f, 126f, titlePaint)
+            canvas.drawText("Mirroring paused while protected app is visible", 240f, 154f, subPaint)
+            val baos = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, 78, baos)
+            baos.toByteArray()
+        } finally {
+            bmp.recycle()
+        }
+    }.getOrElse {
+        // Minimal valid 1x1 dark JPEG fallback for headless JVM unit tests
+        byteArrayOf(
+            0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x00, 0x10, 0x4A, 0x46,
+            0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xFF.toByte(), 0xD9.toByte()
+        )
+    }
+}
+
+private fun buildMirrorViewerHtml(initialToken: String?): String {
+    val safeToken = initialToken.orEmpty().replace("\\", "\\\\").replace("\"", "\\\"").replace("<", "")
+    return """
+        <!doctype html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8"/>
+          <meta name="viewport" content="width=device-width,initial-scale=1"/>
+          <title>DroidMCP Live Mirror</title>
+          <style>
+            :root { color-scheme: dark; }
+            body { margin:0; background:#090d14; color:#e2e8f0; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; display:flex; flex-direction:column; align-items:center; min-height:100vh; padding:16px; box-sizing:border-box; }
+            .bar { width:100%; max-width:460px; display:flex; justify-content:space-between; align-items:center; padding:10px 14px; border-radius:14px; background:rgba(20,27,40,0.88); border:1px solid rgba(148,163,184,0.22); margin-bottom:12px; font-size:12px; }
+            .dot { width:8px; height:8px; border-radius:999px; background:#34d399; display:inline-block; margin-right:8px; }
+            .stage { max-width:460px; width:100%; border-radius:20px; overflow:hidden; border:1px solid rgba(148,163,184,0.25); background:#0c1018; box-shadow:0 20px 60px rgba(0,0,0,0.55); }
+            img { width:100%; height:auto; display:block; }
+          </style>
+        </head>
+        <body>
+          <div class="bar">
+            <div><span class="dot" id="dot"></span>DroidMCP Live Mirror</div>
+            <div id="status">Connecting...</div>
+          </div>
+          <div class="stage"><img id="frame" alt="Live Android Mirror"/></div>
+          <script>
+            const token = "$safeToken" || new URLSearchParams(location.search).get("token") || "";
+            const img = document.getElementById("frame");
+            const status = document.getElementById("status");
+            const dot = document.getElementById("dot");
+            async function poll() {
+              try {
+                const res = await fetch("/mirror/frame?t=" + Date.now(), {
+                  headers: token ? { "Authorization": "Bearer " + token } : {}
+                });
+                if (!res.ok) {
+                  dot.style.background = "#f87171";
+                  status.textContent = "HTTP " + res.status;
+                } else {
+                  const shielded = res.headers.get("X-DroidMCP-Privacy-Shield") === "active";
+                  const blob = await res.blob();
+                  const url = URL.createObjectURL(blob);
+                  if (img.dataset.prev) URL.revokeObjectURL(img.dataset.prev);
+                  img.src = url;
+                  img.dataset.prev = url;
+                  dot.style.background = shielded ? "#fbbf24" : "#34d399";
+                  status.textContent = shielded ? "Privacy Shield Active" : ("Live • " + new Date().toLocaleTimeString());
+                }
+              } catch (e) {
+                dot.style.background = "#f87171";
+                status.textContent = "Disconnected";
+              }
+              setTimeout(poll, 1400);
+            }
+            poll();
+          </script>
+        </body>
+        </html>
+    """.trimIndent()
+}
+
 fun Application.configureMcpRoutes(
     configProvider: () -> AgentConfig,
     rpcHandler: McpJsonRpcHandler,
@@ -261,7 +407,8 @@ fun Application.configureMcpRoutes(
     onActiveCallChanged: (Boolean) -> Unit = {},
     authFailureLimiter: SlidingWindowRateLimiter = SlidingWindowRateLimiter(
         McpSecurityValidator.DEFAULT_AUTH_FAILURE_LIMIT_RPM
-    )
+    ),
+    mirrorFrameProvider: (suspend () -> MirrorFrameResult)? = null
 ) {
     install(ContentNegotiation) {
         json(Json {
@@ -292,7 +439,12 @@ fun Application.configureMcpRoutes(
         }
 
         val authHeader = call.request.header(HttpHeaders.Authorization)
-        if (!McpSecurityValidator.verifyBearerToken(authHeader, cfg.mcpBearerToken)) {
+        val resolvedScope = McpSecurityValidator.resolveBearerTokenScope(
+            authHeader = authHeader,
+            primaryToken = cfg.mcpBearerToken,
+            scopedTokens = cfg.scopedTokens
+        )
+        if (resolvedScope == null) {
             if (!authFailureLimiter.allow("authfail:$peerAddress")) {
                 call.response.header(HttpHeaders.RetryAfter, "60")
                 call.respondText(
@@ -310,6 +462,8 @@ fun Application.configureMcpRoutes(
             )
             return null
         }
+        call.attributes.put(ATTR_TOKEN_SCOPE, resolvedScope)
+        call.response.header("X-DroidMCP-Token-Scope", resolvedScope.name)
 
         val activeLimit = rateLimiter.currentLimit()
         tunnelLoopbackCeilingLimiter.updateLimit(if (activeLimit > 0) activeLimit * 2 else 0)
@@ -374,10 +528,11 @@ fun Application.configureMcpRoutes(
                 call.response.header("Mcp-Session-Id", sessionId)
 
                 val rawBody = call.receiveText()
+                val tokenScope = call.attributes.getOrNull(ATTR_TOKEN_SCOPE) ?: TokenScope.FULL_CONTROL
                 var activeTool: String? = null
                 onActiveCallChanged(true)
                 val responseJson = try {
-                    rpcHandler.handleMessage(rawBody, clientIp) { tool ->
+                    rpcHandler.handleMessage(rawBody, clientIp, tokenScope) { tool ->
                         activeTool = tool
                     }
                 } finally {
@@ -436,11 +591,12 @@ fun Application.configureMcpRoutes(
             val sessionId = call.request.queryParameters["sessionId"].orEmpty()
             val channel = sessionRegistry.getSseChannel(sessionId)
             val rawBody = call.receiveText()
+            val tokenScope = call.attributes.getOrNull(ATTR_TOKEN_SCOPE) ?: TokenScope.FULL_CONTROL
 
             var activeTool: String? = null
             onActiveCallChanged(true)
             val responseJson = try {
-                rpcHandler.handleMessage(rawBody, clientIp) { tool ->
+                rpcHandler.handleMessage(rawBody, clientIp, tokenScope) { tool ->
                     activeTool = tool
                 }
             } finally {
@@ -458,12 +614,99 @@ fun Application.configureMcpRoutes(
                 call.respondText("", ContentType.Application.Json, HttpStatusCode.Accepted)
             }
         }
+
+        // 4. Opt-in Token-Protected Live Browser Mirror (auto-blanks over Privacy Shield apps)
+        get("/mirror") {
+            val cfg = configProvider()
+            if (!cfg.liveBrowserMirrorEnabled) {
+                call.respondText(
+                    """{"error":"Live Browser Mirror is disabled in DroidMCP Settings"}""",
+                    ContentType.Application.Json,
+                    HttpStatusCode.NotFound
+                )
+                return@get
+            }
+            val authScope = McpSecurityValidator.resolveBearerTokenScope(
+                call.request.header(HttpHeaders.Authorization),
+                cfg.mcpBearerToken,
+                cfg.scopedTokens
+            ) ?: McpSecurityValidator.resolveTokenStringScope(
+                call.request.queryParameters["token"],
+                cfg.mcpBearerToken,
+                cfg.scopedTokens
+            )
+            if (authScope == null) {
+                call.response.header(HttpHeaders.WWWAuthenticate, """Bearer realm="DroidMCP-Mirror"""")
+                call.respondText(
+                    """{"error":"Unauthorized: Provide Authorization Bearer header or ?token=<token>"}""",
+                    ContentType.Application.Json,
+                    HttpStatusCode.Unauthorized
+                )
+                return@get
+            }
+            call.response.header(HttpHeaders.CacheControl, "no-store")
+            call.respondText(
+                buildMirrorViewerHtml(call.request.queryParameters["token"]),
+                ContentType.Text.Html,
+                HttpStatusCode.OK
+            )
+        }
+
+        get("/mirror/frame") {
+            val cfg = configProvider()
+            if (!cfg.liveBrowserMirrorEnabled) {
+                call.respondText(
+                    """{"error":"Live Browser Mirror is disabled"}""",
+                    ContentType.Application.Json,
+                    HttpStatusCode.NotFound
+                )
+                return@get
+            }
+            val authScope = McpSecurityValidator.resolveBearerTokenScope(
+                call.request.header(HttpHeaders.Authorization),
+                cfg.mcpBearerToken,
+                cfg.scopedTokens
+            ) ?: McpSecurityValidator.resolveTokenStringScope(
+                call.request.queryParameters["token"],
+                cfg.mcpBearerToken,
+                cfg.scopedTokens
+            )
+            if (authScope == null) {
+                call.response.header(HttpHeaders.WWWAuthenticate, """Bearer realm="DroidMCP-Mirror"""")
+                call.respondText(
+                    """{"error":"Unauthorized"}""",
+                    ContentType.Application.Json,
+                    HttpStatusCode.Unauthorized
+                )
+                return@get
+            }
+            call.response.header(HttpHeaders.CacheControl, "no-store, no-cache, must-revalidate")
+            val result = mirrorFrameProvider?.invoke() ?: MirrorFrameResult.Unavailable
+            when (result) {
+                is MirrorFrameResult.Frame -> {
+                    call.response.header("X-DroidMCP-Privacy-Shield", "clear")
+                    call.respondBytes(result.jpegBytes, ContentType.Image.JPEG, HttpStatusCode.OK)
+                }
+                MirrorFrameResult.PrivacyBlocked -> {
+                    call.response.header("X-DroidMCP-Privacy-Shield", "active")
+                    call.respondBytes(buildPrivacyBlankJpegBytes(), ContentType.Image.JPEG, HttpStatusCode.OK)
+                }
+                MirrorFrameResult.Unavailable -> {
+                    call.respondText(
+                        """{"error":"Mirror capture unavailable (enable Accessibility Service)"}""",
+                        ContentType.Application.Json,
+                        HttpStatusCode.ServiceUnavailable
+                    )
+                }
+            }
+        }
     }
 }
 
 class McpHttpServer(
     private val configProvider: () -> AgentConfig,
-    private val rpcHandler: McpJsonRpcHandler
+    private val rpcHandler: McpJsonRpcHandler,
+    private val mirrorFrameProvider: (suspend () -> MirrorFrameResult)? = null
 ) {
     private var server: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
     private var rateLimiter = SlidingWindowRateLimiter()
@@ -513,7 +756,8 @@ class McpHttpServer(
                     },
                     onActiveCallChanged = { active ->
                         onActiveCallListener?.invoke(active)
-                    }
+                    },
+                    mirrorFrameProvider = mirrorFrameProvider
                 )
             }
             engine.start(wait = false)

@@ -85,7 +85,7 @@ class SensitiveOverlayGuard internal constructor(
             if (SYSTEM_SECURITY_PACKAGES.any { sec -> lower.startsWith("$sec.") }) return true
 
             return blockedPackages.any { entry ->
-                if (!entry.enabled) return@any false
+                if (entry.resolvedPrivacyMode() != com.droidmcp.agent.domain.AppPrivacyMode.BLOCKED) return@any false
                 val pattern = entry.packageName.trim().lowercase()
                 if (pattern.isEmpty()) return@any false
                 lower == pattern || (pattern.endsWith(".*") && lower.startsWith(pattern.removeSuffix("*")))

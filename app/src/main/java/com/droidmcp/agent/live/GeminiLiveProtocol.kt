@@ -2,6 +2,7 @@ package com.droidmcp.agent.live
 
 import com.droidmcp.agent.data.db.ToolPolicyEntity
 import com.droidmcp.agent.domain.McpToolSpec
+import com.droidmcp.agent.domain.VoiceBehaviorPreset
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -284,10 +285,12 @@ object GeminiLiveProtocol {
         modelId: String,
         systemInstruction: String,
         functionDeclarations: JsonArray,
-        voiceName: String = DEFAULT_VOICE_NAME
+        voiceName: String = DEFAULT_VOICE_NAME,
+        resumptionHandle: String? = null
     ): String {
         val cleanModel = modelId.trim().removePrefix("models/")
         val fullModel = "models/$cleanModel"
+        val cleanHandle = resumptionHandle?.trim()?.takeIf { it.isNotBlank() }
 
         val payload = buildJsonObject {
             putJsonObject("setup") {
@@ -302,6 +305,11 @@ object GeminiLiveProtocol {
                                 put("voiceName", voiceName)
                             }
                         }
+                    }
+                }
+                putJsonObject("sessionResumption") {
+                    if (cleanHandle != null) {
+                        put("handle", cleanHandle)
                     }
                 }
                 putJsonObject("inputAudioTranscription") {}
@@ -479,6 +487,17 @@ object GeminiLiveProtocol {
             events.add(GeminiLiveServerEvent.SetupComplete)
         }
 
+        (root["sessionResumptionUpdate"] as? JsonObject)?.let { resumeObj ->
+            val newHandle = resumeObj["newHandle"]?.jsonPrimitive?.content?.trim()?.takeIf { it.isNotBlank() }
+            val resumable = resumeObj["resumable"]?.jsonPrimitive?.booleanOrNull ?: (newHandle != null)
+            events.add(
+                GeminiLiveServerEvent.SessionResumptionUpdate(
+                    newHandle = newHandle,
+                    resumable = resumable
+                )
+            )
+        }
+
         (root["goAway"] as? JsonObject)?.let { goAway ->
             events.add(GeminiLiveServerEvent.GoAway(goAway["timeLeft"]?.jsonPrimitive?.content))
         }
@@ -615,15 +634,38 @@ object GeminiLiveProtocol {
         return score
     }
 
-    fun buildGeminiSystemInstruction(mcpInstructions: String): String = """
-You are DroidMCP Voice Control, an on-device voice & action assistant controlling this Android phone directly.
-Speak concisely, naturally, and confirm completed actions in 1–2 short spoken sentences.
-When the user asks you to perform any action or check anything on the phone, immediately invoke the appropriate Android tool(s) rather than guessing.
-When you call take_screenshot, the captured screen image is streamed directly to your visual input right before the tool response so you can inspect it directly.
-Never read raw JSON, node IDs, or package names aloud unless the user explicitly asks.
-
-$mcpInstructions
-""".trim()
+    fun buildGeminiSystemInstruction(
+        mcpInstructions: String,
+        preset: VoiceBehaviorPreset = VoiceBehaviorPreset.FAST_BRIEF,
+        customInstructions: String = "",
+        personalMemory: List<String> = emptyList()
+    ): String = buildString {
+        appendLine("You are DroidMCP Voice Control, an on-device voice & action assistant controlling this Android phone directly.")
+        appendLine("When the user asks you to perform any action or check anything on the phone, immediately invoke the appropriate Android tool(s) rather than guessing.")
+        appendLine("When you call take_screenshot, the captured screen image is streamed directly to your visual input right before the tool response so you can inspect it directly.")
+        appendLine("Never read raw JSON, node IDs, or package names aloud unless the user explicitly asks.")
+        if (preset.directive.isNotBlank()) {
+            appendLine()
+            appendLine("[BEHAVIOR STYLE: ${preset.label}]")
+            appendLine(preset.directive)
+        }
+        val cleanCustom = customInstructions.trim()
+        if (cleanCustom.isNotEmpty()) {
+            appendLine()
+            appendLine("[CUSTOM USER INSTRUCTIONS]")
+            appendLine(cleanCustom)
+        }
+        val cleanMemory = personalMemory.map { it.trim() }.filter { it.isNotEmpty() }
+        if (cleanMemory.isNotEmpty()) {
+            appendLine()
+            appendLine("[PERSONAL MEMORY — FACTS ABOUT THE USER]")
+            cleanMemory.forEach { fact ->
+                appendLine("- $fact")
+            }
+        }
+        appendLine()
+        append(mcpInstructions.trim())
+    }.trim()
 
     fun redactApiKey(text: String, apiKey: String): String {
         val clean = apiKey.trim()

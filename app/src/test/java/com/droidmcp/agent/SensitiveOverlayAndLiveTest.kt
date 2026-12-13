@@ -526,15 +526,16 @@ class SensitiveOverlayAndLiveTest {
         val typingFlags = com.droidmcp.agent.service.GeminiLiveFloatingDockController.computeFloatingDockFlags(true)
         assertEquals(0, typingFlags and android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
         assertTrue((typingFlags and android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL) != 0)
+        assertEquals(0, typingFlags and android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
 
-        // Agent gesture phase-through sets FLAG_NOT_TOUCHABLE; hardware blur sets FLAG_BLUR_BEHIND
-        val passthroughBlurFlags = com.droidmcp.agent.service.GeminiLiveFloatingDockController.computeFloatingDockFlags(
+        // Agent gesture phase-through sets FLAG_NOT_TOUCHABLE; FLAG_BLUR_BEHIND must NEVER be set
+        val passthroughFlags = com.droidmcp.agent.service.GeminiLiveFloatingDockController.computeFloatingDockFlags(
             needsKeyboardFocus = false,
-            agentPassthrough = true,
-            crossWindowBlur = true
+            agentPassthrough = true
         )
-        assertTrue((passthroughBlurFlags and android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0)
-        assertTrue((passthroughBlurFlags and android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND) != 0)
+        assertTrue((passthroughFlags and android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0)
+        assertEquals(0, restingFlags and android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+        assertEquals(0, passthroughFlags and android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
     }
 
     @Test
@@ -720,4 +721,525 @@ class SensitiveOverlayAndLiveTest {
             )
         )
     }
+
+    @Test
+    fun sessionResumptionSetupPayloadAndUpdateEventParsingWorkEndToEnd() {
+        // Initial setup enables sessionResumption with empty object
+        val initialSetup = GeminiLiveProtocol.buildSetupMessage(
+            modelId = "gemini-3.1-flash-live-preview",
+            systemInstruction = "Test",
+            functionDeclarations = buildJsonArray {},
+            voiceName = "Aoede",
+            resumptionHandle = null
+        )
+        val initialRoot = json.parseToJsonElement(initialSetup).jsonObject["setup"]!!.jsonObject
+        val initialResumeObj = initialRoot["sessionResumption"]!!.jsonObject
+        assertFalse(initialResumeObj.containsKey("handle"))
+
+        // Resumed setup embeds the latest handle
+        val resumedSetup = GeminiLiveProtocol.buildSetupMessage(
+            modelId = "gemini-3.1-flash-live-preview",
+            systemInstruction = "Test",
+            functionDeclarations = buildJsonArray {},
+            voiceName = "Aoede",
+            resumptionHandle = "resume_tok_abc123"
+        )
+        val resumedRoot = json.parseToJsonElement(resumedSetup).jsonObject["setup"]!!.jsonObject
+        assertEquals(
+            "resume_tok_abc123",
+            resumedRoot["sessionResumption"]!!.jsonObject["handle"]?.jsonPrimitive?.content
+        )
+
+        // Parse sessionResumptionUpdate server event
+        val events = GeminiLiveProtocol.parseServerEvents(
+            """{"sessionResumptionUpdate":{"newHandle":"resume_tok_xyz789","resumable":true}}"""
+        )
+        val update = events.filterIsInstance<GeminiLiveServerEvent.SessionResumptionUpdate>().single()
+        assertEquals("resume_tok_xyz789", update.newHandle)
+        assertTrue(update.resumable)
+    }
+
+    @Test
+    fun phase2VoiceModesInstantActionsAndFriendlyCaptionsWorkEndToEnd() = runBlocking {
+        // 1. SecureConfigStore persists Push-to-Talk & Pocket Mode
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val store = SecureConfigStore(context)
+        val defaults = store.awaitLoadedConfig()
+        assertFalse(defaults.voicePushToTalkEnabled)
+        assertFalse(defaults.voicePocketModeEnabled)
+
+        store.updateVoicePushToTalkEnabled(true)
+        store.updateVoicePocketModeEnabled(true)
+        val updated = store.awaitLoadedConfig()
+        assertTrue(updated.voicePushToTalkEnabled)
+        assertTrue(updated.voicePocketModeEnabled)
+
+        store.updateVoicePushToTalkEnabled(false)
+        store.updateVoicePocketModeEnabled(false)
+        val restored = store.awaitLoadedConfig()
+        assertFalse(restored.voicePushToTalkEnabled)
+        assertFalse(restored.voicePocketModeEnabled)
+
+        // 2. InstantScreenAction prompts are non-empty and distinct
+        val actions = com.droidmcp.agent.live.InstantScreenAction.entries
+        assertEquals(4, actions.size)
+        assertEquals(4, actions.map { it.prompt }.toSet().size)
+        assertTrue(actions.all { it.label.isNotBlank() && it.prompt.isNotBlank() })
+
+        // 3. Friendly 1-line tool action captions format cleanly
+        val tapCaption = com.droidmcp.agent.live.GeminiLiveSessionController.formatFriendlyToolAction(
+            toolName = "click_node",
+            args = buildJsonObject { put("text", "Send") }
+        )
+        assertTrue("Expected tap caption to mention Send, got: $tapCaption", tapCaption.contains("Send"))
+
+        val launchCaption = com.droidmcp.agent.live.GeminiLiveSessionController.formatFriendlyToolAction(
+            toolName = "launch_app",
+            args = buildJsonObject { put("app_name", "YouTube") }
+        )
+        assertTrue("Expected launch caption to mention YouTube, got: $launchCaption", launchCaption.contains("YouTube"))
+    }
+
+    @Test
+    fun phase3MemoryNotificationSmartRulesAndLocalFastPathWorkEndToEnd() = runBlocking {
+        // 1. LocalVoiceCommandMatcher instant commands
+        val volUp = com.droidmcp.agent.live.LocalVoiceCommandMatcher.match("Please turn up the volume!")
+        assertEquals("set_volume", volUp?.toolName)
+        assertEquals("up", volUp?.args?.get("direction")?.jsonPrimitive?.content)
+
+        val torchOn = com.droidmcp.agent.live.LocalVoiceCommandMatcher.match("flashlight on")
+        assertEquals("toggle_flashlight", torchOn?.toolName)
+        assertEquals("true", torchOn?.args?.get("enabled")?.jsonPrimitive?.content)
+
+        val goHome = com.droidmcp.agent.live.LocalVoiceCommandMatcher.match("go home")
+        assertEquals("press_key", goHome?.toolName)
+        assertEquals("home", goHome?.args?.get("key")?.jsonPrimitive?.content)
+
+        val openApp = com.droidmcp.agent.live.LocalVoiceCommandMatcher.match(
+            utterance = "Open Obsidian",
+            installedApps = listOf("Obsidian" to "md.obsidian", "Chrome" to "com.android.chrome")
+        )
+        assertEquals("launch_app", openApp?.toolName)
+        assertEquals("md.obsidian", openApp?.args?.get("package_name")?.jsonPrimitive?.content)
+
+        // Multi-step or conversational queries must NOT trigger local fast-path
+        assertEquals(
+            null,
+            com.droidmcp.agent.live.LocalVoiceCommandMatcher.match("Open YouTube and search for lofi beats")
+        )
+
+        // 2. NotificationSmartRules OTP extractor & unread summarizer
+        assertEquals(
+            "482910",
+            com.droidmcp.agent.service.NotificationSmartRules.extractOtpCode(
+                title = "Bank Verification",
+                text = "Your one-time verification code is 482910. Expires in 5 min."
+            )
+        )
+        assertEquals(
+            "739104",
+            com.droidmcp.agent.service.NotificationSmartRules.extractOtpCode(
+                title = "Login 2FA",
+                text = "Use passcode 739-104 to sign in"
+            )
+        )
+        assertEquals(
+            null,
+            com.droidmcp.agent.service.NotificationSmartRules.extractOtpCode(
+                title = "Delivery",
+                text = "Your order total is $123456 shipping to 941070"
+            )
+        )
+
+        val digest = com.droidmcp.agent.service.NotificationSmartRules.summarizeUnreadNotifications(
+            listOf(
+                com.droidmcp.agent.domain.NotificationSnapshot(
+                    key = "k1",
+                    packageName = "com.whatsapp",
+                    title = "Alex",
+                    text = "Are we still on for 7pm?",
+                    postTimeMs = 1000L,
+                    isOngoing = false,
+                    isClearable = true,
+                    canReply = true
+                ),
+                com.droidmcp.agent.domain.NotificationSnapshot(
+                    key = "k2",
+                    packageName = "com.android.systemui",
+                    title = "Charging",
+                    text = "82%",
+                    postTimeMs = 900L,
+                    isOngoing = true,
+                    isClearable = false
+                )
+            )
+        )
+        assertTrue(digest.contains("1 unread"))
+        assertTrue(digest.contains("WhatsApp"))
+        assertFalse(digest.contains("Charging"))
+
+        // 3. System instruction integrates preset, custom instructions & personal memory
+        val instruction = GeminiLiveProtocol.buildGeminiSystemInstruction(
+            mcpInstructions = "BASE_MCP",
+            preset = com.droidmcp.agent.domain.VoiceBehaviorPreset.CONVERSATIONAL,
+            customInstructions = "Always speak in Spanish.",
+            personalMemory = listOf("Home city is Austin", "Prefers WhatsApp")
+        )
+        assertTrue(instruction.contains("Conversational"))
+        assertTrue(instruction.contains("Always speak in Spanish."))
+        assertTrue(instruction.contains("- Home city is Austin"))
+        assertTrue(instruction.contains("- Prefers WhatsApp"))
+        assertTrue(instruction.contains("BASE_MCP"))
+
+        // 4. SecureConfigStore persistence for presets, instructions, memory, fast-path & OTP rule
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val store = SecureConfigStore(context)
+        store.awaitLoadedConfig()
+        store.updateVoiceBehaviorPreset(com.droidmcp.agent.domain.VoiceBehaviorPreset.CONVERSATIONAL)
+        store.updateVoiceCustomInstructions("Be concise and witty.")
+        store.addVoicePersonalMemory("Lives in Austin")
+        store.addVoicePersonalMemory("Lives in Austin") // dedup
+        store.addVoicePersonalMemory("Uses metric units")
+        store.updateVoiceLocalFastPathEnabled(false)
+        store.updateOtpAutoCopyEnabled(false)
+
+        val saved = store.awaitLoadedConfig()
+        assertEquals(com.droidmcp.agent.domain.VoiceBehaviorPreset.CONVERSATIONAL, saved.voiceBehaviorPreset)
+        assertEquals("Be concise and witty.", saved.voiceCustomInstructions)
+        assertEquals(listOf("Lives in Austin", "Uses metric units"), saved.voicePersonalMemory)
+        assertFalse(saved.voiceLocalFastPathEnabled)
+        assertFalse(saved.otpAutoCopyEnabled)
+
+        store.removeVoicePersonalMemory("Lives in Austin")
+        assertEquals(listOf("Uses metric units"), store.awaitLoadedConfig().voicePersonalMemory)
+    }
+
+    @Test
+    fun phase4SafeUriAllowlistAppPlaybooksScopedStorageAndMacroRecorderWorkCorrectly() {
+        // 1. Safe URI / Intent allowlist
+        assertTrue(
+            com.droidmcp.agent.accessibility.SystemDeviceTools.validateSafeUriAndAction("https://example.com").isSuccess
+        )
+        assertTrue(
+            com.droidmcp.agent.accessibility.SystemDeviceTools.validateSafeUriAndAction("geo:0,0?q=coffee", "ACTION_VIEW").isSuccess
+        )
+        assertTrue(
+            com.droidmcp.agent.accessibility.SystemDeviceTools.validateSafeUriAndAction("tel:+15551234567", "ACTION_DIAL").isSuccess
+        )
+        assertTrue(
+            com.droidmcp.agent.accessibility.SystemDeviceTools.validateSafeUriAndAction("", "ACTION_WIFI_SETTINGS").isSuccess
+        )
+        // Dangerous schemes & arbitrary actions must be blocked
+        assertTrue(
+            com.droidmcp.agent.accessibility.SystemDeviceTools.validateSafeUriAndAction("file:///etc/passwd").isFailure
+        )
+        assertTrue(
+            com.droidmcp.agent.accessibility.SystemDeviceTools.validateSafeUriAndAction("content://contacts/people").isFailure
+        )
+        assertTrue(
+            com.droidmcp.agent.accessibility.SystemDeviceTools.validateSafeUriAndAction("javascript:alert(1)").isFailure
+        )
+        assertTrue(
+            com.droidmcp.agent.accessibility.SystemDeviceTools.validateSafeUriAndAction("https://ok.com", "ACTION_DELETE").isFailure
+        )
+
+        // 2. App Playbooks
+        val waHint = com.droidmcp.agent.mcp.AppPlaybookCatalog.formatCompactHint("com.whatsapp")
+        assertTrue("WhatsApp playbook must be populated", waHint != null && waHint.contains("WhatsApp"))
+        val ytHint = com.droidmcp.agent.mcp.AppPlaybookCatalog.formatCompactHint("com.google.android.youtube")
+        assertTrue("YouTube playbook must be populated", ytHint != null && ytHint.contains("YouTube"))
+        assertEquals(null, com.droidmcp.agent.mcp.AppPlaybookCatalog.formatCompactHint("com.unknown.randomapp"))
+
+        // 3. ScopedStorageBridge filename sanitization (strict path traversal rejection)
+        assertEquals(
+            null,
+            com.droidmcp.agent.accessibility.ScopedStorageBridge.sanitizeFilename("../../etc/report_2026.txt")
+        )
+        assertEquals(
+            null,
+            com.droidmcp.agent.accessibility.ScopedStorageBridge.sanitizeFilename("dir/file.txt")
+        )
+        assertEquals(
+            "report_2026.txt",
+            com.droidmcp.agent.accessibility.ScopedStorageBridge.sanitizeFilename("report_2026.txt")
+        )
+        assertEquals(
+            "notes file.json",
+            com.droidmcp.agent.accessibility.ScopedStorageBridge.sanitizeFilename("notes file.json")
+        )
+
+        // 4. MacroRecorder recording, text coalescing, and encode/decode round-trip
+        val recorder = com.droidmcp.agent.mcp.MacroRecorder()
+        recorder.startRecording()
+        assertTrue(recorder.isRecording.value)
+        recorder.recordAppSwitch("com.whatsapp", "com.aistudio.droidmcp.agent")
+        recorder.recordClick("Search", null, null)
+        recorder.recordTextInput("A")
+        recorder.recordTextInput("Al")
+        recorder.recordTextInput("Alex")
+        val steps = recorder.stopRecording()
+        assertFalse(recorder.isRecording.value)
+        assertEquals(3, steps.size)
+        assertEquals("launch_app", steps[0].tool)
+        assertEquals("click_node", steps[1].tool)
+        assertEquals("input_text", steps[2].tool)
+        assertTrue(steps[2].argsJson.contains("Alex"))
+
+        val encoded = com.droidmcp.agent.mcp.MacroRecorder.encodeSteps(steps)
+        val decoded = com.droidmcp.agent.mcp.MacroRecorder.decodeSteps(encoded)
+        assertEquals(steps, decoded)
+
+        // 5. All Phase 4 tools are registered in McpToolCatalog
+        val names = McpToolCatalog.allTools.map { it.name }.toSet()
+        listOf(
+            "wait_for_ui",
+            "run_steps",
+            "run_macro",
+            "open_uri",
+            "list_macros",
+            "get_latest_media_info",
+            "save_file_to_downloads"
+        ).forEach { expected ->
+            assertTrue("Missing Phase 4 tool $expected", expected in names)
+        }
+    }
+
+    @Test
+    fun phase5PrivacyRedactionThreeTierMatrixHitlKeywordsScopedTokensAndShakeStopWorkEndToEnd() = runBlocking {
+        // 1. SensitiveDataRedactor: passwords, 6-digit OTPs, Luhn payment cards, screenshot masking
+        assertEquals(
+            com.droidmcp.agent.security.SensitiveDataRedactor.MASK_PASSWORD,
+            com.droidmcp.agent.security.SensitiveDataRedactor.redactText("SuperSecret123!", isPasswordField = true)
+        )
+        val otpMasked = com.droidmcp.agent.security.SensitiveDataRedactor.redactText(
+            "Your verification OTP code is 482910 for login."
+        ).orEmpty()
+        assertFalse("6-digit OTP must be redacted", otpMasked.contains("482910"))
+        assertTrue(otpMasked.contains(com.droidmcp.agent.security.SensitiveDataRedactor.MASK_OTP))
+
+        // Valid Luhn test card (4111 1111 1111 1111) is redacted; invalid Luhn non-card is untouched
+        assertTrue(com.droidmcp.agent.security.SensitiveDataRedactor.isValidLuhn("4111111111111111"))
+        assertFalse(com.droidmcp.agent.security.SensitiveDataRedactor.isValidLuhn("4111111111111112"))
+        val cardMasked = com.droidmcp.agent.security.SensitiveDataRedactor.redactText("Card: 4111 1111 1111 1111").orEmpty()
+        assertFalse("Valid card number must be redacted", cardMasked.contains("4111 1111"))
+        assertTrue(cardMasked.contains(com.droidmcp.agent.security.SensitiveDataRedactor.MASK_CARD))
+        assertEquals(
+            "Order #4111111111111112",
+            com.droidmcp.agent.security.SensitiveDataRedactor.redactText("Order #4111111111111112")
+        )
+
+        // Password rects masked on Bitmap without crashing
+        val bmp = android.graphics.Bitmap.createBitmap(100, 100, android.graphics.Bitmap.Config.ARGB_8888)
+        com.droidmcp.agent.security.SensitiveDataRedactor.maskRectsOnBitmap(
+            source = bmp,
+            rects = listOf(android.graphics.Rect(10, 10, 50, 30)),
+            screenWidthPx = 100,
+            screenHeightPx = 100
+        )
+        bmp.recycle()
+
+        // 2. 3-tier Per-App Privacy Matrix & Sensitive-Keyword HITL & Read-Only Scoped Token enforcement
+        val modeByPackage = mutableMapOf(
+            "com.bank.blocked" to com.droidmcp.agent.domain.AppPrivacyMode.BLOCKED,
+            "com.notes.readonly" to com.droidmcp.agent.domain.AppPrivacyMode.READ_ONLY,
+            "com.safe.full" to com.droidmcp.agent.domain.AppPrivacyMode.FULL_CONTROL
+        )
+        var currentFg = "com.bank.blocked"
+        val hitlPromptedTools = mutableListOf<String>()
+        var hitlDecisionToReturn = com.droidmcp.agent.domain.HitlDecision.ALLOW_ONCE
+        var executedCount = 0
+        var lastAuditTap: Pair<Int?, Int?> = null to null
+
+        val fakePolicy = object : com.droidmcp.agent.security.PolicyProvider {
+            override suspend fun getToolPolicy(toolName: String) = null
+            override suspend fun isPackageBlocked(packageName: String?) =
+                modeByPackage[packageName] == com.droidmcp.agent.domain.AppPrivacyMode.BLOCKED
+            override suspend fun getPackagePrivacyMode(packageName: String?) =
+                modeByPackage[packageName] ?: com.droidmcp.agent.domain.AppPrivacyMode.FULL_CONTROL
+        }
+        val fakeAudit = object : com.droidmcp.agent.security.AuditSink {
+            override suspend fun record(
+                toolName: String,
+                method: String,
+                sanitizedArgs: String,
+                responsePreview: String,
+                status: String,
+                durationMs: Long,
+                clientIp: String
+            ) = Unit
+
+            override suspend fun record(
+                toolName: String,
+                method: String,
+                sanitizedArgs: String,
+                responsePreview: String,
+                status: String,
+                durationMs: Long,
+                clientIp: String,
+                tapX: Int?,
+                tapY: Int?
+            ) {
+                lastAuditTap = tapX to tapY
+            }
+        }
+        val fakePrompter = object : com.droidmcp.agent.security.HitlPrompter {
+            override suspend fun requestApproval(request: com.droidmcp.agent.domain.HitlRequest): com.droidmcp.agent.domain.HitlDecision {
+                hitlPromptedTools += request.toolName
+                return hitlDecisionToReturn
+            }
+        }
+        val fakeExecutor = object : com.droidmcp.agent.accessibility.DeviceToolExecutor {
+            override fun getForegroundPackage(): String? = currentFg
+            override suspend fun executeTool(toolName: String, args: JsonObject): com.droidmcp.agent.accessibility.ToolExecutionResult {
+                executedCount++
+                return com.droidmcp.agent.accessibility.ToolExecutionResult(
+                    isError = false,
+                    content = listOf(com.droidmcp.agent.accessibility.McpContentItem(type = "text", text = "ok:$toolName")),
+                    summary = "ok:$toolName"
+                )
+            }
+        }
+        val engine = com.droidmcp.agent.security.AccessControlEngine(
+            configProvider = {
+                com.droidmcp.agent.domain.AgentConfig(
+                    executionTier = com.droidmcp.agent.domain.ExecutionTier.FULL_AUTONOMOUS
+                )
+            },
+            policyProvider = fakePolicy,
+            auditSink = fakeAudit,
+            hitlPrompter = fakePrompter,
+            toolExecutor = fakeExecutor,
+            activityBus = com.droidmcp.agent.security.AgentActivityBus(),
+            trafficBus = com.droidmcp.agent.mcp.McpTrafficBus()
+        )
+
+        // BLOCKED app denies BOTH read and write tools
+        currentFg = "com.bank.blocked"
+        assertTrue(engine.evaluateAndExecute("extract_screen_text", buildJsonObject {}, "127.0.0.1").isFailure)
+        assertTrue(engine.evaluateAndExecute("tap", buildJsonObject { put("x", 100); put("y", 200) }, "127.0.0.1").isFailure)
+
+        // READ_ONLY app allows read tools, denies mutating tools
+        currentFg = "com.notes.readonly"
+        assertTrue(engine.evaluateAndExecute("extract_screen_text", buildJsonObject {}, "127.0.0.1").isSuccess)
+        assertTrue(engine.evaluateAndExecute("tap", buildJsonObject { put("x", 100); put("y", 200) }, "127.0.0.1").isFailure)
+
+        // FULL_CONTROL app allows both + records tap (x, y) telemetry
+        currentFg = "com.safe.full"
+        assertTrue(engine.evaluateAndExecute("tap", buildJsonObject { put("x", 320); put("y", 640) }, "127.0.0.1").isSuccess)
+        assertEquals(320 to 640, lastAuditTap)
+
+        // READ_ONLY scoped Bearer token allows read tools, blocks mutating tools even on FULL_CONTROL app
+        assertTrue(
+            engine.evaluateAndExecute(
+                toolName = "extract_screen_text",
+                args = buildJsonObject {},
+                clientIp = "127.0.0.1",
+                tokenScope = com.droidmcp.agent.domain.TokenScope.READ_ONLY
+            ).isSuccess
+        )
+        assertTrue(
+            engine.evaluateAndExecute(
+                toolName = "tap",
+                args = buildJsonObject { put("x", 100); put("y", 200) },
+                clientIp = "127.0.0.1",
+                tokenScope = com.droidmcp.agent.domain.TokenScope.READ_ONLY
+            ).isFailure
+        )
+
+        // Sensitive keyword forces HITL even in FULL_AUTONOMOUS mode, and TIMEOUT denies execution
+        hitlPromptedTools.clear()
+        hitlDecisionToReturn = com.droidmcp.agent.domain.HitlDecision.TIMEOUT
+        val sensitiveDenied = engine.evaluateAndExecute(
+            toolName = "click_node",
+            args = buildJsonObject { put("text", "Confirm Payment") },
+            clientIp = "127.0.0.1"
+        )
+        assertTrue("Sensitive keyword must deny on HITL timeout", sensitiveDenied.isFailure)
+        assertEquals(listOf("click_node"), hitlPromptedTools)
+
+        // Approving the sensitive action succeeds
+        hitlDecisionToReturn = com.droidmcp.agent.domain.HitlDecision.ALLOW_ONCE
+        val sensitiveAllowed = engine.evaluateAndExecute(
+            toolName = "click_node",
+            args = buildJsonObject { put("text", "Send Message") },
+            clientIp = "127.0.0.1"
+        )
+        assertTrue("Approved sensitive keyword action must succeed", sensitiveAllowed.isSuccess)
+        assertEquals(2, hitlPromptedTools.size)
+
+        // 3. Scoped Bearer Token verification in McpSecurityValidator
+        val roToken = com.droidmcp.agent.domain.ScopedBearerToken(
+            id = "ro1",
+            name = "Observer",
+            token = "ro_secret_token_1234567890",
+            scope = com.droidmcp.agent.domain.TokenScope.READ_ONLY
+        )
+        assertEquals(
+            com.droidmcp.agent.domain.TokenScope.FULL_CONTROL,
+            com.droidmcp.agent.mcp.McpSecurityValidator.resolveBearerTokenScope(
+                authHeader = "Bearer primary_master_token_123456",
+                primaryToken = "primary_master_token_123456",
+                scopedTokens = listOf(roToken)
+            )
+        )
+        assertEquals(
+            com.droidmcp.agent.domain.TokenScope.READ_ONLY,
+            com.droidmcp.agent.mcp.McpSecurityValidator.resolveBearerTokenScope(
+                authHeader = "Bearer ro_secret_token_1234567890",
+                primaryToken = "primary_master_token_123456",
+                scopedTokens = listOf(roToken)
+            )
+        )
+        assertEquals(
+            null,
+            com.droidmcp.agent.mcp.McpSecurityValidator.resolveBearerTokenScope(
+                authHeader = "Bearer wrong_token",
+                primaryToken = "primary_master_token_123456",
+                scopedTokens = listOf(roToken)
+            )
+        )
+
+        // 4. Hard-shake Panic Stop state machine (rejects single spike & gentle motion, triggers on 2 hard spikes)
+        val shake = com.droidmcp.agent.security.ShakeDetectorState()
+        assertFalse(shake.onAcceleration(0f, 9.8f, 0f, 1000L))
+        assertFalse("Single hard spike must not trigger", shake.onAcceleration(28f, 0f, 0f, 1200L))
+        assertFalse("Too-close spike (<110ms) must not trigger", shake.onAcceleration(28f, 0f, 0f, 1250L))
+        assertTrue("Second distinct hard spike within 700ms must trigger", shake.onAcceleration(29f, 0f, 0f, 1450L))
+        assertFalse("Cooldown suppresses immediate re-trigger", shake.onAcceleration(30f, 0f, 0f, 1700L))
+
+        // 5. BlockedPackageEntity legacy migration compatibility & SecureConfigStore persistence
+        val legacyBlocked = com.droidmcp.agent.data.db.BlockedPackageEntity(
+            packageName = "com.legacy.bank",
+            label = "Legacy",
+            enabled = true,
+            privacyMode = com.droidmcp.agent.domain.AppPrivacyMode.BLOCKED.name
+        )
+        assertEquals(com.droidmcp.agent.domain.AppPrivacyMode.BLOCKED, legacyBlocked.resolvedPrivacyMode())
+        val roEntity = legacyBlocked.copy(enabled = false, privacyMode = com.droidmcp.agent.domain.AppPrivacyMode.READ_ONLY.name)
+        assertEquals(com.droidmcp.agent.domain.AppPrivacyMode.READ_ONLY, roEntity.resolvedPrivacyMode())
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val store = SecureConfigStore(context)
+        val initial = store.awaitLoadedConfig()
+        assertTrue("Auto-Mask must default to ON", initial.autoMaskSensitiveData)
+        assertFalse("Shake Panic Stop must default to OFF", initial.shakePanicStopEnabled)
+        assertFalse("Live Browser Mirror must default to OFF", initial.liveBrowserMirrorEnabled)
+
+        store.updateAutoMaskSensitiveData(false)
+        store.addHitlSensitiveKeyword("wire")
+        store.updateShakePanicStopEnabled(true)
+        store.updateLiveBrowserMirrorEnabled(true)
+        val created = store.createScopedToken("ReadOnly Laptop", com.droidmcp.agent.domain.TokenScope.READ_ONLY)
+
+        val persisted = store.awaitLoadedConfig()
+        assertFalse(persisted.autoMaskSensitiveData)
+        assertTrue("wire" in persisted.hitlSensitiveKeywords)
+        assertTrue(persisted.shakePanicStopEnabled)
+        assertTrue(persisted.liveBrowserMirrorEnabled)
+        assertTrue(persisted.scopedTokens.any { it.id == created.id && it.scope == com.droidmcp.agent.domain.TokenScope.READ_ONLY })
+
+        store.revokeScopedToken(created.id)
+        assertFalse(store.awaitLoadedConfig().scopedTokens.any { it.id == created.id })
+    }
 }
+

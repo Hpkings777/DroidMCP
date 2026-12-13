@@ -10,6 +10,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -53,7 +54,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -427,6 +430,12 @@ private fun LiveTrafficTimelineRow(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    if (event.tapX != null && event.tapY != null) {
+                        LatencyMonoBadge(
+                            text = "(${event.tapX},${event.tapY})",
+                            accent = palette.activeCyan
+                        )
+                    }
                     LatencyMonoBadge(
                         text = latencyLabel,
                         accent = if (event.status == TrafficStatus.IN_FLIGHT) palette.activeCyan else palette.primaryText
@@ -462,6 +471,13 @@ private fun LiveTrafficTimelineRow(
                         .padding(top = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    if (event.tapX != null && event.tapY != null) {
+                        TapCoordinatePreviewCard(
+                            tapX = event.tapX,
+                            tapY = event.tapY,
+                            accent = railColor
+                        )
+                    }
                     CopyableCodeBlock(
                         title = "ARGUMENTS (SANITIZED)",
                         content = formattedArgs,
@@ -562,6 +578,12 @@ private fun AuditTimelineRow(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    if (log.tapX != null && log.tapY != null) {
+                        LatencyMonoBadge(
+                            text = "(${log.tapX},${log.tapY})",
+                            accent = palette.activeCyan
+                        )
+                    }
                     LatencyMonoBadge(text = "${log.durationMs}ms", accent = palette.primaryText)
                     Icon(
                         imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
@@ -583,6 +605,13 @@ private fun AuditTimelineRow(
                         .padding(top = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    if (log.tapX != null && log.tapY != null) {
+                        TapCoordinatePreviewCard(
+                            tapX = log.tapX,
+                            tapY = log.tapY,
+                            accent = railColor
+                        )
+                    }
                     CopyableCodeBlock(
                         title = "ARGUMENTS",
                         content = formattedArgs,
@@ -597,6 +626,102 @@ private fun AuditTimelineRow(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun TapCoordinatePreviewCard(
+    tapX: Int,
+    tapY: Int,
+    accent: Color
+) {
+    val context = LocalContext.current
+    val palette = LocalLiquidGlass.current
+    val dm = context.resources.displayMetrics
+    val screenW = dm.widthPixels.coerceAtLeast(1)
+    val screenH = dm.heightPixels.coerceAtLeast(1)
+    val normX = (tapX.toFloat() / screenW.toFloat()).coerceIn(0f, 1f)
+    val normY = (tapY.toFloat() / screenH.toFloat()).coerceIn(0f, 1f)
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(palette.codeSurface)
+            .border(1.dp, palette.hairline, RoundedCornerShape(10.dp))
+            .padding(10.dp)
+            .testTag("tap_coordinate_preview"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Canvas(
+            modifier = Modifier
+                .width(40.dp)
+                .height(74.dp)
+                .clip(RoundedCornerShape(7.dp))
+                .background(palette.surfaceElevated)
+                .border(1.dp, palette.hairline, RoundedCornerShape(7.dp))
+        ) {
+            if (size.width <= 1f || size.height <= 1f) return@Canvas
+            val cx = (normX * size.width).coerceIn(3f, (size.width - 3f).coerceAtLeast(3f))
+            val cy = (normY * size.height).coerceIn(3f, (size.height - 3f).coerceAtLeast(3f))
+            drawLine(
+                color = accent.copy(alpha = 0.35f),
+                start = Offset(cx, 0f),
+                end = Offset(cx, size.height),
+                strokeWidth = 1.dp.toPx()
+            )
+            drawLine(
+                color = accent.copy(alpha = 0.35f),
+                start = Offset(0f, cy),
+                end = Offset(size.width, cy),
+                strokeWidth = 1.dp.toPx()
+            )
+            drawCircle(
+                color = accent.copy(alpha = 0.28f),
+                radius = 7.dp.toPx(),
+                center = Offset(cx, cy)
+            )
+            drawCircle(
+                color = accent,
+                radius = 4.dp.toPx(),
+                center = Offset(cx, cy),
+                style = Stroke(width = 1.5.dp.toPx())
+            )
+            drawCircle(
+                color = accent,
+                radius = 1.8.dp.toPx(),
+                center = Offset(cx, cy)
+            )
+        }
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = "TOUCH TELEMETRY",
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 9.5.sp,
+                    letterSpacing = 0.8.sp
+                ),
+                color = accent
+            )
+            Text(
+                text = "Tap @ ($tapX px, $tapY px)",
+                style = MaterialTheme.typography.titleSmall.copy(
+                    fontFamily = JetBrainsMonoFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp
+                ),
+                color = palette.primaryText
+            )
+            Text(
+                text = "Normalized ${(normX * 100).toInt()}% X, ${(normY * 100).toInt()}% Y on ${screenW}×${screenH}",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 10.sp
+                ),
+                color = palette.mutedText
+            )
         }
     }
 }
@@ -775,7 +900,16 @@ private fun EmptyActivityState(
     }
 }
 
-private val DENIED_STATUSES = setOf("PRIVACY_SHIELD", "TIER_BLOCKED", "ACL_DISABLED", "DENIED", "TIMEOUT")
+private val DENIED_STATUSES = setOf(
+    "PRIVACY_SHIELD",
+    "PRIVACY_SHIELD_RO",
+    "TOKEN_SCOPE_BLOCKED",
+    "TIER_BLOCKED",
+    "ACL_DISABLED",
+    "DENIED",
+    "TIMEOUT",
+    "PANIC_STOP"
+)
 private val prettyJsonFormatter = Json { prettyPrint = true; ignoreUnknownKeys = true }
 
 private fun formatJsonPayload(raw: String): String {

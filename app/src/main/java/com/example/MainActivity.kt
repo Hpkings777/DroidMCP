@@ -27,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationRail
@@ -211,6 +212,7 @@ fun DroidMcpRootApp(
     val tabs = remember(missingCorePermCount) {
         listOf(
             NavTabItem(ROUTE_DASHBOARD, "Control", Icons.Default.Dashboard),
+            NavTabItem(ROUTE_GEMINI_LIVE, "Voice", Icons.Default.GraphicEq),
             NavTabItem(ROUTE_TOOLS, "Tools", Icons.Default.Build),
             NavTabItem(ROUTE_AUDIT, "Activity", Icons.AutoMirrored.Filled.ReceiptLong),
             NavTabItem(ROUTE_SURVIVAL, "System", Icons.Default.Settings, badgeCount = missingCorePermCount)
@@ -219,8 +221,8 @@ fun DroidMcpRootApp(
 
     LiquidAmbientBackdrop(orbMode = OrbMode.IDLE) {
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-            val isLiveModal = currentRoute == ROUTE_GEMINI_LIVE
-            val useRail = maxWidth >= 840.dp && !isLiveModal
+            val isLiveTab = currentRoute == ROUTE_GEMINI_LIVE
+            val useRail = maxWidth >= 840.dp
 
             Row(modifier = Modifier.fillMaxSize()) {
                 if (useRail) {
@@ -243,7 +245,7 @@ fun DroidMcpRootApp(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxSize()
-                        .then(if (isLiveModal) Modifier else Modifier.statusBarsPadding())
+                        .then(if (isLiveTab) Modifier else Modifier.statusBarsPadding())
                 ) {
                     AnimatedContent(
                         targetState = currentRoute,
@@ -282,6 +284,7 @@ fun DroidMcpRootApp(
 
                             ROUTE_GEMINI_LIVE -> GeminiLiveRoute(
                                 viewModel = viewModel,
+                                bottomBarInsetDp = if (useRail) 0 else 86,
                                 onClose = { currentRoute = ROUTE_DASHBOARD },
                                 onRequestAudioPermission = { action ->
                                     pendingAudioPermissionAction = action
@@ -297,7 +300,7 @@ fun DroidMcpRootApp(
                         modifier = Modifier.fillMaxSize()
                     )
 
-                    if (!useRail && !isLiveModal) {
+                    if (!useRail) {
                         LiquidGlassBottomPillBar(
                             tabs = tabs,
                             selectedRoute = currentRoute,
@@ -420,10 +423,12 @@ private fun DashboardRoute(
 @Composable
 private fun GeminiLiveRoute(
     viewModel: DroidMcpViewModel,
+    bottomBarInsetDp: Int = 86,
     onClose: () -> Unit,
     onRequestAudioPermission: (String) -> Unit
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
+    val activity = context as? ComponentActivity
     val liveState by viewModel.geminiLiveState.collectAsStateWithLifecycle()
     val config by viewModel.config.collectAsStateWithLifecycle()
     val permissions by viewModel.permissions.collectAsStateWithLifecycle()
@@ -431,6 +436,7 @@ private fun GeminiLiveRoute(
     GeminiLiveScreen(
         liveState = liveState,
         savedApiKey = config.geminiApiKey,
+        bottomBarInsetDp = bottomBarInsetDp,
         onClose = onClose,
         onConnectVoice = {
             if (liveState.micPermissionGranted) {
@@ -448,8 +454,27 @@ private fun GeminiLiveRoute(
                 viewModel.toggleGeminiLiveMicMute()
             }
         },
+        onPttPressChange = viewModel::setVoicePttHolding,
+        onTogglePushToTalk = viewModel::setVoicePushToTalkEnabled,
+        onTogglePocketMode = viewModel::setVoicePocketModeEnabled,
         onTogglePause = viewModel::toggleGeminiLivePause,
         onToggleSpeakerMute = viewModel::toggleGeminiLiveSpeakerMute,
+        onCycleAudioRoute = viewModel::cycleGeminiLiveAudioRoute,
+        onCaptureScreen = viewModel::captureVoiceScreen,
+        onToggleLiveWatch = viewModel::toggleVoiceLiveWatch,
+        onMinimizeToFloatingHud = {
+            if (!permissions.overlayGranted) {
+                runCatching {
+                    context.startActivity(viewModel.getPermissionInspector().overlaySettingsIntent())
+                }
+            } else {
+                if (!config.geminiLiveFloatDockEnabled) {
+                    viewModel.updateGeminiLiveFloatDockEnabled(true)
+                }
+                viewModel.setInGeminiLiveScreen(false)
+                activity?.moveTaskToBack(true)
+            }
+        },
         onInterrupt = viewModel::interruptGeminiLive,
         onSendText = viewModel::sendGeminiLiveText,
         onSaveApiKeyAndFetchModels = viewModel::saveGeminiApiKeyAndFetchModels,
@@ -464,7 +489,18 @@ private fun GeminiLiveRoute(
             runCatching {
                 context.startActivity(viewModel.getPermissionInspector().overlaySettingsIntent())
             }
-        }
+        },
+        behaviorPreset = config.voiceBehaviorPreset,
+        customInstructions = config.voiceCustomInstructions,
+        personalMemory = config.voicePersonalMemory,
+        localFastPathEnabled = config.voiceLocalFastPathEnabled,
+        otpAutoCopyEnabled = config.otpAutoCopyEnabled,
+        onSelectBehaviorPreset = viewModel::updateVoiceBehaviorPreset,
+        onSaveCustomInstructions = viewModel::updateVoiceCustomInstructions,
+        onAddPersonalMemory = viewModel::addVoicePersonalMemory,
+        onRemovePersonalMemory = viewModel::removeVoicePersonalMemory,
+        onToggleLocalFastPath = viewModel::updateVoiceLocalFastPathEnabled,
+        onToggleOtpAutoCopy = viewModel::updateOtpAutoCopyEnabled
     )
 }
 
@@ -484,6 +520,7 @@ private fun SurvivalRoute(
         diagnosticResult = diagnosticResult,
         runningDiagnostic = runningDiagnostic,
         permissionInspector = viewModel.getPermissionInspector(),
+        endpointBase = viewModel.activeEndpointBase(),
         onRequestPostNotifications = onRequestPostNotifications,
         onSelectWakeLockMode = viewModel::updateWakeLockMode,
         onRunDiagnostic = viewModel::runSurvivalDiagnostic,
@@ -492,7 +529,16 @@ private fun SurvivalRoute(
         onPreviewFx = viewModel::previewFx,
         onPreviewPillState = viewModel::previewPillState,
         onRotateToken = viewModel::rotateBearerToken,
-        onSaveSettings = viewModel::saveServerAndTunnelSettings
+        onSaveSettings = viewModel::saveServerAndTunnelSettings,
+        onTriggerPanicStop = viewModel::triggerPanicStop,
+        onToggleShakePanicStop = viewModel::updateShakePanicStopEnabled,
+        onToggleAutoMaskSensitiveData = viewModel::updateAutoMaskSensitiveData,
+        onAddHitlKeyword = viewModel::addHitlSensitiveKeyword,
+        onRemoveHitlKeyword = viewModel::removeHitlSensitiveKeyword,
+        onResetHitlKeywords = viewModel::resetHitlSensitiveKeywords,
+        onCreateScopedToken = viewModel::createScopedToken,
+        onRevokeScopedToken = viewModel::revokeScopedToken,
+        onToggleLiveBrowserMirror = viewModel::updateLiveBrowserMirrorEnabled
     )
 }
 
@@ -501,11 +547,17 @@ private fun ToolsRoute(viewModel: DroidMcpViewModel) {
     val toolPolicies by viewModel.toolPolicies.collectAsStateWithLifecycle()
     val blockedPackages by viewModel.blockedPackages.collectAsStateWithLifecycle()
     val toolTestState by viewModel.toolTestState.collectAsStateWithLifecycle()
+    val macros by viewModel.macros.collectAsStateWithLifecycle()
+    val isRecordingMacro by viewModel.isRecordingMacro.collectAsStateWithLifecycle()
+    val recordedMacroSteps by viewModel.recordedMacroSteps.collectAsStateWithLifecycle()
 
     ToolsAclScreen(
         policies = toolPolicies,
         blockedPackages = blockedPackages,
         toolTestState = toolTestState,
+        macros = macros,
+        isRecordingMacro = isRecordingMacro,
+        recordedMacroSteps = recordedMacroSteps,
         onSetToolEnabled = viewModel::setToolEnabled,
         onSetToolRequiresHitl = viewModel::setToolRequiresHitl,
         onResetToolDefaults = viewModel::resetToolPoliciesToDefaults,
@@ -513,7 +565,13 @@ private fun ToolsRoute(viewModel: DroidMcpViewModel) {
         onRunToolTest = viewModel::runToolTest,
         onAddBlockedPackage = viewModel::addBlockedPackage,
         onSetBlockedPackageEnabled = viewModel::setBlockedPackageEnabled,
-        onRemoveBlockedPackage = viewModel::removeBlockedPackage
+        onSetPackagePrivacyMode = viewModel::setPackagePrivacyMode,
+        onRemoveBlockedPackage = viewModel::removeBlockedPackage,
+        onStartMacroRecording = viewModel::startMacroRecording,
+        onStopAndSaveMacro = viewModel::stopAndSaveMacro,
+        onCancelMacroRecording = viewModel::cancelMacroRecording,
+        onDeleteMacro = viewModel::deleteMacro,
+        onRunMacro = viewModel::runMacro
     )
 }
 

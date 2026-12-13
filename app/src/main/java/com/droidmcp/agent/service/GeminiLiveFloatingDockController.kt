@@ -4,15 +4,12 @@ import android.content.ComponentCallbacks
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
-import android.graphics.Outline
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.os.Build
 import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
-import android.view.View
-import android.view.ViewOutlineProvider
 import android.view.WindowInsets
 import android.view.WindowManager
 import androidx.compose.runtime.collectAsState
@@ -34,6 +31,7 @@ import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.droidmcp.agent.accessibility.McpAccessibilityService
 import com.droidmcp.agent.data.config.SecureConfigStore
+import com.droidmcp.agent.domain.AgentPillState
 import com.droidmcp.agent.live.GeminiLiveSessionController
 import com.droidmcp.agent.live.LiveSessionStatus
 import com.droidmcp.agent.security.AgentActivityBus
@@ -55,7 +53,6 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.function.Consumer
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.abs
@@ -72,10 +69,10 @@ import kotlin.math.roundToInt
  *    - During coordinate gestures (`tap`, `swipe`, `scroll_to`) that intersect the HUD's live
  *      screen [Rect], [withAgentGesturePassthrough] transiently applies `FLAG_NOT_TOUCHABLE`
  *      for the exact gesture duration (never touching `alpha` or visibility!).
- * 2. **Android 12+ Hardware Cross-Window Blur**:
- *    - Enables `FLAG_BLUR_BEHIND` + `blurBehindRadius` when `wm.isCrossWindowBlurEnabled` is true,
- *      clipped cleanly to the capsule/orb silhouette via [ViewOutlineProvider], with a clean
- *      frosted glass fallback on older devices or when blur is disabled.
+ * 2. **Crisp Unblurred Underlying Screen**:
+ *    - Never sets `FLAG_BLUR_BEHIND` (which on Android 12+ blurs the entire underlying screen
+ *      instead of only the HUD bounds); renders a crisp frosted optical-glass pill directly over
+ *      the sharp underlying app.
  * 3. **Zero-obstruction over sensitive apps (`SensitiveOverlayGuard`)**:
  *    - Removes the window immediately (`removeViewImmediate`) over Privacy Shield apps and system
  *      permission/credential/biometric dialogs, re-attaching automatically afterward.
@@ -95,7 +92,6 @@ class GeminiLiveFloatingDockController @Inject constructor(
     private var lifecycleOwner: DockLifecycleOwner? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var configCallbacks: ComponentCallbacks? = null
-    private var blurEnabledListener: Consumer<Boolean>? = null
 
     private var monitorJob: Job? = null
     private var visibilityJob: Job? = null
@@ -104,7 +100,6 @@ class GeminiLiveFloatingDockController @Inject constructor(
     private val _inGeminiLiveScreen = MutableStateFlow(false)
     private val _collapsed = MutableStateFlow(false)
     private val _textInputExpanded = MutableStateFlow(false)
-    private val _crossWindowBlurEnabled = MutableStateFlow(false)
     private val _isAttached = MutableStateFlow(false)
     val isAttached: StateFlow<Boolean> = _isAttached.asStateFlow()
 
@@ -215,12 +210,6 @@ class GeminiLiveFloatingDockController @Inject constructor(
             val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
             val owner = DockLifecycleOwner().apply { onCreate(); onResume() }
             val density = context.resources.displayMetrics.density
-            val blurEnabled = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                runCatching { wm.isCrossWindowBlurEnabled }.getOrDefault(false)
-            } else {
-                false
-            }
-            _crossWindowBlurEnabled.value = blurEnabled
 
             val (minY, maxY, maxX) = computeSafeBounds(wm, density)
             val initialX = (savedOffsetX ?: 0).coerceIn(-maxX, maxX)
@@ -232,8 +221,7 @@ class GeminiLiveFloatingDockController @Inject constructor(
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 computeFloatingDockFlags(
                     needsKeyboardFocus = _textInputExpanded.value,
-                    agentPassthrough = agentPassthroughActive,
-                    crossWindowBlur = blurEnabled
+                    agentPassthrough = agentPassthroughActive
                 ),
                 PixelFormat.TRANSLUCENT
             ).apply {
@@ -242,26 +230,11 @@ class GeminiLiveFloatingDockController @Inject constructor(
                 x = initialX
                 y = initialY
                 softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && blurEnabled) {
-                    blurBehindRadius = (HUD_BLUR_RADIUS_DP * density).toInt()
-                }
             }
 
             val view = ComposeView(context).apply {
                 clipChildren = false
                 clipToPadding = false
-                outlineProvider = object : ViewOutlineProvider() {
-                    override fun getOutline(target: View, outline: Outline) {
-                        if (target.width <= 0 || target.height <= 0) return
-                        val radius = if (_collapsed.value) {
-                            minOf(target.width, target.height) / 2f
-                        } else {
-                            (28f * density).coerceAtMost(minOf(target.width, target.height) / 2f)
-                        }
-                        outline.setRoundRect(0, 0, target.width, target.height, radius)
-                    }
-                }
-                clipToOutline = true
                 alpha = if (activityBus.temporarilyHidden.value) 0f else 1f
                 setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
                 setViewTreeLifecycleOwner(owner)
@@ -274,27 +247,27 @@ class GeminiLiveFloatingDockController @Inject constructor(
                         val collapsed by _collapsed.collectAsState()
                         val textExpanded by _textInputExpanded.collectAsState()
                         val hidden by activityBus.temporarilyHidden.collectAsState()
-                        val hardwareBlur by _crossWindowBlurEnabled.collectAsState()
+                        val pillState by activityBus.pillState.collectAsState()
+                        val pendingHitl = pillState as? AgentPillState.AwaitingHitl
 
                         FloatingGeminiLiveDockContent(
                             liveState = liveState,
                             collapsed = collapsed,
                             textInputExpanded = textExpanded,
-                            hardwareBlurEnabled = hardwareBlur,
+                            pendingHitl = pendingHitl,
                             onToggleCollapsed = {
                                 val nextCollapsed = !_collapsed.value
                                 _collapsed.value = nextCollapsed
                                 if (nextCollapsed) _textInputExpanded.value = false
                                 composeView?.post {
-                                    composeView?.invalidateOutline()
                                     clampAndSnapPosition()
                                 }
                             },
                             onSetTextInputExpanded = { expanded ->
                                 _textInputExpanded.value = expanded
-                                composeView?.post { composeView?.invalidateOutline() }
                             },
                             onToggleMicMute = { geminiLiveController.get().toggleMicMute() },
+                            onPttPressChange = { holding -> geminiLiveController.get().setPttHolding(holding) },
                             onTogglePause = { geminiLiveController.get().togglePause() },
                             onStopOrReconnect = {
                                 val st = geminiLiveController.get().uiState.value
@@ -306,6 +279,9 @@ class GeminiLiveFloatingDockController @Inject constructor(
                             },
                             onToggleSpeakerMute = { geminiLiveController.get().toggleSpeakerMute() },
                             onInterrupt = { geminiLiveController.get().interruptPlayback() },
+                            onCaptureScreen = { geminiLiveController.get().captureAndStreamScreen() },
+                            onToggleLiveWatch = { geminiLiveController.get().toggleLiveWatchMode() },
+                            onRunInstantAction = { action -> geminiLiveController.get().runInstantScreenAction(action) },
                             onSendText = { prompt ->
                                 geminiLiveController.get().sendTextPrompt(prompt)
                             },
@@ -328,15 +304,15 @@ class GeminiLiveFloatingDockController @Inject constructor(
             layoutParams = params
             _isAttached.value = true
 
-            startWindowObservers(wm)
-            Log.d(TAG, "Attached Floating Voice Control HUD (x=$initialX, y=$initialY, blur=$blurEnabled)")
+            startWindowObservers()
+            Log.d(TAG, "Attached Floating Voice Control HUD (x=$initialX, y=$initialY)")
         }.onFailure { err ->
             _isAttached.value = false
             Log.w(TAG, "Unable to attach Floating Voice Control HUD: ${err.message}")
         }
     }
 
-    private fun startWindowObservers(wm: WindowManager) {
+    private fun startWindowObservers() {
         visibilityJob?.cancel()
         visibilityJob = mainScope.launch {
             activityBus.temporarilyHidden.collect { hidden ->
@@ -349,18 +325,6 @@ class GeminiLiveFloatingDockController @Inject constructor(
             _textInputExpanded.collect { needsFocus ->
                 applyWindowFlags(needsKeyboardFocus = needsFocus)
             }
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            unregisterBlurListener()
-            val listener = Consumer<Boolean> { enabled ->
-                mainScope.launch {
-                    _crossWindowBlurEnabled.value = enabled
-                    applyWindowFlags(needsKeyboardFocus = _textInputExpanded.value)
-                }
-            }
-            blurEnabledListener = listener
-            runCatching { wm.addCrossWindowBlurEnabledListener(context.mainExecutor, listener) }
         }
 
         unregisterConfigCallbacks()
@@ -380,32 +344,19 @@ class GeminiLiveFloatingDockController @Inject constructor(
         val wm = windowManager ?: return
         val view = composeView ?: return
         val params = layoutParams ?: return
-        val blurActive = _crossWindowBlurEnabled.value && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
         val targetFlags = computeFloatingDockFlags(
             needsKeyboardFocus = needsKeyboardFocus,
-            agentPassthrough = agentPassthroughActive,
-            crossWindowBlur = blurActive
+            agentPassthrough = agentPassthroughActive
         )
         val targetSoftInput = if (needsKeyboardFocus) {
             WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
         } else {
             WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED
         }
-        val density = context.resources.displayMetrics.density
-        val targetBlurRadius = if (blurActive) (HUD_BLUR_RADIUS_DP * density).toInt() else 0
 
-        val blurChanged = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            params.blurBehindRadius != targetBlurRadius
-        } else {
-            false
-        }
-
-        if (params.flags != targetFlags || params.softInputMode != targetSoftInput || blurChanged) {
+        if (params.flags != targetFlags || params.softInputMode != targetSoftInput) {
             params.flags = targetFlags
             params.softInputMode = targetSoftInput
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                params.blurBehindRadius = targetBlurRadius
-            }
             runCatching { wm.updateViewLayout(view, params) }
                 .onFailure { Log.w(TAG, "Failed updating floating HUD flags: ${it.message}") }
         }
@@ -490,17 +441,8 @@ class GeminiLiveFloatingDockController @Inject constructor(
         runCatching { context.applicationContext.unregisterComponentCallbacks(cb) }
     }
 
-    private fun unregisterBlurListener() {
-        val listener = blurEnabledListener ?: return
-        blurEnabledListener = null
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            runCatching { windowManager?.removeCrossWindowBlurEnabledListener(listener) }
-        }
-    }
-
     private fun removeWindowNow() {
         unregisterConfigCallbacks()
-        unregisterBlurListener()
         visibilityJob?.cancel()
         visibilityJob = null
         focusJob?.cancel()
@@ -561,7 +503,6 @@ class GeminiLiveFloatingDockController @Inject constructor(
 
     companion object {
         private const val TAG = "VoiceControlFloatHud"
-        private const val HUD_BLUR_RADIUS_DP = 24f
 
         fun shouldShowFloatingDock(
             isLiveSessionActive: Boolean,
@@ -579,12 +520,11 @@ class GeminiLiveFloatingDockController @Inject constructor(
          * Tight non-blocking flags at rest:
          * - Clears `FLAG_NOT_FOCUSABLE` ONLY while inline silent text input is expanded.
          * - Adds `FLAG_NOT_TOUCHABLE` transiently during agent coordinate gestures intersecting HUD.
-         * - Adds `FLAG_BLUR_BEHIND` when Android 12+ cross-window blur is enabled.
+         * - Never sets `FLAG_BLUR_BEHIND` (which blurs the entire underlying screen on Android 12+).
          */
         fun computeFloatingDockFlags(
             needsKeyboardFocus: Boolean,
-            agentPassthrough: Boolean = false,
-            crossWindowBlur: Boolean = false
+            agentPassthrough: Boolean = false
         ): Int {
             var flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
@@ -593,9 +533,6 @@ class GeminiLiveFloatingDockController @Inject constructor(
             }
             if (agentPassthrough) {
                 flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-            }
-            if (crossWindowBlur) {
-                flags = flags or WindowManager.LayoutParams.FLAG_BLUR_BEHIND
             }
             return flags
         }

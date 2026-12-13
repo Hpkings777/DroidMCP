@@ -1,5 +1,6 @@
 package com.droidmcp.agent.data.db
 
+import com.droidmcp.agent.domain.AppPrivacyMode
 import com.droidmcp.agent.domain.McpToolSpec
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.encodeToString
@@ -66,18 +67,33 @@ class PolicyRepository @Inject constructor(
         }
     }
 
-    suspend fun isPackageBlocked(packageName: String?): Boolean {
-        if (packageName.isNullOrBlank()) return false
-        if (blockedPackageDao.isBlocked(packageName)) return true
-        val lower = packageName.lowercase()
+    suspend fun getPackagePrivacyMode(packageName: String?): AppPrivacyMode {
+        if (packageName.isNullOrBlank()) return AppPrivacyMode.FULL_CONTROL
+        val lower = packageName.trim().lowercase()
         val enabled = blockedPackageDao.getEnabledPackages()
-        return enabled.any { entry ->
-            val pattern = entry.packageName.lowercase()
-            lower == pattern || (pattern.endsWith(".*") && lower.startsWith(pattern.removeSuffix("*")))
+        var matchedMode: AppPrivacyMode = AppPrivacyMode.FULL_CONTROL
+        for (entry in enabled) {
+            val pattern = entry.packageName.trim().lowercase()
+            if (pattern.isEmpty()) continue
+            val matches = lower == pattern || (pattern.endsWith(".*") && lower.startsWith(pattern.removeSuffix("*")))
+            if (matches) {
+                val mode = entry.resolvedPrivacyMode()
+                if (mode == AppPrivacyMode.BLOCKED) return AppPrivacyMode.BLOCKED
+                if (mode == AppPrivacyMode.READ_ONLY) matchedMode = AppPrivacyMode.READ_ONLY
+            }
         }
+        return matchedMode
     }
 
-    suspend fun addBlockedPackage(packageName: String, label: String) {
+    suspend fun isPackageBlocked(packageName: String?): Boolean {
+        return getPackagePrivacyMode(packageName) == AppPrivacyMode.BLOCKED
+    }
+
+    suspend fun addBlockedPackage(
+        packageName: String,
+        label: String,
+        mode: AppPrivacyMode = AppPrivacyMode.BLOCKED
+    ) {
         val cleanPkg = packageName.trim()
         if (cleanPkg.isBlank()) return
         val cleanLabel = label.trim().ifBlank { cleanPkg }
@@ -85,14 +101,27 @@ class PolicyRepository @Inject constructor(
             BlockedPackageEntity(
                 packageName = cleanPkg,
                 label = cleanLabel,
-                enabled = true,
-                isDefault = false
+                enabled = mode != AppPrivacyMode.FULL_CONTROL,
+                isDefault = false,
+                privacyMode = mode.name
             )
         )
     }
 
     suspend fun setBlockedPackageEnabled(packageName: String, enabled: Boolean) {
-        blockedPackageDao.updateEnabled(packageName, enabled)
+        blockedPackageDao.updatePrivacyMode(
+            packageName = packageName,
+            privacyMode = if (enabled) AppPrivacyMode.BLOCKED.name else AppPrivacyMode.FULL_CONTROL.name,
+            enabled = enabled
+        )
+    }
+
+    suspend fun setPackagePrivacyMode(packageName: String, mode: AppPrivacyMode) {
+        blockedPackageDao.updatePrivacyMode(
+            packageName = packageName,
+            privacyMode = mode.name,
+            enabled = mode != AppPrivacyMode.FULL_CONTROL
+        )
     }
 
     suspend fun removeBlockedPackage(packageName: String) {
@@ -115,7 +144,9 @@ class AuditRepository @Inject constructor(
         responsePreview: String,
         status: String,
         durationMs: Long,
-        clientIp: String
+        clientIp: String,
+        tapX: Int? = null,
+        tapY: Int? = null
     ) {
         auditLogDao.insert(
             AuditLogEntity(
@@ -126,7 +157,9 @@ class AuditRepository @Inject constructor(
                 responsePreview = responsePreview.take(4000),
                 status = status,
                 durationMs = durationMs,
-                clientIp = clientIp
+                clientIp = clientIp,
+                tapX = tapX,
+                tapY = tapY
             )
         )
         auditLogDao.pruneOldLogs()
@@ -179,5 +212,39 @@ class AuditRepository @Inject constructor(
                 safe
             }
         }
+    }
+}
+
+@Singleton
+class MacroRepository @Inject constructor(
+    private val macroDao: MacroDao
+) {
+    val macros: Flow<List<MacroEntity>> = macroDao.observeAll()
+
+    suspend fun getAll(): List<MacroEntity> = macroDao.getAll()
+
+    suspend fun findByName(name: String): MacroEntity? = macroDao.findByName(name.trim())
+
+    suspend fun saveMacro(
+        name: String,
+        description: String,
+        steps: List<com.droidmcp.agent.mcp.MacroStep>
+    ): Long {
+        val cleanName = name.trim().take(60)
+        require(cleanName.isNotEmpty()) { "Macro name cannot be empty." }
+        require(steps.isNotEmpty()) { "Macro must contain at least one step." }
+        val existing = macroDao.findByName(cleanName)
+        val entity = MacroEntity(
+            id = existing?.id ?: 0L,
+            name = cleanName,
+            description = description.trim().take(200),
+            stepsJson = com.droidmcp.agent.mcp.MacroRecorder.encodeSteps(steps),
+            createdAtMs = System.currentTimeMillis()
+        )
+        return macroDao.upsert(entity)
+    }
+
+    suspend fun deleteMacro(id: Long) {
+        macroDao.deleteById(id)
     }
 }

@@ -11,10 +11,17 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.droidmcp.agent.domain.AgentConfig
+import com.droidmcp.agent.domain.DEFAULT_HITL_SENSITIVE_KEYWORDS
 import com.droidmcp.agent.domain.ExecutionTier
 import com.droidmcp.agent.domain.PillAnchorPosition
+import com.droidmcp.agent.domain.ScopedBearerToken
+import com.droidmcp.agent.domain.TokenScope
 import com.droidmcp.agent.domain.TunnelProviderType
+import com.droidmcp.agent.domain.VoiceBehaviorPreset
 import com.droidmcp.agent.domain.WakeLockMode
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.util.UUID
 import com.google.crypto.tink.Aead
 import com.google.crypto.tink.KeyTemplates
 import com.google.crypto.tink.KeysetHandle
@@ -88,6 +95,14 @@ class SecureConfigStore internal constructor(
         val ngrokToken = decryptOrNull(prefs[KEY_NGROK_TOKEN_ENC], AAD_NGROK).orEmpty()
         val cloudflareToken = decryptOrNull(prefs[KEY_CLOUDFLARE_TOKEN_ENC], AAD_CLOUDFLARE).orEmpty()
         val geminiApiKey = decryptOrNull(prefs[KEY_GEMINI_API_KEY_ENC], AAD_GEMINI).orEmpty()
+        val scopedTokensRaw = decryptOrNull(prefs[KEY_SCOPED_TOKENS_ENC], AAD_SCOPED_TOKENS)
+        val scopedTokens = decodeScopedTokens(scopedTokensRaw)
+        val keywordsRaw = prefs[KEY_HITL_SENSITIVE_KEYWORDS]
+        val hitlKeywords = if (keywordsRaw == null) {
+            DEFAULT_HITL_SENSITIVE_KEYWORDS
+        } else {
+            decodeStringList(keywordsRaw)
+        }
         val provider = prefs[KEY_TUNNEL_PROVIDER]
             ?.let { runCatching { TunnelProviderType.valueOf(it) }.getOrNull() }
             ?: TunnelProviderType.NGROK
@@ -120,7 +135,21 @@ class SecureConfigStore internal constructor(
             geminiApiKey = geminiApiKey,
             geminiLiveModel = prefs[KEY_GEMINI_LIVE_MODEL].orEmpty(),
             geminiLiveVoiceName = prefs[KEY_GEMINI_LIVE_VOICE_NAME]?.takeIf { it.isNotBlank() } ?: DEFAULT_VOICE_NAME,
-            geminiLiveFloatDockEnabled = prefs[KEY_GEMINI_LIVE_FLOAT_DOCK] ?: true
+            geminiLiveFloatDockEnabled = prefs[KEY_GEMINI_LIVE_FLOAT_DOCK] ?: true,
+            voicePushToTalkEnabled = prefs[KEY_VOICE_PUSH_TO_TALK] ?: false,
+            voicePocketModeEnabled = prefs[KEY_VOICE_POCKET_MODE] ?: false,
+            voiceBehaviorPreset = prefs[KEY_VOICE_BEHAVIOR_PRESET]
+                ?.let { runCatching { VoiceBehaviorPreset.valueOf(it) }.getOrNull() }
+                ?: VoiceBehaviorPreset.FAST_BRIEF,
+            voiceCustomInstructions = prefs[KEY_VOICE_CUSTOM_INSTRUCTIONS].orEmpty(),
+            voicePersonalMemory = decodeStringList(prefs[KEY_VOICE_PERSONAL_MEMORY]),
+            voiceLocalFastPathEnabled = prefs[KEY_VOICE_LOCAL_FAST_PATH] ?: true,
+            otpAutoCopyEnabled = prefs[KEY_OTP_AUTO_COPY] ?: true,
+            autoMaskSensitiveData = prefs[KEY_AUTO_MASK_SENSITIVE] ?: true,
+            hitlSensitiveKeywords = hitlKeywords,
+            shakePanicStopEnabled = prefs[KEY_SHAKE_PANIC_STOP] ?: false,
+            scopedTokens = scopedTokens,
+            liveBrowserMirrorEnabled = prefs[KEY_LIVE_BROWSER_MIRROR] ?: false
         )
     }
 
@@ -306,6 +335,162 @@ class SecureConfigStore internal constructor(
         }
     }
 
+    suspend fun updateVoicePushToTalkEnabled(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_VOICE_PUSH_TO_TALK] = enabled
+        }
+    }
+
+    suspend fun updateVoicePocketModeEnabled(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_VOICE_POCKET_MODE] = enabled
+        }
+    }
+
+    suspend fun updateVoiceBehaviorPreset(preset: VoiceBehaviorPreset) {
+        dataStore.edit { prefs ->
+            prefs[KEY_VOICE_BEHAVIOR_PRESET] = preset.name
+        }
+    }
+
+    suspend fun updateVoiceCustomInstructions(instructions: String) {
+        val clean = instructions.trim().take(1200)
+        dataStore.edit { prefs ->
+            prefs[KEY_VOICE_CUSTOM_INSTRUCTIONS] = clean
+        }
+    }
+
+    suspend fun addVoicePersonalMemory(fact: String) {
+        val clean = fact.trim().take(240)
+        if (clean.isEmpty()) return
+        dataStore.edit { prefs ->
+            val current = decodeStringList(prefs[KEY_VOICE_PERSONAL_MEMORY]).toMutableList()
+            if (current.none { it.equals(clean, ignoreCase = true) }) {
+                current.add(clean)
+                val trimmed = if (current.size > MAX_MEMORY_ITEMS) current.takeLast(MAX_MEMORY_ITEMS) else current
+                prefs[KEY_VOICE_PERSONAL_MEMORY] = encodeStringList(trimmed)
+            }
+        }
+    }
+
+    suspend fun removeVoicePersonalMemory(fact: String) {
+        dataStore.edit { prefs ->
+            val updated = decodeStringList(prefs[KEY_VOICE_PERSONAL_MEMORY])
+                .filterNot { it == fact }
+            prefs[KEY_VOICE_PERSONAL_MEMORY] = encodeStringList(updated)
+        }
+    }
+
+    suspend fun updateVoiceLocalFastPathEnabled(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_VOICE_LOCAL_FAST_PATH] = enabled
+        }
+    }
+
+    suspend fun updateOtpAutoCopyEnabled(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_OTP_AUTO_COPY] = enabled
+        }
+    }
+
+    suspend fun updateAutoMaskSensitiveData(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_AUTO_MASK_SENSITIVE] = enabled
+        }
+    }
+
+    suspend fun addHitlSensitiveKeyword(keyword: String) {
+        val clean = keyword.trim().take(48)
+        if (clean.isEmpty()) return
+        dataStore.edit { prefs ->
+            val current = (prefs[KEY_HITL_SENSITIVE_KEYWORDS]?.let { decodeStringList(it) }
+                ?: DEFAULT_HITL_SENSITIVE_KEYWORDS).toMutableList()
+            if (current.none { it.equals(clean, ignoreCase = true) }) {
+                current.add(clean)
+                prefs[KEY_HITL_SENSITIVE_KEYWORDS] = encodeStringList(current.takeLast(32))
+            }
+        }
+    }
+
+    suspend fun removeHitlSensitiveKeyword(keyword: String) {
+        dataStore.edit { prefs ->
+            val current = prefs[KEY_HITL_SENSITIVE_KEYWORDS]?.let { decodeStringList(it) }
+                ?: DEFAULT_HITL_SENSITIVE_KEYWORDS
+            val updated = current.filterNot { it.equals(keyword, ignoreCase = true) }
+            prefs[KEY_HITL_SENSITIVE_KEYWORDS] = encodeStringList(updated)
+        }
+    }
+
+    suspend fun resetHitlSensitiveKeywords() {
+        dataStore.edit { prefs ->
+            prefs[KEY_HITL_SENSITIVE_KEYWORDS] = encodeStringList(DEFAULT_HITL_SENSITIVE_KEYWORDS)
+        }
+    }
+
+    suspend fun updateShakePanicStopEnabled(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_SHAKE_PANIC_STOP] = enabled
+        }
+    }
+
+    suspend fun updateLiveBrowserMirrorEnabled(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_LIVE_BROWSER_MIRROR] = enabled
+        }
+    }
+
+    suspend fun createScopedToken(name: String, scope: TokenScope): ScopedBearerToken {
+        val cleanName = name.trim().take(48).ifBlank {
+            if (scope == TokenScope.READ_ONLY) "Read-Only Client" else "Full Control Client"
+        }
+        val created = ScopedBearerToken(
+            id = UUID.randomUUID().toString(),
+            name = cleanName,
+            token = generateSecureBearerToken(),
+            scope = scope,
+            createdAtMs = System.currentTimeMillis()
+        )
+        dataStore.edit { prefs ->
+            val existing = decodeScopedTokens(decryptOrNull(prefs[KEY_SCOPED_TOKENS_ENC], AAD_SCOPED_TOKENS))
+            val updated = (existing + created).takeLast(MAX_SCOPED_TOKENS)
+            prefs[KEY_SCOPED_TOKENS_ENC] = encrypt(encodeScopedTokens(updated), AAD_SCOPED_TOKENS)
+        }
+        return created
+    }
+
+    suspend fun revokeScopedToken(id: String) {
+        dataStore.edit { prefs ->
+            val existing = decodeScopedTokens(decryptOrNull(prefs[KEY_SCOPED_TOKENS_ENC], AAD_SCOPED_TOKENS))
+            val updated = existing.filterNot { it.id == id }
+            if (updated.isEmpty()) {
+                prefs.remove(KEY_SCOPED_TOKENS_ENC)
+            } else {
+                prefs[KEY_SCOPED_TOKENS_ENC] = encrypt(encodeScopedTokens(updated), AAD_SCOPED_TOKENS)
+            }
+        }
+    }
+
+    private fun encodeScopedTokens(tokens: List<ScopedBearerToken>): String =
+        runCatching { jsonCodec.encodeToString(tokens) }.getOrDefault("[]")
+
+    private fun decodeScopedTokens(raw: String?): List<ScopedBearerToken> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching { jsonCodec.decodeFromString<List<ScopedBearerToken>>(raw) }
+            .getOrDefault(emptyList())
+            .filter { it.token.isNotBlank() }
+    }
+
+    private fun encodeStringList(items: List<String>): String =
+        runCatching { jsonCodec.encodeToString(items) }.getOrDefault("[]")
+
+    private fun decodeStringList(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching { jsonCodec.decodeFromString<List<String>>(raw) }
+            .getOrDefault(emptyList())
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+    }
+
     private fun encrypt(plaintext: String, aad: ByteArray): String {
         val cipherBytes = aead.encrypt(plaintext.toByteArray(Charsets.UTF_8), aad)
         return Base64.encodeToString(cipherBytes, Base64.NO_WRAP)
@@ -329,6 +514,7 @@ class SecureConfigStore internal constructor(
         private val AAD_NGROK = "droidmcp.ngrok.v1".toByteArray(Charsets.UTF_8)
         private val AAD_CLOUDFLARE = "droidmcp.cloudflare.v1".toByteArray(Charsets.UTF_8)
         private val AAD_GEMINI = "droidmcp.gemini.v1".toByteArray(Charsets.UTF_8)
+        private val AAD_SCOPED_TOKENS = "droidmcp.scoped_tokens.v1".toByteArray(Charsets.UTF_8)
 
         const val DEFAULT_PORT = 8765
         const val DEFAULT_HITL_TIMEOUT_SEC = 15
@@ -380,5 +566,21 @@ class SecureConfigStore internal constructor(
         private val KEY_GEMINI_LIVE_MODEL = stringPreferencesKey("gemini_live_model")
         private val KEY_GEMINI_LIVE_VOICE_NAME = stringPreferencesKey("gemini_live_voice_name")
         private val KEY_GEMINI_LIVE_FLOAT_DOCK = booleanPreferencesKey("gemini_live_float_dock_enabled")
+        private val KEY_VOICE_PUSH_TO_TALK = booleanPreferencesKey("voice_push_to_talk_enabled")
+        private val KEY_VOICE_POCKET_MODE = booleanPreferencesKey("voice_pocket_mode_enabled")
+        private val KEY_VOICE_BEHAVIOR_PRESET = stringPreferencesKey("voice_behavior_preset")
+        private val KEY_VOICE_CUSTOM_INSTRUCTIONS = stringPreferencesKey("voice_custom_instructions")
+        private val KEY_VOICE_PERSONAL_MEMORY = stringPreferencesKey("voice_personal_memory_json")
+        private val KEY_VOICE_LOCAL_FAST_PATH = booleanPreferencesKey("voice_local_fast_path_enabled")
+        private val KEY_OTP_AUTO_COPY = booleanPreferencesKey("otp_auto_copy_enabled")
+        private val KEY_AUTO_MASK_SENSITIVE = booleanPreferencesKey("auto_mask_sensitive_data")
+        private val KEY_HITL_SENSITIVE_KEYWORDS = stringPreferencesKey("hitl_sensitive_keywords_json")
+        private val KEY_SHAKE_PANIC_STOP = booleanPreferencesKey("shake_panic_stop_enabled")
+        private val KEY_SCOPED_TOKENS_ENC = stringPreferencesKey("scoped_tokens_enc")
+        private val KEY_LIVE_BROWSER_MIRROR = booleanPreferencesKey("live_browser_mirror_enabled")
+
+        private const val MAX_MEMORY_ITEMS = 30
+        private const val MAX_SCOPED_TOKENS = 16
+        private val jsonCodec = Json { ignoreUnknownKeys = true }
     }
 }

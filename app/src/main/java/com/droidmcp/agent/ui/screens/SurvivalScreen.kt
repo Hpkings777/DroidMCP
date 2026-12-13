@@ -84,6 +84,7 @@ import com.droidmcp.agent.domain.AgentConfig
 import com.droidmcp.agent.domain.PermissionSnapshot
 import com.droidmcp.agent.domain.PillAnchorPosition
 import com.droidmcp.agent.domain.SurvivalDiagnosticResult
+import com.droidmcp.agent.domain.TokenScope
 import com.droidmcp.agent.domain.TunnelProviderType
 import com.droidmcp.agent.domain.WakeLockMode
 import com.droidmcp.agent.service.DroidMcpTileService
@@ -116,6 +117,7 @@ fun SurvivalScreen(
     diagnosticResult: SurvivalDiagnosticResult?,
     runningDiagnostic: Boolean,
     permissionInspector: PermissionInspector,
+    endpointBase: String = "http://127.0.0.1:${config.localPort}",
     onRequestPostNotifications: () -> Unit,
     onSelectWakeLockMode: (WakeLockMode) -> Unit,
     onRunDiagnostic: () -> Unit,
@@ -125,6 +127,15 @@ fun SurvivalScreen(
     onPreviewPillState: (String) -> Unit,
     onRotateToken: () -> Unit,
     onSaveSettings: (Int, Boolean, TunnelProviderType, String, String, String, String, Boolean, Int, Int, Boolean) -> Unit,
+    onTriggerPanicStop: () -> Unit = {},
+    onToggleShakePanicStop: (Boolean) -> Unit = {},
+    onToggleAutoMaskSensitiveData: (Boolean) -> Unit = {},
+    onAddHitlKeyword: (String) -> Unit = {},
+    onRemoveHitlKeyword: (String) -> Unit = {},
+    onResetHitlKeywords: () -> Unit = {},
+    onCreateScopedToken: (String, TokenScope) -> Unit = { _, _ -> },
+    onRevokeScopedToken: (String) -> Unit = {},
+    onToggleLiveBrowserMirror: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -450,7 +461,24 @@ fun SurvivalScreen(
                 }
             }
 
-            // 4. Grouped Overlay & Visual FX Studio (Moved here cleanly from Dashboard modal)
+            // 4. Safety, Privacy & Pro MCP Section (Panic Stop, Auto-Mask, HITL Keywords, Scoped Tokens, Live Mirror)
+            item(key = "safety_pro_mcp", contentType = "safety_pro_mcp") {
+                SafetyAndProMcpSection(
+                    config = config,
+                    endpointBase = endpointBase,
+                    onTriggerPanicStop = onTriggerPanicStop,
+                    onToggleShakePanicStop = onToggleShakePanicStop,
+                    onToggleAutoMaskSensitiveData = onToggleAutoMaskSensitiveData,
+                    onAddHitlKeyword = onAddHitlKeyword,
+                    onRemoveHitlKeyword = onRemoveHitlKeyword,
+                    onResetHitlKeywords = onResetHitlKeywords,
+                    onCreateScopedToken = onCreateScopedToken,
+                    onRevokeScopedToken = onRevokeScopedToken,
+                    onToggleLiveBrowserMirror = onToggleLiveBrowserMirror
+                )
+            }
+
+            // 5. Grouped Overlay & Visual FX Studio (Moved here cleanly from Dashboard modal)
             item(key = "overlay_fx_studio", contentType = "studio") {
                 OverlayStudioSection(
                     config = config,

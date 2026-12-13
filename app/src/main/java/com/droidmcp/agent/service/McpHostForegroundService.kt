@@ -29,6 +29,7 @@ import com.droidmcp.agent.live.GeminiLiveUiState
 import com.droidmcp.agent.live.LiveSessionStatus
 import com.droidmcp.agent.mcp.McpHttpServer
 import com.droidmcp.agent.mcp.McpToolCatalog
+import com.droidmcp.agent.security.PanicStopController
 import com.droidmcp.agent.tunnel.TunnelManager
 import com.droidmcp.agent.ui.fx.ToolActionFxOverlayController
 import com.example.MainActivity
@@ -54,6 +55,7 @@ class McpHostForegroundService : Service() {
     @Inject lateinit var actionFxOverlayController: ToolActionFxOverlayController
     @Inject lateinit var floatingDockController: GeminiLiveFloatingDockController
     @Inject lateinit var geminiLiveController: Lazy<GeminiLiveSessionController>
+    @Inject lateinit var panicStopController: PanicStopController
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -80,6 +82,12 @@ class McpHostForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_PANIC_STOP -> {
+                panicStopController.triggerPanicStop("Notification STOP ALL")
+                updateOngoingNotification()
+                return START_STICKY
+            }
+
             ACTION_STOP -> {
                 explicitlyStopped = true
                 serviceScope.launch {
@@ -119,6 +127,11 @@ class McpHostForegroundService : Service() {
                     }
                     updateOngoingNotification()
                 }
+                return START_STICKY
+            }
+
+            ACTION_LIVE_START_FROM_NOTIF -> {
+                geminiLiveController.get().startSession(voiceEnabled = true)
                 return START_STICKY
             }
 
@@ -214,6 +227,7 @@ class McpHostForegroundService : Service() {
     }
 
     private fun stopEverything() {
+        panicStopController.updateShakeMonitoring(enabled = false, sessionOrServerActive = false)
         mcpHttpServer.onActiveCallListener = null
         mcpHttpServer.stop()
         tunnelManager.stop()
@@ -252,6 +266,10 @@ class McpHostForegroundService : Service() {
                 summary to live
             }.collect { (summary, live) ->
                 val active = mcpHttpServer.metrics.value.isRunning || live.isActiveForNotification()
+                panicStopController.updateShakeMonitoring(
+                    enabled = configStore.config.value.shakePanicStopEnabled,
+                    sessionOrServerActive = active && !explicitlyStopped
+                )
                 if (!explicitlyStopped && active) {
                     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                     nm.notify(NOTIFICATION_ID, buildNotification(summary, live))
@@ -259,11 +277,16 @@ class McpHostForegroundService : Service() {
             }
         }
 
-        // React to WakeLockMode, rate limit & Action Visual FX toggle dynamically while running
+        // React to WakeLockMode, rate limit, Shake Panic Stop & Action Visual FX toggle dynamically while running
         serviceScope.launch {
             configStore.config.collect { cfg ->
                 val liveActive = geminiLiveController.get().uiState.value.isActiveForNotification()
-                if (mcpHttpServer.metrics.value.isRunning || liveActive) {
+                val active = mcpHttpServer.metrics.value.isRunning || liveActive
+                panicStopController.updateShakeMonitoring(
+                    enabled = cfg.shakePanicStopEnabled,
+                    sessionOrServerActive = active && !explicitlyStopped
+                )
+                if (active) {
                     if (mcpHttpServer.metrics.value.isRunning) {
                         applyWakeLockPolicy(cfg.wakeLockMode)
                         mcpHttpServer.updateRateLimitRpm(cfg.rateLimitRpm)
@@ -450,6 +473,13 @@ class McpHostForegroundService : Service() {
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setContentIntent(contentPending)
 
+        val panicStopPending = PendingIntent.getService(
+            this,
+            6,
+            Intent(this, McpHostForegroundService::class.java).apply { action = ACTION_PANIC_STOP },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         if (activeLiveState != null) {
             val mutePending = PendingIntent.getService(
                 this,
@@ -466,6 +496,7 @@ class McpHostForegroundService : Service() {
             val muteLabel = if (activeLiveState.micMuted) "Unmute Mic" else "Mute Mic"
             builder.addAction(0, muteLabel, mutePending)
             builder.addAction(0, "Stop Voice", stopLivePending)
+            builder.addAction(0, "STOP ALL", panicStopPending)
         } else {
             val stopPending = PendingIntent.getService(
                 this,
@@ -473,14 +504,15 @@ class McpHostForegroundService : Service() {
                 Intent(this, McpHostForegroundService::class.java).apply { action = ACTION_STOP },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            val rotatePending = PendingIntent.getService(
+            val startVoicePending = PendingIntent.getService(
                 this,
-                2,
-                Intent(this, McpHostForegroundService::class.java).apply { action = ACTION_ROTATE_TOKEN },
+                5,
+                Intent(this, McpHostForegroundService::class.java).apply { action = ACTION_LIVE_START_FROM_NOTIF },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
+            builder.addAction(0, "Start Voice", startVoicePending)
+            builder.addAction(0, "STOP ALL", panicStopPending)
             builder.addAction(0, "Stop Server", stopPending)
-            builder.addAction(0, "Rotate Token", rotatePending)
         }
 
         return builder.build()
@@ -494,8 +526,10 @@ class McpHostForegroundService : Service() {
 
         const val ACTION_START = "com.droidmcp.agent.ACTION_START_MCP"
         const val ACTION_STOP = "com.droidmcp.agent.ACTION_STOP_MCP"
+        const val ACTION_PANIC_STOP = "com.droidmcp.agent.ACTION_PANIC_STOP"
         const val ACTION_ROTATE_TOKEN = "com.droidmcp.agent.ACTION_ROTATE_TOKEN"
         const val ACTION_START_LIVE = "com.droidmcp.agent.ACTION_START_LIVE"
+        const val ACTION_LIVE_START_FROM_NOTIF = "com.droidmcp.agent.ACTION_LIVE_START_FROM_NOTIF"
         const val ACTION_LIVE_MUTE_TOGGLE = "com.droidmcp.agent.ACTION_LIVE_MUTE_TOGGLE"
         const val ACTION_LIVE_STOP = "com.droidmcp.agent.ACTION_LIVE_STOP"
 

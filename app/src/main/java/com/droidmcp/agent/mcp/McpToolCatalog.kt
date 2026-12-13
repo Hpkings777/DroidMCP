@@ -170,6 +170,41 @@ object McpToolCatalog {
             )
         ),
         McpToolSpec(
+            name = "wait_for_ui",
+            category = ToolCategory.PERCEPTION,
+            description = "Unified smart UI wait: awaits specific text/query, a foreground package_name, and/or UI idle stability in one call instead of polling loops.",
+            requiredPermission = "Accessibility",
+            defaultEnabled = true,
+            defaultRequiresHitl = false,
+            isMutating = false,
+            isPrivacySensitive = true,
+            sampleArgsJson = """{"wait_for_text": "Continue", "timeout_ms": 5000}""",
+            inputSchema = schema(
+                properties = buildJsonObject {
+                    putJsonObject("wait_for_text") {
+                        put("type", "string")
+                        put("description", "Optional visible text, desc, or id substring to wait for.")
+                    }
+                    putJsonObject("wait_for_package") {
+                        put("type", "string")
+                        put("description", "Optional foreground Android package name to wait for.")
+                    }
+                    putJsonObject("wait_until_idle") {
+                        put("type", "boolean")
+                        put("description", "Wait until UI events settle for stable_ms (default: false unless no text/package given).")
+                    }
+                    putJsonObject("stable_ms") {
+                        put("type", "integer")
+                        put("description", "Quiet window in ms for idle detection (100-3000, default: 450).")
+                    }
+                    putJsonObject("timeout_ms") {
+                        put("type", "integer")
+                        put("description", "Maximum wait time in ms (500-15000, default: 5000).")
+                    }
+                }
+            )
+        ),
+        McpToolSpec(
             name = "take_screenshot",
             category = ToolCategory.PERCEPTION,
             description = "Captures a zero-prompt screenshot (Android 11+). Reserve for WebViews, canvases, maps, charts, or icon-only UIs; avoid for standard native text screens. Use scale=0.45, format='webp', or crop for speed.",
@@ -559,6 +594,68 @@ object McpToolCatalog {
                 }
             )
         ),
+        McpToolSpec(
+            name = "run_steps",
+            category = ToolCategory.ACTION,
+            description = "Executes 1-12 sequential UI/system steps in a single round-trip with structured per-step status, latency, unified HITL, and mid-batch Privacy Shield checks.",
+            requiredPermission = "Accessibility",
+            defaultEnabled = true,
+            defaultRequiresHitl = false,
+            isMutating = true,
+            isPrivacySensitive = false,
+            sampleArgsJson = """{"stop_on_error": true, "steps": [{"tool": "get_current_activity", "arguments": {}}, {"tool": "wait_for_ui", "arguments": {"wait_until_idle": true}}]}""",
+            inputSchema = schema(
+                required = listOf("steps"),
+                properties = buildJsonObject {
+                    putJsonObject("steps") {
+                        put("type", "array")
+                        put("description", "Ordered list of 1-12 tool invocations.")
+                        putJsonObject("items") {
+                            put("type", "object")
+                            put("required", buildJsonArray { add(JsonPrimitive("tool")) })
+                            putJsonObject("properties") {
+                                putJsonObject("tool") {
+                                    put("type", "string")
+                                    put("description", "MCP tool name to execute.")
+                                }
+                                putJsonObject("arguments") {
+                                    put("type", "object")
+                                    put("description", "JSON arguments object for the step.")
+                                }
+                            }
+                        }
+                    }
+                    putJsonObject("stop_on_error") {
+                        put("type", "boolean")
+                        put("description", "Stop immediately if any step fails (default: true).")
+                    }
+                }
+            )
+        ),
+        McpToolSpec(
+            name = "run_macro",
+            category = ToolCategory.ACTION,
+            description = "Replays a saved user-recorded UI macro by name (call list_macros first to discover available macros).",
+            requiredPermission = "Accessibility",
+            defaultEnabled = true,
+            defaultRequiresHitl = false,
+            isMutating = true,
+            isPrivacySensitive = false,
+            sampleArgsJson = """{"name": "Morning Check"}""",
+            inputSchema = schema(
+                required = listOf("name"),
+                properties = buildJsonObject {
+                    putJsonObject("name") {
+                        put("type", "string")
+                        put("description", "Exact name of the saved macro to replay.")
+                    }
+                    putJsonObject("stop_on_error") {
+                        put("type", "boolean")
+                        put("description", "Stop macro playback if a step fails (default: true).")
+                    }
+                }
+            )
+        ),
 
         // ==================== SYSTEM ====================
         McpToolSpec(
@@ -715,6 +812,14 @@ object McpToolCatalog {
                     putJsonObject("level_percent") {
                         put("type", "integer")
                         put("description", "Target volume level from 0 to 100.")
+                    }
+                    putJsonObject("direction") {
+                        put("type", "string")
+                        put("enum", buildJsonArray {
+                            add(JsonPrimitive("up"))
+                            add(JsonPrimitive("down"))
+                        })
+                        put("description", "Optional relative volume step ('up' or 'down').")
                     }
                     putJsonObject("mute") {
                         put("type", "boolean")
@@ -1038,6 +1143,113 @@ object McpToolCatalog {
                     putJsonObject("query") {
                         put("type", "string")
                         put("description", "Optional filter substring matching app label or package name.")
+                    }
+                }
+            )
+        ),
+        McpToolSpec(
+            name = "open_uri",
+            category = ToolCategory.SYSTEM,
+            description = "Safely opens an allowlisted URI/deep-link (https, http, mailto, tel, geo, sms, market, android-app) or safe system intent action without manually tapping through UIs.",
+            requiredPermission = "Standard Intent",
+            defaultEnabled = true,
+            defaultRequiresHitl = true,
+            isMutating = true,
+            isPrivacySensitive = false,
+            sampleArgsJson = """{"uri": "geo:0,0?q=coffee+near+me"}""",
+            inputSchema = schema(
+                properties = buildJsonObject {
+                    putJsonObject("uri") {
+                        put("type", "string")
+                        put("description", "URI with an allowlisted scheme (https, http, mailto, tel, geo, sms, smsto, market, android-app).")
+                    }
+                    putJsonObject("action") {
+                        put("type", "string")
+                        put("enum", buildJsonArray {
+                            add(JsonPrimitive("ACTION_VIEW"))
+                            add(JsonPrimitive("ACTION_DIAL"))
+                            add(JsonPrimitive("ACTION_SENDTO"))
+                            add(JsonPrimitive("ACTION_SETTINGS"))
+                            add(JsonPrimitive("ACTION_WIFI_SETTINGS"))
+                            add(JsonPrimitive("ACTION_BLUETOOTH_SETTINGS"))
+                        })
+                        put("description", "Optional allowlisted Android intent action (default: ACTION_VIEW).")
+                    }
+                    putJsonObject("package_name") {
+                        put("type", "string")
+                        put("description", "Optional target app package to handle the URI.")
+                    }
+                }
+            )
+        ),
+        McpToolSpec(
+            name = "list_macros",
+            category = ToolCategory.SYSTEM,
+            description = "Lists all saved Teach-by-Example recorded macros with their names, descriptions, and step counts.",
+            requiredPermission = "None",
+            defaultEnabled = true,
+            defaultRequiresHitl = false,
+            isMutating = false,
+            isPrivacySensitive = false,
+            sampleArgsJson = "{}",
+            inputSchema = schema(properties = buildJsonObject {})
+        ),
+        McpToolSpec(
+            name = "get_latest_media_info",
+            category = ToolCategory.SYSTEM,
+            description = "Reads recent file/media metadata (name, MIME type, size, modified time) from Android Scoped Storage (Downloads/Images) without requesting broad storage permissions.",
+            requiredPermission = "None",
+            defaultEnabled = true,
+            defaultRequiresHitl = false,
+            isMutating = false,
+            isPrivacySensitive = false,
+            sampleArgsJson = """{"collection": "downloads", "limit": 10}""",
+            inputSchema = schema(
+                properties = buildJsonObject {
+                    putJsonObject("collection") {
+                        put("type", "string")
+                        put("enum", buildJsonArray {
+                            add(JsonPrimitive("downloads"))
+                            add(JsonPrimitive("images"))
+                            add(JsonPrimitive("all"))
+                        })
+                        put("description", "Scoped Storage collection to inspect (default: downloads).")
+                    }
+                    putJsonObject("limit") {
+                        put("type", "integer")
+                        put("description", "Maximum number of recent items to return (1-30, default: 10).")
+                    }
+                }
+            )
+        ),
+        McpToolSpec(
+            name = "save_file_to_downloads",
+            category = ToolCategory.SYSTEM,
+            description = "Saves a UTF-8 text or base64-encoded file (up to 5 MB) into Downloads/DroidMCP via Android Scoped Storage MediaStore with zero storage permissions.",
+            requiredPermission = "None",
+            defaultEnabled = true,
+            defaultRequiresHitl = true,
+            isMutating = true,
+            isPrivacySensitive = false,
+            sampleArgsJson = """{"filename": "summary.txt", "content": "Meeting notes..."}""",
+            inputSchema = schema(
+                required = listOf("filename", "content"),
+                properties = buildJsonObject {
+                    putJsonObject("filename") {
+                        put("type", "string")
+                        put("description", "Safe filename without path separators (e.g. report.md, data.json).")
+                    }
+                    putJsonObject("content") {
+                        put("type", "string")
+                        put("description", "UTF-8 text content or Base64 string when is_base64=true.")
+                    }
+                    putJsonObject("mime_type") {
+                        put("type", "string")
+                        put("description", "Optional MIME type (auto-detected from extension if omitted).")
+                    }
+                    putJsonObject("is_base64") {
+                        put("type", "boolean")
+                        put("description", "Set true if content is Base64-encoded binary data (default: false).")
                     }
                 }
             )

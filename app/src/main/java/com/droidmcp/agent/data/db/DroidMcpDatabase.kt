@@ -2,20 +2,50 @@ package com.droidmcp.agent.data.db
 
 import androidx.room.Database
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [
         ToolPolicyEntity::class,
         BlockedPackageEntity::class,
-        AuditLogEntity::class
+        AuditLogEntity::class,
+        MacroEntity::class
     ],
-    version = 1,
+    version = 3,
     exportSchema = false
 )
 abstract class DroidMcpDatabase : RoomDatabase() {
     abstract fun toolPolicyDao(): ToolPolicyDao
     abstract fun blockedPackageDao(): BlockedPackageDao
     abstract fun auditLogDao(): AuditLogDao
+    abstract fun macroDao(): MacroDao
+
+    companion object {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `macros` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `description` TEXT NOT NULL,
+                        `stepsJson` TEXT NOT NULL,
+                        `createdAtMs` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `blocked_packages` ADD COLUMN `privacyMode` TEXT NOT NULL DEFAULT 'BLOCKED'")
+                db.execSQL("ALTER TABLE `audit_logs` ADD COLUMN `tapX` INTEGER")
+                db.execSQL("ALTER TABLE `audit_logs` ADD COLUMN `tapY` INTEGER")
+            }
+        }
+    }
 }
 
 object DefaultBlockedPackages {

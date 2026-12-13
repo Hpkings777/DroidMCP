@@ -2,16 +2,29 @@ package com.droidmcp.agent.service
 
 import android.app.Notification
 import android.app.RemoteInput
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
+import android.os.PersistableBundle
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.util.Log
 import com.droidmcp.agent.domain.NotificationSnapshot
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 class McpNotificationListenerService : NotificationListenerService() {
+
+    @Volatile
+    private var lastCopiedOtpCode: String? = null
+
+    @Volatile
+    private var lastCopiedOtpAtMs: Long = 0L
 
     override fun onListenerConnected() {
         super.onListenerConnected()
@@ -25,6 +38,43 @@ class McpNotificationListenerService : NotificationListenerService() {
             instance = null
         }
         super.onListenerDisconnected()
+    }
+
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        super.onNotificationPosted(sbn)
+        if (sbn == null || !otpAutoCopyEnabled) return
+        if (sbn.isOngoing || sbn.packageName == packageName) return
+
+        val extras = sbn.notification?.extras ?: return
+        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
+        val body = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()
+            ?: extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+        val otp = NotificationSmartRules.extractOtpCode(title, body) ?: return
+
+        val now = System.currentTimeMillis()
+        if (otp == lastCopiedOtpCode && (now - lastCopiedOtpAtMs) < OTP_DEDUP_WINDOW_MS) {
+            return
+        }
+        lastCopiedOtpCode = otp
+        lastCopiedOtpAtMs = now
+        copyOtpToClipboard(otp)
+    }
+
+    private fun copyOtpToClipboard(code: String) {
+        runCatching {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+            val clip = ClipData.newPlainText("OTP Code", code)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                clip.description.extras = PersistableBundle().apply {
+                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                }
+            }
+            cm.setPrimaryClip(clip)
+            _lastCopiedOtpAtMs.value = System.currentTimeMillis()
+            Log.i(TAG, "Smart notification rule auto-copied 6-digit OTP to sensitive clipboard")
+        }.onFailure { err ->
+            Log.w(TAG, "Failed auto-copying OTP: ${err.message}")
+        }
     }
 
     fun snapshotActiveNotifications(limit: Int = 25): List<NotificationSnapshot> {
@@ -118,11 +168,20 @@ class McpNotificationListenerService : NotificationListenerService() {
     }
 
     companion object {
+        private const val TAG = "McpNotifListener"
+        private const val OTP_DEDUP_WINDOW_MS = 30_000L
+
+        @Volatile
+        var otpAutoCopyEnabled: Boolean = true
+
         @Volatile
         var instance: McpNotificationListenerService? = null
             private set
 
         private val _isConnected = MutableStateFlow(false)
         val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
+
+        private val _lastCopiedOtpAtMs = MutableStateFlow(0L)
+        val lastCopiedOtpAtMs: StateFlow<Long> = _lastCopiedOtpAtMs.asStateFlow()
     }
 }

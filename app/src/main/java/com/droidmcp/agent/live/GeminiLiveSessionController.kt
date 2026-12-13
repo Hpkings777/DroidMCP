@@ -3,7 +3,10 @@ package com.droidmcp.agent.live
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.os.Build
+import android.os.PowerManager
 import android.util.Log
+import com.droidmcp.agent.accessibility.McpAccessibilityService
 import com.droidmcp.agent.data.config.SecureConfigStore
 import com.droidmcp.agent.data.db.PolicyRepository
 import com.droidmcp.agent.mcp.McpPromptCatalog
@@ -11,6 +14,8 @@ import com.droidmcp.agent.mcp.McpToolCatalog
 import com.droidmcp.agent.security.AccessControlEngine
 import com.droidmcp.agent.security.JsonRpcErrorException
 import com.droidmcp.agent.service.McpHostForegroundService
+import com.droidmcp.agent.service.SensitiveOverlayGuard
+import com.droidmcp.agent.service.VoiceControlTileService
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -57,7 +62,8 @@ class GeminiLiveSessionController @Inject constructor(
     private val policyRepository: PolicyRepository,
     private val accessControlEngine: AccessControlEngine,
     private val modelFetcher: GeminiModelFetcher,
-    private val audioEngine: GeminiLiveAudioEngine
+    private val audioEngine: GeminiLiveAudioEngine,
+    private val sensitiveOverlayGuard: SensitiveOverlayGuard
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -78,28 +84,57 @@ class GeminiLiveSessionController @Inject constructor(
 
     private val sessionGeneration = AtomicLong(0L)
     private val setupAcknowledged = AtomicBoolean(false)
+    private val userInitiatedStop = AtomicBoolean(false)
     private var activeWebSocket: WebSocket? = null
     private var activeApiKey: String = ""
     private var speakingDecayJob: Job? = null
+    private var reconnectJob: Job? = null
+    private var liveWatchJob: Job? = null
+    private var pocketWakeLock: PowerManager.WakeLock? = null
+
+    @Volatile
+    private var latestResumptionHandle: String? = null
+    @Volatile
+    private var sessionResumable: Boolean = false
+    @Volatile
+    private var reconnectAttempts: Int = 0
+    @Volatile
+    private var lastConnectWasResume: Boolean = false
 
     private val inFlightToolJobs = ConcurrentHashMap<String, Job>()
 
     init {
         scope.launch {
             configStore.config.collect { cfg ->
+                com.droidmcp.agent.service.McpNotificationListenerService.otpAutoCopyEnabled = cfg.otpAutoCopyEnabled
                 _uiState.update { state ->
                     val effectiveModel = cfg.geminiLiveModel.ifBlank { state.selectedModelId }
                     val effectiveVoice = cfg.geminiLiveVoiceName.ifBlank { GeminiLiveProtocol.DEFAULT_VOICE_NAME }
                     state.copy(
                         selectedModelId = effectiveModel,
-                        selectedVoiceName = effectiveVoice
+                        selectedVoiceName = effectiveVoice,
+                        pushToTalkEnabled = cfg.voicePushToTalkEnabled,
+                        pocketModeEnabled = cfg.voicePocketModeEnabled
                     )
+                }
+                if (_uiState.value.isConnected) {
+                    if (cfg.voicePocketModeEnabled) acquirePocketWakeLock() else releasePocketWakeLock()
                 }
             }
         }
         scope.launch {
             policyRepository.enabledToolCount.collect { count ->
                 _uiState.update { it.copy(enabledToolsCount = if (count > 0) count else McpToolCatalog.allTools.size) }
+            }
+        }
+        scope.launch {
+            audioEngine.audioRoute.collect { route ->
+                _uiState.update { it.copy(audioRoute = route) }
+            }
+        }
+        scope.launch {
+            audioEngine.bluetoothAvailable.collect { btAvail ->
+                _uiState.update { it.copy(bluetoothAvailable = btAvail) }
             }
         }
     }
@@ -194,8 +229,244 @@ class GeminiLiveSessionController @Inject constructor(
 
     fun reconnectSession() {
         val voiceEnabled = !_uiState.value.micMuted
+        // Manual reconnect (e.g. after voice change) starts fresh setup without stale voice handle
+        latestResumptionHandle = null
+        sessionResumable = false
+        reconnectAttempts = 0
         _uiState.update { it.copy(voiceChangedPendingReconnect = false) }
         startSession(voiceEnabled = voiceEnabled)
+    }
+
+    fun cycleAudioRoute() {
+        audioEngine.cycleAudioRoute()
+    }
+
+    fun setAudioRoute(route: AudioOutputRoute) {
+        audioEngine.setAudioRoute(route)
+    }
+
+    fun setPushToTalkEnabled(enabled: Boolean) {
+        scope.launch {
+            configStore.updateVoicePushToTalkEnabled(enabled)
+        }
+        _uiState.update { it.copy(pushToTalkEnabled = enabled, isPttHolding = false) }
+        val s = _uiState.value
+        if (s.isConnected && !s.isPaused) {
+            if (enabled) {
+                audioEngine.stopCapture { lvl -> _uiState.update { it.copy(inputAudioLevel = lvl) } }
+                activeWebSocket?.send(GeminiLiveProtocol.buildAudioStreamEndMessage())
+            } else if (!s.micMuted && setupAcknowledged.get()) {
+                startMicCaptureIfAllowed()
+            }
+        }
+        VoiceControlTileService.requestTileSync(context)
+    }
+
+    fun setPttHolding(holding: Boolean) {
+        val current = _uiState.value
+        if (!current.pushToTalkEnabled || !current.isConnected || current.isPaused) {
+            _uiState.update { it.copy(isPttHolding = false) }
+            return
+        }
+        if (holding) {
+            if (!audioEngine.hasRecordAudioPermission()) {
+                _uiState.update {
+                    it.copy(
+                        micPermissionGranted = false,
+                        isPttHolding = false,
+                        errorMessage = "Microphone permission is required for Push-to-Talk."
+                    )
+                }
+                return
+            }
+            audioEngine.flushPlayback()
+            _uiState.update { it.copy(isPttHolding = true, micMuted = false, errorMessage = null) }
+            startMicCaptureIfAllowed()
+        } else {
+            _uiState.update { it.copy(isPttHolding = false) }
+            audioEngine.stopCapture { lvl -> _uiState.update { it.copy(inputAudioLevel = lvl) } }
+            activeWebSocket?.send(GeminiLiveProtocol.buildAudioStreamEndMessage())
+        }
+    }
+
+    fun setPocketModeEnabled(enabled: Boolean) {
+        scope.launch {
+            configStore.updateVoicePocketModeEnabled(enabled)
+        }
+        _uiState.update { it.copy(pocketModeEnabled = enabled) }
+        if (_uiState.value.isConnected) {
+            if (enabled) acquirePocketWakeLock() else releasePocketWakeLock()
+        }
+    }
+
+    /**
+     * One-tap "See Screen": captures the active app window (zero-flicker on Android 14+) and
+     * streams a resized JPEG frame via `realtimeInput.video`. Optionally sends a follow-up prompt
+     * immediately (used by Instant Screen Actions: Summarize, Translate, Draft Reply, Extract Details).
+     */
+    fun captureAndStreamScreen(prompt: String? = null) {
+        val ws = activeWebSocket
+        if (ws == null || !_uiState.value.isConnected) {
+            _uiState.update { it.copy(errorMessage = "Connect Voice Control first to share your screen.") }
+            return
+        }
+        if (sensitiveOverlayGuard.isSensitiveForeground.value) {
+            updateLiveCaption("Screen capture paused over protected app")
+            return
+        }
+        scope.launch {
+            updateLiveCaption(if (prompt != null) "Analyzing screen…" else "Capturing screen…")
+            val jpegBytes = captureActiveWindowJpeg(maxDimension = MAX_VISION_DIMENSION_PX, quality = VISION_JPEG_QUALITY)
+            if (jpegBytes == null) {
+                updateLiveCaption("Enable Accessibility to share screen")
+                return@launch
+            }
+            val sent = activeWebSocket?.send(GeminiLiveProtocol.buildRealtimeVideoMessage(jpegBytes)) == true
+            if (sent) {
+                _uiState.update { it.copy(visionFrameCount = it.visionFrameCount + 1) }
+                if (!prompt.isNullOrBlank()) {
+                    sendTextPrompt(prompt)
+                } else {
+                    updateLiveCaption("Shared screen with Voice Control")
+                    appendTranscriptItem(
+                        LiveTranscriptItem(
+                            id = "sys_${UUID.randomUUID()}",
+                            role = TranscriptRole.SYSTEM,
+                            text = "Shared current screen frame with Voice Control."
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun runInstantScreenAction(action: InstantScreenAction) {
+        captureAndStreamScreen(prompt = action.prompt)
+    }
+
+    fun toggleLiveWatchMode() {
+        setLiveWatchEnabled(!_uiState.value.liveWatchEnabled)
+    }
+
+    fun setLiveWatchEnabled(enabled: Boolean) {
+        if (!enabled) {
+            liveWatchJob?.cancel()
+            liveWatchJob = null
+            _uiState.update { it.copy(liveWatchEnabled = false) }
+            VoiceControlTileService.requestTileSync(context)
+            return
+        }
+        if (!_uiState.value.isConnected) {
+            _uiState.update { it.copy(errorMessage = "Connect Voice Control before enabling Live Watch.") }
+            return
+        }
+        _uiState.update { it.copy(liveWatchEnabled = true) }
+        updateLiveCaption("Live Watch active (~0.5 FPS)")
+        VoiceControlTileService.requestTileSync(context)
+        startLiveWatchLoop()
+    }
+
+    private fun startLiveWatchLoop() {
+        liveWatchJob?.cancel()
+        liveWatchJob = scope.launch {
+            val pm = runCatching { context.getSystemService(Context.POWER_SERVICE) as? PowerManager }.getOrNull()
+            while (_uiState.value.liveWatchEnabled && _uiState.value.isConnected) {
+                val state = _uiState.value
+                val screenOn = pm?.isInteractive ?: true
+                val sensitive = sensitiveOverlayGuard.isSensitiveForeground.value
+                if (screenOn && !sensitive && !state.isPaused && setupAcknowledged.get()) {
+                    val jpeg = captureActiveWindowJpeg(maxDimension = LIVE_WATCH_MAX_DIM_PX, quality = LIVE_WATCH_JPEG_QUALITY)
+                    if (jpeg != null) {
+                        val sent = activeWebSocket?.send(GeminiLiveProtocol.buildRealtimeVideoMessage(jpeg)) == true
+                        if (sent) {
+                            _uiState.update { it.copy(visionFrameCount = it.visionFrameCount + 1) }
+                        }
+                    }
+                }
+                delay(LIVE_WATCH_INTERVAL_MS)
+            }
+        }
+    }
+
+    private suspend fun captureActiveWindowJpeg(maxDimension: Int, quality: Int): ByteArray? {
+        val svc = McpAccessibilityService.instance ?: return null
+        val bitmapResult: Result<Bitmap> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val winId = svc.findActiveAppWindowId()
+            if (winId != null) {
+                svc.captureWindowScreenshotBitmap(winId)
+            } else {
+                svc.captureScreenshotBitmap()
+            }
+        } else {
+            svc.captureScreenshotBitmap()
+        }
+        val bmp = bitmapResult.getOrNull() ?: return null
+        return withContext(Dispatchers.IO) {
+            encodeBitmapToJpeg(bmp, maxDimension, quality)
+        }
+    }
+
+    private fun encodeBitmapToJpeg(decoded: Bitmap, maxDimension: Int, quality: Int): ByteArray? {
+        var scaled: Bitmap? = null
+        return try {
+            val srcW = decoded.width.coerceAtLeast(1)
+            val srcH = decoded.height.coerceAtLeast(1)
+            val longEdge = maxOf(srcW, srcH)
+            val target = if (longEdge > maxDimension) {
+                val ratio = maxDimension.toFloat() / longEdge.toFloat()
+                val dstW = (srcW * ratio).toInt().coerceAtLeast(1)
+                val dstH = (srcH * ratio).toInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(decoded, dstW, dstH, true).also { scaled = it }
+            } else {
+                decoded
+            }
+            val out = ByteArrayOutputStream()
+            target.compress(Bitmap.CompressFormat.JPEG, quality, out)
+            out.toByteArray()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed encoding screen vision bitmap: ${e.message}")
+            null
+        } finally {
+            if (scaled != null && scaled !== decoded) {
+                scaled.recycle()
+            }
+            decoded.recycle()
+        }
+    }
+
+    @Synchronized
+    private fun acquirePocketWakeLock() {
+        runCatching {
+            if (pocketWakeLock == null) {
+                val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+                pocketWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DroidMCP::VoicePocketWakeLock").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (pocketWakeLock?.isHeld == false) {
+                pocketWakeLock?.acquire(4 * 60 * 60 * 1000L)
+            }
+        }
+    }
+
+    @Synchronized
+    private fun releasePocketWakeLock() {
+        runCatching {
+            if (pocketWakeLock?.isHeld == true) {
+                pocketWakeLock?.release()
+            }
+        }
+    }
+
+    private fun updateLiveCaption(text: String) {
+        val clean = text.trim().replace('\n', ' ').take(110)
+        if (clean.isEmpty()) return
+        _uiState.update {
+            it.copy(
+                lastCaptionLine = clean,
+                lastCaptionUpdatedMs = System.currentTimeMillis()
+            )
+        }
     }
 
     fun clearTranscript() {
@@ -203,151 +474,217 @@ class GeminiLiveSessionController @Inject constructor(
     }
 
     fun startSession(voiceEnabled: Boolean = true) {
+        userInitiatedStop.set(false)
+        reconnectJob?.cancel()
+        reconnectJob = null
+        reconnectAttempts = 0
+        latestResumptionHandle = null
+        sessionResumable = false
         scope.launch {
-            val cfg = configStore.awaitLoadedConfig()
-            val apiKey = cfg.geminiApiKey.trim()
-            if (apiKey.isBlank()) {
-                _uiState.update {
-                    it.copy(
-                        status = LiveSessionStatus.ERROR,
-                        errorMessage = "Enter your Gemini API key in Voice Control Setup first."
-                    )
-                }
-                return@launch
-            }
-
-            var modelId = cfg.geminiLiveModel.ifBlank { _uiState.value.selectedModelId }.trim()
-            if (modelId.isBlank()) {
-                // Auto-fetch models once if user tapped Connect right after pasting key
-                _uiState.update { it.copy(status = LiveSessionStatus.CONNECTING, errorMessage = null, fetchingModels = true) }
-                val fetched = modelFetcher.fetchLiveModels(apiKey)
-                val models = fetched.getOrElse { err ->
-                    _uiState.update {
-                        it.copy(
-                            status = LiveSessionStatus.ERROR,
-                            fetchingModels = false,
-                            modelsError = err.message,
-                            errorMessage = err.message ?: "Failed to load Voice Control models."
-                        )
-                    }
-                    return@launch
-                }
-                modelId = models.first().id
-                configStore.updateGeminiLiveModel(modelId)
-                _uiState.update {
-                    it.copy(availableModels = models, selectedModelId = modelId, fetchingModels = false, modelsError = null)
-                }
-            }
-
-            // Tear down any previous session cleanly
-            teardownSessionInternal(emitIdle = false)
-
-            val myGen = sessionGeneration.incrementAndGet()
-            activeApiKey = apiKey
-            setupAcknowledged.set(false)
-
-            val hasMic = audioEngine.hasRecordAudioPermission()
-            val startMuted = !voiceEnabled || !hasMic
-            val voiceName = cfg.geminiLiveVoiceName.ifBlank { GeminiLiveProtocol.DEFAULT_VOICE_NAME }
-
-            _uiState.update {
-                it.copy(
-                    status = LiveSessionStatus.CONNECTING,
-                    isConnected = false,
-                    micMuted = startMuted,
-                    isPaused = false,
-                    micPermissionGranted = hasMic,
-                    selectedVoiceName = voiceName,
-                    voiceChangedPendingReconnect = false,
-                    errorMessage = null,
-                    activeToolName = null,
-                    inputAudioLevel = 0f,
-                    outputAudioLevel = 0f
-                )
-            }
-
-            // Ensure foreground service keeps Voice Control session alive in background across apps
-            runCatching { McpHostForegroundService.startLiveSession(context) }
-
-            policyRepository.ensureSeeded(McpToolCatalog.allTools)
-            val policies = policyRepository.getAllPolicies()
-            val declarations = GeminiLiveProtocol.buildFunctionDeclarations(
-                allTools = McpToolCatalog.allTools,
-                policies = policies
+            openSessionInternal(
+                voiceEnabled = voiceEnabled,
+                preserveMuteAndPause = false,
+                resumptionHandle = null,
+                isAutoResume = false
             )
-            val setupPayload = GeminiLiveProtocol.buildSetupMessage(
-                modelId = modelId,
-                systemInstruction = GeminiLiveProtocol.buildGeminiSystemInstruction(McpPromptCatalog.SERVER_INSTRUCTIONS),
-                functionDeclarations = declarations,
-                voiceName = voiceName
-            )
-
-            audioEngine.setSpeakerMuted(_uiState.value.speakerMuted)
-            audioEngine.startPlaybackLoop { outRms ->
-                _uiState.update { it.copy(outputAudioLevel = outRms) }
-            }
-
-            val req = Request.Builder()
-                .url(GeminiLiveProtocol.buildWebSocketUrl(apiKey))
-                .build()
-
-            val listener = object : WebSocketListener() {
-                override fun onOpen(webSocket: WebSocket, response: Response) {
-                    if (sessionGeneration.get() != myGen) {
-                        webSocket.close(1000, "Superseded")
-                        return
-                    }
-                    Log.i(TAG, "Voice Control WebSocket opened; sending setup for $modelId (${declarations.size} tools)")
-                    val sent = webSocket.send(setupPayload)
-                    if (!sent) {
-                        handleConnectionError(myGen, "Failed to transmit Voice Control setup frame.")
-                    }
-                }
-
-                override fun onMessage(webSocket: WebSocket, text: String) {
-                    if (sessionGeneration.get() != myGen) return
-                    handleIncomingJson(myGen, text)
-                }
-
-                override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                    if (sessionGeneration.get() != myGen) return
-                    handleIncomingJson(myGen, bytes.utf8())
-                }
-
-                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                    if (sessionGeneration.get() != myGen) return
-                    val safeReason = GeminiLiveProtocol.redactApiKey(reason, activeApiKey)
-                    Log.i(TAG, "Voice Control WebSocket closing ($code): $safeReason")
-                    webSocket.close(1000, null)
-                    if (code != 1000) {
-                        handleConnectionError(myGen, "Voice session closed ($code): ${safeReason.ifBlank { "connection ended" }}")
-                    } else {
-                        scope.launch { teardownSessionInternal(emitIdle = true) }
-                    }
-                }
-
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    if (sessionGeneration.get() != myGen) return
-                    val httpCode = response?.code
-                    val raw = t.message.orEmpty().ifBlank { "WebSocket connection failed" }
-                    val safe = GeminiLiveProtocol.redactApiKey(raw, activeApiKey)
-                    val friendly = when (httpCode) {
-                        400, 401, 403 -> "API key or model rejected ($httpCode): $safe"
-                        429 -> "Voice Control quota/rate limit reached (429)."
-                        else -> "Voice Control connection error${httpCode?.let { " (HTTP $it)" }.orEmpty()}: $safe"
-                    }
-                    Log.w(TAG, friendly)
-                    handleConnectionError(myGen, friendly)
-                }
-            }
-
-            activeWebSocket = wsClient.newWebSocket(req, listener)
         }
     }
 
+    private suspend fun openSessionInternal(
+        voiceEnabled: Boolean,
+        preserveMuteAndPause: Boolean,
+        resumptionHandle: String?,
+        isAutoResume: Boolean
+    ) {
+        val cfg = configStore.awaitLoadedConfig()
+        val apiKey = cfg.geminiApiKey.trim()
+        if (apiKey.isBlank()) {
+            _uiState.update {
+                it.copy(
+                    status = LiveSessionStatus.ERROR,
+                    isReconnecting = false,
+                    errorMessage = "Enter your Gemini API key in Voice Control Setup first."
+                )
+            }
+            return
+        }
+
+        var modelId = cfg.geminiLiveModel.ifBlank { _uiState.value.selectedModelId }.trim()
+        if (modelId.isBlank()) {
+            _uiState.update { it.copy(status = LiveSessionStatus.CONNECTING, errorMessage = null, fetchingModels = true) }
+            val fetched = modelFetcher.fetchLiveModels(apiKey)
+            val models = fetched.getOrElse { err ->
+                _uiState.update {
+                    it.copy(
+                        status = LiveSessionStatus.ERROR,
+                        isReconnecting = false,
+                        fetchingModels = false,
+                        modelsError = err.message,
+                        errorMessage = err.message ?: "Failed to load Voice Control models."
+                    )
+                }
+                return
+            }
+            modelId = models.first().id
+            configStore.updateGeminiLiveModel(modelId)
+            _uiState.update {
+                it.copy(availableModels = models, selectedModelId = modelId, fetchingModels = false, modelsError = null)
+            }
+        }
+
+        val prevState = _uiState.value
+        teardownSessionInternal(emitIdle = false, clearResumptionHandle = !isAutoResume)
+
+        val myGen = sessionGeneration.incrementAndGet()
+        activeApiKey = apiKey
+        setupAcknowledged.set(false)
+        lastConnectWasResume = isAutoResume
+
+        val hasMic = audioEngine.hasRecordAudioPermission()
+        val startMuted = if (preserveMuteAndPause) prevState.micMuted || !hasMic else (!voiceEnabled || !hasMic)
+        val startPaused = if (preserveMuteAndPause) prevState.isPaused else false
+        val voiceName = cfg.geminiLiveVoiceName.ifBlank { GeminiLiveProtocol.DEFAULT_VOICE_NAME }
+
+        _uiState.update {
+            it.copy(
+                status = LiveSessionStatus.CONNECTING,
+                isConnected = isAutoResume,
+                isReconnecting = isAutoResume,
+                micMuted = startMuted,
+                isPaused = startPaused,
+                micPermissionGranted = hasMic,
+                selectedVoiceName = voiceName,
+                voiceChangedPendingReconnect = false,
+                errorMessage = null,
+                activeToolName = null,
+                inputAudioLevel = 0f,
+                outputAudioLevel = 0f
+            )
+        }
+
+        // Ensure foreground service keeps Voice Control session alive in background across apps
+        runCatching { McpHostForegroundService.startLiveSession(context) }
+
+        policyRepository.ensureSeeded(McpToolCatalog.allTools)
+        val policies = policyRepository.getAllPolicies()
+        val declarations = GeminiLiveProtocol.buildFunctionDeclarations(
+            allTools = McpToolCatalog.allTools,
+            policies = policies
+        )
+        val baseInstruction = GeminiLiveProtocol.buildGeminiSystemInstruction(
+            mcpInstructions = McpPromptCatalog.SERVER_INSTRUCTIONS,
+            preset = cfg.voiceBehaviorPreset,
+            customInstructions = cfg.voiceCustomInstructions,
+            personalMemory = cfg.voicePersonalMemory
+        )
+        val fullInstruction = if (cfg.voicePocketModeEnabled) {
+            "$baseInstruction\n\nPocket Mode is enabled: the user may be listening via earbuds with the screen off. Prefer non-screen tools (read_notifications, reply_notification, set_volume, media_control, toggle_flashlight, set_alarm_or_timer, get_device_state) whenever possible without asking to unlock."
+        } else {
+            baseInstruction
+        }
+        val setupPayload = GeminiLiveProtocol.buildSetupMessage(
+            modelId = modelId,
+            systemInstruction = fullInstruction,
+            functionDeclarations = declarations,
+            voiceName = voiceName,
+            resumptionHandle = resumptionHandle
+        )
+
+        if (cfg.voicePocketModeEnabled) {
+            acquirePocketWakeLock()
+        }
+
+        if (!startPaused) {
+            audioEngine.activateSessionAudio(
+                onPermanentFocusLoss = {
+                    if (_uiState.value.isConnected && !_uiState.value.isPaused) {
+                        togglePause()
+                    }
+                }
+            )
+        }
+        audioEngine.setSpeakerMuted(_uiState.value.speakerMuted)
+        audioEngine.startPlaybackLoop { outRms ->
+            _uiState.update { it.copy(outputAudioLevel = outRms) }
+        }
+
+        val req = Request.Builder()
+            .url(GeminiLiveProtocol.buildWebSocketUrl(apiKey))
+            .build()
+
+        val listener = object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (sessionGeneration.get() != myGen) {
+                    webSocket.close(1000, "Superseded")
+                    return
+                }
+                Log.i(
+                    TAG,
+                    "Voice Control WebSocket opened; sending setup for $modelId (${declarations.size} tools, resume=${resumptionHandle != null})"
+                )
+                val sent = webSocket.send(setupPayload)
+                if (!sent) {
+                    handleConnectionError(myGen, "Failed to transmit Voice Control setup frame.", allowAutoReconnect = true)
+                }
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if (sessionGeneration.get() != myGen) return
+                handleIncomingJson(myGen, text)
+            }
+
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                if (sessionGeneration.get() != myGen) return
+                handleIncomingJson(myGen, bytes.utf8())
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                if (sessionGeneration.get() != myGen) return
+                val safeReason = GeminiLiveProtocol.redactApiKey(reason, activeApiKey)
+                Log.i(TAG, "Voice Control WebSocket closing ($code): $safeReason")
+                webSocket.close(1000, null)
+                if (userInitiatedStop.get()) {
+                    scope.launch { teardownSessionInternal(emitIdle = true, clearResumptionHandle = true) }
+                } else if (code != 1000) {
+                    val isPermanentClose = code == 1007 || code == 1008
+                    handleConnectionError(
+                        myGen = myGen,
+                        message = "Voice session closed ($code): ${safeReason.ifBlank { "connection ended" }}",
+                        allowAutoReconnect = !isPermanentClose
+                    )
+                } else if (sessionResumable && !latestResumptionHandle.isNullOrBlank()) {
+                    scheduleTransparentReconnect(myGen, reason = "Session refreshed")
+                } else {
+                    scope.launch { teardownSessionInternal(emitIdle = true, clearResumptionHandle = true) }
+                }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (sessionGeneration.get() != myGen) return
+                if (userInitiatedStop.get()) return
+                val httpCode = response?.code
+                val raw = t.message.orEmpty().ifBlank { "WebSocket connection failed" }
+                val safe = GeminiLiveProtocol.redactApiKey(raw, activeApiKey)
+                val isPermanentHttp = httpCode == 400 || httpCode == 401 || httpCode == 403
+                val friendly = when (httpCode) {
+                    400, 401, 403 -> "API key or model rejected ($httpCode): $safe"
+                    429 -> "Voice Control quota/rate limit reached (429)."
+                    else -> "Voice Control connection error${httpCode?.let { " (HTTP $it)" }.orEmpty()}: $safe"
+                }
+                Log.w(TAG, friendly)
+                handleConnectionError(myGen, friendly, allowAutoReconnect = !isPermanentHttp)
+            }
+        }
+
+        activeWebSocket = wsClient.newWebSocket(req, listener)
+    }
+
     fun stopSession() {
+        userInitiatedStop.set(true)
+        reconnectJob?.cancel()
+        reconnectJob = null
         scope.launch {
-            teardownSessionInternal(emitIdle = true)
+            teardownSessionInternal(emitIdle = true, clearResumptionHandle = true)
         }
     }
 
@@ -380,6 +717,7 @@ class GeminiLiveSessionController @Inject constructor(
         if (nextPaused) {
             audioEngine.stopCapture { lvl -> _uiState.update { it.copy(inputAudioLevel = lvl) } }
             audioEngine.flushPlayback()
+            audioEngine.releaseSessionAudio()
             activeWebSocket?.send(GeminiLiveProtocol.buildAudioStreamEndMessage())
             _uiState.update {
                 it.copy(
@@ -390,6 +728,13 @@ class GeminiLiveSessionController @Inject constructor(
                 )
             }
         } else {
+            audioEngine.activateSessionAudio(
+                onPermanentFocusLoss = {
+                    if (_uiState.value.isConnected && !_uiState.value.isPaused) {
+                        togglePause()
+                    }
+                }
+            )
             _uiState.update { it.copy(isPaused = false, status = LiveSessionStatus.LISTENING) }
             if (!current.micMuted && audioEngine.hasRecordAudioPermission()) {
                 startMicCaptureIfAllowed()
@@ -416,6 +761,18 @@ class GeminiLiveSessionController @Inject constructor(
     fun sendTextPrompt(text: String) {
         val clean = text.trim()
         if (clean.isEmpty()) return
+
+        // Hybrid Local Command Fast-Path: execute unambiguous instant commands locally in <50ms
+        val cfg = configStore.config.value
+        if (cfg.voiceLocalFastPathEnabled) {
+            val installedApps = queryLaunchableAppPairs()
+            val fastCmd = LocalVoiceCommandMatcher.match(clean, installedApps)
+            if (fastCmd != null) {
+                executeLocalFastPathCommand(clean, fastCmd)
+                return
+            }
+        }
+
         val ws = activeWebSocket
         if (ws == null || !_uiState.value.isConnected) {
             _uiState.update { it.copy(errorMessage = "Connect Voice Control first before sending a message.") }
@@ -434,11 +791,81 @@ class GeminiLiveSessionController @Inject constructor(
         ws.send(GeminiLiveProtocol.buildTextTurnMessage(clean, _uiState.value.selectedModelId))
     }
 
+    private fun executeLocalFastPathCommand(utterance: String, cmd: LocalFastPathCommand) {
+        audioEngine.flushPlayback()
+        appendTranscriptItem(
+            LiveTranscriptItem(
+                id = "user_${UUID.randomUUID()}",
+                role = TranscriptRole.USER,
+                text = utterance,
+                isPartial = false
+            )
+        )
+        val toolCardId = "local_${UUID.randomUUID()}"
+        appendTranscriptItem(
+            LiveTranscriptItem(
+                id = toolCardId,
+                role = TranscriptRole.TOOL,
+                text = "Local fast-path • ${cmd.caption}",
+                toolName = cmd.toolName,
+                toolPhase = ToolCallPhase.RUNNING
+            )
+        )
+        updateLiveCaption("⚡ ${cmd.caption}")
+        scope.launch {
+            val startedMs = System.currentTimeMillis()
+            val result = accessControlEngine.evaluateAndExecute(
+                toolName = cmd.toolName,
+                args = cmd.args,
+                clientIp = "voice-local-fast-path",
+                method = "live/localFastPath"
+            )
+            val durationMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
+            val (isOk, summary) = result.fold(
+                onSuccess = { exec ->
+                    (!exec.isError) to exec.summary.ifBlank { cmd.confirmationText }
+                },
+                onFailure = { err ->
+                    false to (err.message ?: "Blocked by Access Control")
+                }
+            )
+            updateToolTranscriptItem(
+                itemId = toolCardId,
+                phase = if (isOk) ToolCallPhase.SUCCEEDED else ToolCallPhase.FAILED,
+                durationMs = durationMs,
+                summary = summary
+            )
+            appendTranscriptItem(
+                LiveTranscriptItem(
+                    id = "asst_${UUID.randomUUID()}",
+                    role = TranscriptRole.ASSISTANT,
+                    text = if (isOk) "⚡ ${cmd.confirmationText} (${durationMs}ms)" else summary,
+                    isPartial = false
+                )
+            )
+            updateLiveCaption(if (isOk) "⚡ ${cmd.caption}" else summary)
+        }
+    }
+
+    private fun queryLaunchableAppPairs(): List<Pair<String, String>> = runCatching {
+        val pm = context.packageManager
+        val intent = android.content.Intent(android.content.Intent.ACTION_MAIN).apply {
+            addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+        }
+        pm.queryIntentActivities(intent, 0).mapNotNull { ri ->
+            val pkg = ri.activityInfo?.packageName?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val label = ri.loadLabel(pm).toString().trim().takeIf { it.isNotBlank() } ?: pkg
+            label to pkg
+        }
+    }.getOrDefault(emptyList())
+
     private fun startMicCaptureIfAllowed() {
         if (!audioEngine.hasRecordAudioPermission()) return
         val started = audioEngine.startCapture(
             onAudioFrame = { pcm ->
-                if (setupAcknowledged.get() && !_uiState.value.micMuted && !_uiState.value.isPaused) {
+                val state = _uiState.value
+                val pttAllows = !state.pushToTalkEnabled || state.isPttHolding
+                if (setupAcknowledged.get() && !state.micMuted && !state.isPaused && pttAllows) {
                     activeWebSocket?.send(GeminiLiveProtocol.buildRealtimeAudioMessage(pcm))
                 }
             },
@@ -458,25 +885,38 @@ class GeminiLiveSessionController @Inject constructor(
             when (event) {
                 GeminiLiveServerEvent.SetupComplete -> {
                     setupAcknowledged.set(true)
+                    reconnectAttempts = 0
+                    val wasResume = lastConnectWasResume
                     val now = System.currentTimeMillis()
                     _uiState.update {
                         it.copy(
                             isConnected = true,
-                            status = LiveSessionStatus.LISTENING,
-                            sessionStartedAtMs = now,
+                            isReconnecting = false,
+                            status = if (it.isPaused) LiveSessionStatus.PAUSED else LiveSessionStatus.LISTENING,
+                            sessionStartedAtMs = if (wasResume && it.sessionStartedAtMs > 0L) it.sessionStartedAtMs else now,
                             errorMessage = null
                         )
                     }
-                    appendTranscriptItem(
-                        LiveTranscriptItem(
-                            id = "sys_${UUID.randomUUID()}",
-                            role = TranscriptRole.SYSTEM,
-                            text = "Voice Control ready • ${_uiState.value.selectedVoiceName} • ${_uiState.value.enabledToolsCount} MCP tools armed"
+                    if (!wasResume) {
+                        appendTranscriptItem(
+                            LiveTranscriptItem(
+                                id = "sys_${UUID.randomUUID()}",
+                                role = TranscriptRole.SYSTEM,
+                                text = "Voice Control ready • ${_uiState.value.selectedVoiceName} • ${_uiState.value.enabledToolsCount} MCP tools armed"
+                            )
                         )
-                    )
-                    if (!_uiState.value.micMuted && !_uiState.value.isPaused) {
+                    }
+                    if (!_uiState.value.micMuted && !_uiState.value.isPaused && !_uiState.value.pushToTalkEnabled) {
                         startMicCaptureIfAllowed()
                     }
+                    VoiceControlTileService.requestTileSync(context)
+                }
+
+                is GeminiLiveServerEvent.SessionResumptionUpdate -> {
+                    if (!event.newHandle.isNullOrBlank()) {
+                        latestResumptionHandle = event.newHandle
+                    }
+                    sessionResumable = event.resumable
                 }
 
                 is GeminiLiveServerEvent.AudioChunk -> {
@@ -495,10 +935,14 @@ class GeminiLiveSessionController @Inject constructor(
 
                 is GeminiLiveServerEvent.OutputTranscript -> {
                     appendOrMergePartialTranscript(TranscriptRole.ASSISTANT, event.text)
+                    val latest = _uiState.value.transcript.lastOrNull()?.text.orEmpty()
+                    if (latest.isNotBlank()) updateLiveCaption(latest)
                 }
 
                 is GeminiLiveServerEvent.ModelText -> {
                     appendOrMergePartialTranscript(TranscriptRole.ASSISTANT, event.text)
+                    val latest = _uiState.value.transcript.lastOrNull()?.text.orEmpty()
+                    if (latest.isNotBlank()) updateLiveCaption(latest)
                 }
 
                 GeminiLiveServerEvent.Interrupted -> {
@@ -534,18 +978,15 @@ class GeminiLiveSessionController @Inject constructor(
                 }
 
                 is GeminiLiveServerEvent.GoAway -> {
-                    appendTranscriptItem(
-                        LiveTranscriptItem(
-                            id = "sys_${UUID.randomUUID()}",
-                            role = TranscriptRole.SYSTEM,
-                            text = "Voice session nearing timeout${event.timeLeft?.let { " ($it left)" }.orEmpty()} — tap Reconnect if needed."
-                        )
-                    )
+                    Log.i(TAG, "Received goAway (${event.timeLeft}); scheduling seamless session resumption")
+                    if (!userInitiatedStop.get()) {
+                        scheduleTransparentReconnect(myGen, reason = "Server goAway (${event.timeLeft ?: "now"})")
+                    }
                 }
 
                 is GeminiLiveServerEvent.ServerError -> {
                     val safe = GeminiLiveProtocol.redactApiKey(event.message, activeApiKey)
-                    handleConnectionError(myGen, "Voice Control error: $safe")
+                    handleConnectionError(myGen, "Voice Control error: $safe", allowAutoReconnect = false)
                 }
 
                 GeminiLiveServerEvent.Ignored -> Unit
@@ -571,6 +1012,7 @@ class GeminiLiveSessionController @Inject constructor(
                     activeToolName = call.name
                 )
             }
+            updateLiveCaption(formatFriendlyToolAction(call.name, call.args))
 
             val job = scope.launch {
                 val startedMs = System.currentTimeMillis()
@@ -726,14 +1168,54 @@ class GeminiLiveSessionController @Inject constructor(
         }
     }
 
-    private fun handleConnectionError(myGen: Long, message: String) {
+    private fun scheduleTransparentReconnect(myGen: Long, reason: String) {
+        if (userInitiatedStop.get() || sessionGeneration.get() != myGen) return
+        if (reconnectJob?.isActive == true) return
+        val attempt = reconnectAttempts
+        if (attempt >= MAX_AUTO_RECONNECT_ATTEMPTS) {
+            handleConnectionError(myGen, "Unable to resume Voice Control after $attempt attempts.", allowAutoReconnect = false)
+            return
+        }
+        reconnectAttempts = attempt + 1
+        val backoffMs = RECONNECT_BACKOFF_MS.getOrElse(attempt) { RECONNECT_BACKOFF_MS.last() }
+        val resumeHandle = latestResumptionHandle
+        Log.i(TAG, "Auto-reconnecting Voice Control in ${backoffMs}ms (attempt=${attempt + 1}, hasHandle=${!resumeHandle.isNullOrBlank()}, reason=$reason)")
+        _uiState.update {
+            it.copy(
+                isReconnecting = true,
+                status = LiveSessionStatus.CONNECTING,
+                errorMessage = null
+            )
+        }
+        reconnectJob = scope.launch {
+            delay(backoffMs)
+            if (userInitiatedStop.get()) return@launch
+            openSessionInternal(
+                voiceEnabled = !_uiState.value.micMuted,
+                preserveMuteAndPause = true,
+                resumptionHandle = resumeHandle,
+                isAutoResume = true
+            )
+        }
+    }
+
+    private fun handleConnectionError(
+        myGen: Long,
+        message: String,
+        allowAutoReconnect: Boolean = false
+    ) {
         scope.launch {
             if (sessionGeneration.get() != myGen) return@launch
-            teardownSessionInternal(emitIdle = false)
+            if (allowAutoReconnect && !userInitiatedStop.get() && reconnectAttempts < MAX_AUTO_RECONNECT_ATTEMPTS) {
+                scheduleTransparentReconnect(myGen, reason = message)
+                return@launch
+            }
+            teardownSessionInternal(emitIdle = false, clearResumptionHandle = true)
             _uiState.update {
                 it.copy(
                     status = LiveSessionStatus.ERROR,
                     isConnected = false,
+                    isReconnecting = false,
                     errorMessage = message,
                     activeToolName = null
                 )
@@ -748,18 +1230,29 @@ class GeminiLiveSessionController @Inject constructor(
         }
     }
 
-    private fun teardownSessionInternal(emitIdle: Boolean) {
+    private fun teardownSessionInternal(
+        emitIdle: Boolean,
+        clearResumptionHandle: Boolean = true
+    ) {
         sessionGeneration.incrementAndGet()
         setupAcknowledged.set(false)
         speakingDecayJob?.cancel()
         speakingDecayJob = null
+        liveWatchJob?.cancel()
+        liveWatchJob = null
+        releasePocketWakeLock()
+
+        if (clearResumptionHandle) {
+            latestResumptionHandle = null
+            sessionResumable = false
+        }
 
         inFlightToolJobs.values.forEach { it.cancel() }
         inFlightToolJobs.clear()
 
         val ws = activeWebSocket
         activeWebSocket = null
-        runCatching { ws?.close(1000, "User ended Voice Control session") }
+        runCatching { ws?.close(1000, "Voice Control session ended") }
 
         audioEngine.stopAll(
             onInputLevel = { lvl -> _uiState.update { it.copy(inputAudioLevel = lvl) } },
@@ -772,7 +1265,10 @@ class GeminiLiveSessionController @Inject constructor(
                 it.copy(
                     status = LiveSessionStatus.IDLE,
                     isConnected = false,
+                    isReconnecting = false,
                     isPaused = false,
+                    liveWatchEnabled = false,
+                    isPttHolding = false,
                     voiceChangedPendingReconnect = false,
                     activeToolName = null,
                     inputAudioLevel = 0f,
@@ -780,6 +1276,7 @@ class GeminiLiveSessionController @Inject constructor(
                     sessionStartedAtMs = 0L
                 )
             }
+            VoiceControlTileService.requestTileSync(context)
         }
     }
 
@@ -883,5 +1380,28 @@ class GeminiLiveSessionController @Inject constructor(
         private const val MAX_TRANSCRIPT_ITEMS = 80
         private const val MAX_VISION_DIMENSION_PX = 1024
         private const val VISION_JPEG_QUALITY = 80
+        private const val LIVE_WATCH_MAX_DIM_PX = 768
+        private const val LIVE_WATCH_JPEG_QUALITY = 65
+        private const val LIVE_WATCH_INTERVAL_MS = 2_000L
+        private const val MAX_AUTO_RECONNECT_ATTEMPTS = 5
+        private val RECONNECT_BACKOFF_MS = longArrayOf(400L, 1_200L, 2_500L, 4_000L, 5_000L)
+
+        fun formatFriendlyToolAction(toolName: String, args: kotlinx.serialization.json.JsonObject): String {
+            val target = (args["text"] ?: args["query"] ?: args["app_name"] ?: args["package_name"])
+                ?.let { runCatching { (it as? JsonPrimitive)?.content }.getOrNull() }
+                ?.take(28)
+            return when (toolName) {
+                "click_node" -> if (target != null) "Clicking \"$target\"…" else "Clicking element…"
+                "input_text", "clear_and_type" -> "Typing text…"
+                "launch_app" -> if (target != null) "Opening $target…" else "Launching app…"
+                "take_screenshot" -> "Looking at screen…"
+                "scroll_to" -> if (target != null) "Scrolling to \"$target\"…" else "Scrolling…"
+                "read_notifications" -> "Checking notifications…"
+                "reply_to_notification" -> "Sending reply…"
+                "wait_for_ui", "wait_for_element" -> "Waiting for screen…"
+                "run_steps", "batch_actions" -> "Running sequence…"
+                else -> "Running ${toolName.replace('_', ' ')}…"
+            }
+        }
     }
 }

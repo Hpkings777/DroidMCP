@@ -28,7 +28,9 @@ import android.util.DisplayMetrics
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import com.droidmcp.agent.data.config.SecureConfigStore
 import com.droidmcp.agent.security.AgentActivityBus
+import com.droidmcp.agent.security.SensitiveDataRedactor
 import com.droidmcp.agent.service.GeminiLiveFloatingDockController
 import com.droidmcp.agent.service.McpNotificationListenerService
 import com.droidmcp.agent.ui.fx.FxRect
@@ -81,6 +83,9 @@ class DeviceAutomationBridge @Inject constructor(
     @ApplicationContext private val context: Context,
     private val treeSerializer: AccessibilityTreeSerializer,
     private val systemDeviceTools: SystemDeviceTools,
+    private val scopedStorageBridge: ScopedStorageBridge,
+    private val macroRepository: com.droidmcp.agent.data.db.MacroRepository,
+    private val configStore: SecureConfigStore,
     private val actionFxBus: ToolActionFxBus,
     private val activityBus: AgentActivityBus,
     private val floatingDockController: Lazy<GeminiLiveFloatingDockController>
@@ -107,6 +112,7 @@ class DeviceAutomationBridge @Inject constructor(
             "find_nodes" -> findNodes(args)
             "wait_for_element" -> waitForElement(args)
             "wait_for_idle" -> waitForIdle(args)
+            "wait_for_ui" -> waitForUi(args)
             "take_screenshot" -> takeScreenshot(args)
             "click_node" -> performClickNode(args)
             "clear_and_type" -> performClearAndType(args)
@@ -119,6 +125,9 @@ class DeviceAutomationBridge @Inject constructor(
             "press_key" -> performPressKey(args)
             "launch_app" -> launchApp(args)
             "open_url" -> openUrl(args)
+            "open_uri" -> systemDeviceTools.openUri(args).also {
+                if (!it.isError) invalidateUiTreeState()
+            }
             "open_system_settings" -> systemDeviceTools.openSystemSettings(args).also {
                 if (!it.isError) invalidateUiTreeState()
             }
@@ -159,7 +168,7 @@ class DeviceAutomationBridge @Inject constructor(
             "get_device_state" -> getDeviceState()
             "read_notifications" -> readNotifications(args)
             "dismiss_notification" -> systemDeviceTools.dismissNotification(args)
-            "reply_notification" -> systemDeviceTools.replyNotification(args).also {
+            "reply_notification", "reply_to_notification" -> systemDeviceTools.replyNotification(args).also {
                 if (!it.isError) actionFxBus.emitSystemPulse(SystemPulseKind.NOTIFICATION_REPLY)
             }
             "set_alarm_or_timer" -> systemDeviceTools.setAlarmOrTimer(args)
@@ -168,6 +177,9 @@ class DeviceAutomationBridge @Inject constructor(
             "show_toast" -> systemDeviceTools.showToast(args)
             "clipboard_io" -> clipboardIo(args)
             "list_installed_apps" -> listInstalledApps(args)
+            "list_macros" -> listMacros()
+            "get_latest_media_info" -> scopedStorageBridge.getLatestMediaInfo(args)
+            "save_file_to_downloads" -> scopedStorageBridge.saveFileToDownloads(args)
             else -> errorResult("Unknown MCP tool: $toolName")
         }
     }
@@ -193,6 +205,7 @@ class DeviceAutomationBridge @Inject constructor(
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
 
+        val playbookHint = com.droidmcp.agent.mcp.AppPlaybookCatalog.formatCompactHint(fgPkg)
         val payload = buildJsonObject {
             put("foreground_package", fgPkg)
             put("window_title", windowTitle)
@@ -200,11 +213,113 @@ class DeviceAutomationBridge @Inject constructor(
             put("window_count", windows.size)
             put("screen_interactive", pm?.isInteractive ?: true)
             put("device_locked", km?.isKeyguardLocked ?: false)
+            if (playbookHint != null) {
+                put("app_playbook", playbookHint)
+            }
         }
         return textResult(
             text = payload.toString(),
             summary = "$fgPkg${if (windowTitle.isNotBlank()) " ($windowTitle)" else ""}"
         )
+    }
+
+    private suspend fun capturePostActionDelta(
+        beforeVersion: Long,
+        beforePackage: String?
+    ): Pair<Boolean, String> {
+        delay(95L)
+        val afterVersion = McpAccessibilityService.currentUiEventVersion()
+        val afterPackage = getForegroundPackage() ?: "unknown"
+        val changed = afterVersion != beforeVersion || afterPackage != (beforePackage ?: "unknown")
+        return changed to afterPackage
+    }
+
+    private suspend fun waitForUi(args: JsonObject): ToolExecutionResult {
+        val svc = requireAccessibilityService()
+            ?: return errorResult("ERR_ACCESSIBILITY_DISABLED: Enable DroidMCP Accessibility Service.")
+        val waitText = args.stringArg("wait_for_text")?.trim()?.takeIf { it.isNotBlank() }
+        val waitPkg = args.stringArg("wait_for_package")?.trim()?.takeIf { it.isNotBlank() }
+        val waitIdle = args.boolArg("wait_until_idle", waitText == null && waitPkg == null)
+        val stableMs = args.longArg("stable_ms", 450L).coerceIn(100L, 3_000L)
+        val timeoutMs = args.longArg("timeout_ms", 5_000L).coerceIn(500L, 15_000L)
+
+        val startedMs = System.currentTimeMillis()
+        val deadlineMs = startedMs + timeoutMs
+        var lastVersion = McpAccessibilityService.currentUiEventVersion()
+        var stableSinceMs = startedMs
+
+        while (System.currentTimeMillis() <= deadlineMs) {
+            val activePkg = getForegroundPackage() ?: "unknown"
+            val pkgOk = waitPkg == null || activePkg.equals(waitPkg, ignoreCase = true)
+            var textOk = waitText == null
+            if (pkgOk && waitText != null) {
+                val matched = withContext(Dispatchers.Default) {
+                    val raw = treeSerializer.fromAccessibilityNodes(svc.getAllWindowRoots(), 22)
+                    val tree = treeSerializer.serialize(raw, activePkg, interactiveOnly = false, maxDepth = 22)
+                    treeSerializer.findMatchingNodes(tree, waitText, "any").isNotEmpty()
+                }
+                textOk = matched
+            }
+
+            val currentVersion = McpAccessibilityService.currentUiEventVersion()
+            if (currentVersion != lastVersion) {
+                lastVersion = currentVersion
+                stableSinceMs = System.currentTimeMillis()
+            }
+            val idleOk = !waitIdle || (System.currentTimeMillis() - stableSinceMs) >= stableMs
+
+            if (pkgOk && textOk && idleOk) {
+                val elapsed = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
+                val payload = buildJsonObject {
+                    put("matched", true)
+                    put("elapsed_ms", elapsed)
+                    put("active_package", activePkg)
+                    if (waitText != null) put("wait_for_text", waitText)
+                    if (waitPkg != null) put("wait_for_package", waitPkg)
+                    if (waitIdle) put("idle_settled", true)
+                }
+                return textResult(payload.toString(), "UI condition met in ${elapsed}ms ($activePkg)")
+            }
+            delay(160L)
+        }
+
+        val activePkg = getForegroundPackage() ?: "unknown"
+        val elapsed = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
+        val timeoutPayload = buildJsonObject {
+            put("matched", false)
+            put("timed_out", true)
+            put("elapsed_ms", elapsed)
+            put("active_package", activePkg)
+            if (waitText != null) put("wait_for_text", waitText)
+            if (waitPkg != null) put("wait_for_package", waitPkg)
+        }
+        return ToolExecutionResult(
+            isError = true,
+            content = listOf(McpContentItem(type = "text", text = timeoutPayload.toString())),
+            summary = "Timed out after ${elapsed}ms waiting for UI ($activePkg)"
+        )
+    }
+
+    private suspend fun listMacros(): ToolExecutionResult {
+        val macros = macroRepository.getAll()
+        val payload = buildJsonObject {
+            put("count", macros.size)
+            put("macros", buildJsonArray {
+                macros.forEach { m ->
+                    val steps = com.droidmcp.agent.mcp.MacroRecorder.decodeSteps(m.stepsJson)
+                    add(
+                        buildJsonObject {
+                            put("id", m.id)
+                            put("name", m.name)
+                            put("description", m.description)
+                            put("step_count", steps.size)
+                            put("steps_preview", steps.joinToString(" -> ") { it.label })
+                        }
+                    )
+                }
+            })
+        }
+        return textResult(payload.toString(), "Found ${macros.size} recorded macros")
     }
 
     private suspend fun extractScreenText(args: JsonObject): ToolExecutionResult {
@@ -213,6 +328,7 @@ class DeviceAutomationBridge @Inject constructor(
         val maxLines = args.intArg("max_lines", 120).coerceIn(1, 300)
         val forceRefresh = args.boolArg("force_refresh", false)
 
+        val autoMask = configStore.config.value.autoMaskSensitiveData
         val (lines, fgPkg, cacheHit) = withContext(Dispatchers.Default) {
             val (rawNodes, hit) = treeSerializer.getOrCaptureRawRoots(
                 maxDepth = 24,
@@ -221,9 +337,10 @@ class DeviceAutomationBridge @Inject constructor(
             ) {
                 treeSerializer.fromAccessibilityNodes(svc.getAllWindowRoots(), 24)
             }
+            val safeNodes = if (autoMask) SensitiveDataRedactor.redactRawNodes(rawNodes) else rawNodes
             val fg = getForegroundPackage()
             val tree = treeSerializer.serialize(
-                rawRoots = rawNodes,
+                rawRoots = safeNodes,
                 foregroundPackage = fg,
                 interactiveOnly = false,
                 maxDepth = 24
@@ -251,6 +368,7 @@ class DeviceAutomationBridge @Inject constructor(
         val maxDepth = args.intArg("max_depth", 20).coerceIn(1, 50)
         val forceRefresh = args.boolArg("force_refresh", false)
 
+        val autoMask = configStore.config.value.autoMaskSensitiveData
         val (payload, cacheHit) = withContext(Dispatchers.Default) {
             val (rawNodes, hit) = treeSerializer.getOrCaptureRawRoots(
                 maxDepth = maxDepth,
@@ -259,8 +377,9 @@ class DeviceAutomationBridge @Inject constructor(
             ) {
                 treeSerializer.fromAccessibilityNodes(svc.getAllWindowRoots(), maxDepth)
             }
+            val safeNodes = if (autoMask) SensitiveDataRedactor.redactRawNodes(rawNodes) else rawNodes
             val serialized = treeSerializer.serialize(
-                rawRoots = rawNodes,
+                rawRoots = safeNodes,
                 foregroundPackage = getForegroundPackage(),
                 interactiveOnly = interactiveOnly,
                 maxDepth = maxDepth
@@ -282,6 +401,7 @@ class DeviceAutomationBridge @Inject constructor(
         if (query.isBlank()) return errorResult("Missing required argument: 'query'.")
         val matchBy = args.stringArg("match_by") ?: "any"
         val forceRefresh = args.boolArg("force_refresh", false)
+        val autoMask = configStore.config.value.autoMaskSensitiveData
 
         val (tree, matches) = withContext(Dispatchers.Default) {
             val (rawNodes, _) = treeSerializer.getOrCaptureRawRoots(
@@ -291,8 +411,9 @@ class DeviceAutomationBridge @Inject constructor(
             ) {
                 treeSerializer.fromAccessibilityNodes(svc.getAllWindowRoots(), 25)
             }
+            val safeNodes = if (autoMask) SensitiveDataRedactor.redactRawNodes(rawNodes) else rawNodes
             val serialized = treeSerializer.serialize(
-                rawRoots = rawNodes,
+                rawRoots = safeNodes,
                 foregroundPackage = getForegroundPackage(),
                 interactiveOnly = false,
                 maxDepth = 25
@@ -458,10 +579,32 @@ class DeviceAutomationBridge @Inject constructor(
         )
 
         val statusBarHeightPx = if (redactStatusBar) getStatusBarHeightPx() else 0
+        val autoMask = configStore.config.value.autoMaskSensitiveData
+        val passwordRects = if (autoMask) {
+            withContext(Dispatchers.Default) {
+                val rawNodes = treeSerializer.fromAccessibilityNodes(svc.getAllWindowRoots(), 24)
+                SensitiveDataRedactor.collectPasswordRects(rawNodes)
+            }
+        } else {
+            emptyList()
+        }
 
         return withContext(Dispatchers.Default) {
+            val dm = context.resources.displayMetrics
+            val maskedBitmap = if (passwordRects.isNotEmpty()) {
+                val masked = SensitiveDataRedactor.maskRectsOnBitmap(
+                    source = rawBitmap,
+                    rects = passwordRects,
+                    screenWidthPx = dm.widthPixels,
+                    screenHeightPx = dm.heightPixels
+                )
+                if (masked !== rawBitmap) rawBitmap.recycle()
+                masked
+            } else {
+                rawBitmap
+            }
             encodeScreenshotBitmap(
-                rawBitmap = rawBitmap,
+                rawBitmap = maskedBitmap,
                 scale = scale,
                 quality = quality,
                 format = format,
@@ -470,6 +613,57 @@ class DeviceAutomationBridge @Inject constructor(
                 crop = crop,
                 maxDimension = maxDimension
             )
+        }
+    }
+
+    /**
+     * Captures a compact JPEG frame for the opt-in token-protected Live Browser Mirror.
+     * Always applies password-field masking when [AgentConfig.autoMaskSensitiveData] is enabled.
+     */
+    suspend fun captureMirrorJpegBytes(): ByteArray? {
+        val svc = McpAccessibilityService.instance ?: return null
+        val windowCapture = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            svc.findActiveAppWindowId()?.let { svc.captureWindowScreenshotBitmap(it) }
+        } else {
+            null
+        }
+        val rawBitmap = (if (windowCapture != null && windowCapture.isSuccess) windowCapture else svc.captureScreenshotBitmap())
+            .getOrNull() ?: return null
+
+        val autoMask = configStore.config.value.autoMaskSensitiveData
+        val passwordRects = if (autoMask) {
+            withContext(Dispatchers.Default) {
+                val rawNodes = treeSerializer.fromAccessibilityNodes(svc.getAllWindowRoots(), 20)
+                SensitiveDataRedactor.collectPasswordRects(rawNodes)
+            }
+        } else {
+            emptyList()
+        }
+
+        return withContext(Dispatchers.Default) {
+            val dm = context.resources.displayMetrics
+            val masked = if (passwordRects.isNotEmpty()) {
+                val m = SensitiveDataRedactor.maskRectsOnBitmap(rawBitmap, passwordRects, dm.widthPixels, dm.heightPixels)
+                if (m !== rawBitmap) rawBitmap.recycle()
+                m
+            } else {
+                rawBitmap
+            }
+            try {
+                val targetW = (masked.width * 0.45f).roundToInt().coerceIn(240, 720)
+                val targetH = ((masked.height.toFloat() / masked.width.coerceAtLeast(1)) * targetW)
+                    .roundToInt().coerceIn(240, 1280)
+                val scaled = Bitmap.createScaledBitmap(masked, targetW, targetH, true)
+                try {
+                    val out = ByteArrayOutputStream()
+                    scaled.compress(Bitmap.CompressFormat.JPEG, 70, out)
+                    out.toByteArray()
+                } finally {
+                    if (scaled !== masked) scaled.recycle()
+                }
+            } finally {
+                if (!masked.isRecycled) masked.recycle()
+            }
         }
     }
 
@@ -488,16 +682,21 @@ class DeviceAutomationBridge @Inject constructor(
             if (bounds != null && bounds.width > 0 && bounds.height > 0) {
                 val x = bounds.centerX.toFloat()
                 val y = bounds.centerY.toFloat()
+                val beforeVer = McpAccessibilityService.currentUiEventVersion()
+                val beforePkg = getForegroundPackage()
                 actionFxBus.emitTap(x, y)
                 val ok = dispatchSimpleTap(svc, x, y)
                 if (ok) invalidateUiTreeState()
                 return if (ok) {
+                    val (screenChanged, activePkg) = capturePostActionDelta(beforeVer, beforePkg)
                     textResult(
                         buildJsonObject {
                             put("success", true)
                             put("node_id", explicitNodeId)
                             put("x", bounds.centerX)
                             put("y", bounds.centerY)
+                            put("screen_changed", screenChanged)
+                            put("active_package", activePkg)
                         }.toString(),
                         "Clicked node $explicitNodeId"
                     )
@@ -552,6 +751,8 @@ class DeviceAutomationBridge @Inject constructor(
         val y = tapNode.bounds.centerY.toFloat()
         actionFxBus.emitTap(x, y)
 
+        val beforeVer = McpAccessibilityService.currentUiEventVersion()
+        val beforePkg = getForegroundPackage()
         // Try native ACTION_CLICK on live node first, then gesture tap fallback for universal OEM support
         val liveNode = findLiveNodeMatchingBounds(svc.getAllWindowRoots(), tapNode.bounds)
         val clickedViaAction = liveNode?.isClickable == true && liveNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
@@ -559,6 +760,7 @@ class DeviceAutomationBridge @Inject constructor(
         if (ok) invalidateUiTreeState()
 
         return if (ok) {
+            val (screenChanged, activePkg) = capturePostActionDelta(beforeVer, beforePkg)
             val payload = buildJsonObject {
                 put("success", true)
                 put("matched_node_id", matchedNode.node_id)
@@ -567,6 +769,8 @@ class DeviceAutomationBridge @Inject constructor(
                 put("method", if (clickedViaAction) "ACTION_CLICK" else "GESTURE_TAP")
                 put("x", tapNode.bounds.centerX)
                 put("y", tapNode.bounds.centerY)
+                put("screen_changed", screenChanged)
+                put("active_package", activePkg)
             }
             textResult(payload.toString(), "Clicked '$query' (${tapNode.node_id})")
         } else {
@@ -679,16 +883,21 @@ class DeviceAutomationBridge @Inject constructor(
         val (x, y) = resolveTargetPoint(args)
             ?: return errorResult("Provide either a valid cached 'node_id' or numeric ('x', 'y') coordinates.")
 
+        val beforeVer = McpAccessibilityService.currentUiEventVersion()
+        val beforePkg = getForegroundPackage()
         actionFxBus.emitTap(x, y)
         val ok = dispatchSimpleTap(svc, x, y)
         if (ok) invalidateUiTreeState()
-        val res = buildJsonObject {
-            put("success", ok)
-            put("x", x.roundToInt())
-            put("y", y.roundToInt())
-            args.stringArg("node_id")?.let { put("node_id", it) }
-        }
         return if (ok) {
+            val (screenChanged, activePkg) = capturePostActionDelta(beforeVer, beforePkg)
+            val res = buildJsonObject {
+                put("success", true)
+                put("x", x.roundToInt())
+                put("y", y.roundToInt())
+                args.stringArg("node_id")?.let { put("node_id", it) }
+                put("screen_changed", screenChanged)
+                put("active_package", activePkg)
+            }
             textResult(res.toString(), "Tapped (${x.roundToInt()}, ${y.roundToInt()})")
         } else {
             errorResult("Gesture cancelled at (${x.roundToInt()}, ${y.roundToInt()})")
@@ -992,13 +1201,18 @@ class DeviceAutomationBridge @Inject constructor(
             methodUsed = "CLIPBOARD_PASTE_FALLBACK"
         }
 
+        val beforeVer = McpAccessibilityService.currentUiEventVersion()
+        val beforePkg = getForegroundPackage()
         if (succeeded) invalidateUiTreeState()
         return if (succeeded) {
+            val (screenChanged, activePkg) = capturePostActionDelta(beforeVer, beforePkg)
             textResult(
                 buildJsonObject {
                     put("success", true)
                     put("method", methodUsed)
                     put("length", text.length)
+                    put("screen_changed", screenChanged)
+                    put("active_package", activePkg)
                 }.toString(),
                 "Entered ${text.length} chars via $methodUsed"
             )
@@ -1166,11 +1380,13 @@ class DeviceAutomationBridge @Inject constructor(
             ?: return errorResult("ERR_NOTIFICATION_LISTENER_DISABLED: Enable DroidMCP Notification Bridge in Android Notification Access settings.")
         val limit = args.intArg("limit", 25).coerceIn(1, 100)
         val items = listener.snapshotActiveNotifications(limit)
+        val unreadSummary = com.droidmcp.agent.service.NotificationSmartRules.summarizeUnreadNotifications(items)
         val payload = buildJsonObject {
             put("count", items.size)
+            put("unread_summary", unreadSummary)
             put("notifications", json.parseToJsonElement(json.encodeToString(items)))
         }
-        return textResult(payload.toString(), "Read ${items.size} active notifications")
+        return textResult(payload.toString(), unreadSummary)
     }
 
     private suspend fun clipboardIo(args: JsonObject): ToolExecutionResult {

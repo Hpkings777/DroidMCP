@@ -26,7 +26,9 @@ data class McpTrafficEvent(
     val summary: String,
     val status: TrafficStatus,
     val startedAtMs: Long,
-    val durationMs: Long = 0L
+    val durationMs: Long = 0L,
+    val tapX: Int? = null,
+    val tapY: Int? = null
 )
 
 /**
@@ -45,7 +47,9 @@ class McpTrafficBus @Inject constructor() {
         clientIp: String,
         sanitizedArgs: String,
         summary: String,
-        startedAtMs: Long = System.currentTimeMillis()
+        startedAtMs: Long = System.currentTimeMillis(),
+        tapX: Int? = null,
+        tapY: Int? = null
     ): String {
         val id = UUID.randomUUID().toString()
         val entry = McpTrafficEvent(
@@ -57,7 +61,9 @@ class McpTrafficBus @Inject constructor() {
             summary = summary,
             status = TrafficStatus.IN_FLIGHT,
             startedAtMs = startedAtMs,
-            durationMs = 0L
+            durationMs = 0L,
+            tapX = tapX,
+            tapY = tapY
         )
         _events.update { current ->
             (listOf(entry) + current).take(MAX_EVENTS)
@@ -69,16 +75,21 @@ class McpTrafficBus @Inject constructor() {
         eventId: String,
         status: TrafficStatus,
         summary: String,
-        durationMs: Long
+        durationMs: Long,
+        tapX: Int? = null,
+        tapY: Int? = null
     ) {
         _events.update { current ->
             val idx = current.indexOfFirst { it.id == eventId }
             if (idx < 0) return@update current
             val mutable = current.toMutableList()
-            mutable[idx] = mutable[idx].copy(
+            val prev = mutable[idx]
+            mutable[idx] = prev.copy(
                 status = status,
                 summary = summary.take(500),
-                durationMs = durationMs.coerceAtLeast(0L)
+                durationMs = durationMs.coerceAtLeast(0L),
+                tapX = tapX ?: prev.tapX,
+                tapY = tapY ?: prev.tapY
             )
             mutable
         }

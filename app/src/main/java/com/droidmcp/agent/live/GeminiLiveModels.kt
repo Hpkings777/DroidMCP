@@ -110,8 +110,15 @@ data class GeminiToolResponseItem(
     val response: JsonObject
 )
 
+enum class AudioOutputRoute(val label: String) {
+    AUTO("Auto"),
+    SPEAKER("Speaker"),
+    BLUETOOTH("Bluetooth")
+}
+
 sealed interface GeminiLiveServerEvent {
     data object SetupComplete : GeminiLiveServerEvent
+    data class SessionResumptionUpdate(val newHandle: String?, val resumable: Boolean) : GeminiLiveServerEvent
     data class AudioChunk(val pcm24kBytes: ByteArray) : GeminiLiveServerEvent
     data class InputTranscript(val text: String) : GeminiLiveServerEvent
     data class OutputTranscript(val text: String) : GeminiLiveServerEvent
@@ -125,9 +132,32 @@ sealed interface GeminiLiveServerEvent {
     data object Ignored : GeminiLiveServerEvent
 }
 
+enum class InstantScreenAction(
+    val label: String,
+    val prompt: String
+) {
+    SUMMARIZE(
+        label = "Summarize",
+        prompt = "Look at the screen image I just shared and summarize the key points briefly in 2-3 spoken sentences."
+    ),
+    TRANSLATE(
+        label = "Translate",
+        prompt = "Translate the visible text on the screen image I just shared into clear, natural English."
+    ),
+    DRAFT_REPLY(
+        label = "Draft Reply",
+        prompt = "Look at the conversation or message on the screen image I just shared and suggest a concise, natural reply I can send."
+    ),
+    EXTRACT_DETAILS(
+        label = "Extract Details",
+        prompt = "Extract key structured details (dates, times, amounts, addresses, phone numbers, or codes) from the screen image I just shared."
+    )
+}
+
 data class GeminiLiveUiState(
     val status: LiveSessionStatus = LiveSessionStatus.IDLE,
     val isConnected: Boolean = false,
+    val isReconnecting: Boolean = false,
     val micMuted: Boolean = false,
     val speakerMuted: Boolean = false,
     val isPaused: Boolean = false,
@@ -135,6 +165,13 @@ data class GeminiLiveUiState(
     val inputAudioLevel: Float = 0f,
     val outputAudioLevel: Float = 0f,
     val activeToolName: String? = null,
+    val liveWatchEnabled: Boolean = false,
+    val pushToTalkEnabled: Boolean = false,
+    val isPttHolding: Boolean = false,
+    val pocketModeEnabled: Boolean = false,
+    val lastCaptionLine: String = "",
+    val lastCaptionUpdatedMs: Long = 0L,
+    val visionFrameCount: Int = 0,
     val transcript: List<LiveTranscriptItem> = emptyList(),
     val availableModels: List<GeminiLiveModelInfo> = emptyList(),
     val fetchingModels: Boolean = false,
@@ -142,6 +179,8 @@ data class GeminiLiveUiState(
     val selectedModelId: String = "",
     val selectedVoiceName: String = GeminiLiveProtocol.DEFAULT_VOICE_NAME,
     val voiceChangedPendingReconnect: Boolean = false,
+    val audioRoute: AudioOutputRoute = AudioOutputRoute.AUTO,
+    val bluetoothAvailable: Boolean = false,
     val errorMessage: String? = null,
     val sessionStartedAtMs: Long = 0L,
     val enabledToolsCount: Int = 0

@@ -96,8 +96,9 @@ class SystemDeviceTools internal constructor(
 
         val levelPercent = args.intArgOrNull("level_percent")
         val mute = args.boolArgOrNull("mute")
-        if (levelPercent == null && mute == null) {
-            return errorResult("Provide 'level_percent' (0-100) and/or 'mute' (true/false).")
+        val direction = args.stringArg("direction")?.trim()?.lowercase()
+        if (levelPercent == null && mute == null && direction.isNullOrBlank()) {
+            return errorResult("Provide 'level_percent' (0-100), 'direction' ('up'/'down'), and/or 'mute' (true/false).")
         }
 
         val maxVol = am.getStreamMaxVolume(streamType).coerceAtLeast(1)
@@ -119,6 +120,15 @@ class SystemDeviceTools internal constructor(
                 val clampedPct = levelPercent.coerceIn(0, 100)
                 val targetIndex = (minVol + ((maxVol - minVol) * (clampedPct / 100f))).roundToInt()
                     .coerceIn(minVol, maxVol)
+                am.setStreamVolume(streamType, targetIndex, 0)
+            } else if (!direction.isNullOrBlank()) {
+                val current = am.getStreamVolume(streamType)
+                val step = ((maxVol - minVol) * 0.15f).roundToInt().coerceAtLeast(1)
+                val targetIndex = when (direction) {
+                    "up", "raise", "increase" -> (current + step).coerceIn(minVol, maxVol)
+                    "down", "lower", "decrease" -> (current - step).coerceIn(minVol, maxVol)
+                    else -> return errorResult("Unsupported direction '$direction'. Use 'up' or 'down'.")
+                }
                 am.setStreamVolume(streamType, targetIndex, 0)
             }
             val currentVol = am.getStreamVolume(streamType)
@@ -482,6 +492,42 @@ class SystemDeviceTools internal constructor(
         )
     }
 
+    fun openUri(args: JsonObject): ToolExecutionResult {
+        val uriRaw = args.stringArg("uri")?.trim().orEmpty()
+        val actionRaw = args.stringArg("action")?.trim().orEmpty()
+        val targetPackage = args.stringArg("package_name")?.trim().orEmpty()
+
+        val validation = validateSafeUriAndAction(uriRaw, actionRaw)
+        if (validation.isFailure) {
+            return errorResult(validation.exceptionOrNull()?.message ?: "Unsafe URI or intent action blocked.")
+        }
+        val (resolvedAction, validatedUri) = validation.getOrThrow()
+
+        return runCatching {
+            val intent = Intent(resolvedAction).apply {
+                if (validatedUri != null) {
+                    data = Uri.parse(validatedUri)
+                }
+                if (targetPackage.isNotBlank()) {
+                    setPackage(targetPackage)
+                }
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            textResult(
+                buildJsonObject {
+                    put("opened", true)
+                    put("action", resolvedAction)
+                    if (validatedUri != null) put("uri", validatedUri)
+                    if (targetPackage.isNotBlank()) put("package_name", targetPackage)
+                }.toString(),
+                "Opened ${validatedUri ?: resolvedAction}"
+            )
+        }.getOrElse { err ->
+            errorResult("Failed to open URI/intent: ${err.message}")
+        }
+    }
+
     private fun resolveSettingsIntent(panel: String, packageName: String?): Intent? {
         return when (panel) {
             "main", "settings" -> Intent(Settings.ACTION_SETTINGS)
@@ -529,4 +575,74 @@ class SystemDeviceTools internal constructor(
 
     private fun JsonObject.intArgOrNull(key: String): Int? =
         this[key]?.jsonPrimitive?.intOrNull
+
+    companion object {
+        val ALLOWED_URI_SCHEMES: Set<String> = setOf(
+            "https", "http", "mailto", "tel", "geo", "sms", "smsto", "market", "android-app"
+        )
+
+        val ALLOWED_INTENT_ACTIONS: Map<String, String> = mapOf(
+            "ACTION_VIEW" to Intent.ACTION_VIEW,
+            "ACTION_DIAL" to Intent.ACTION_DIAL,
+            "ACTION_SENDTO" to Intent.ACTION_SENDTO,
+            "ACTION_SETTINGS" to Settings.ACTION_SETTINGS,
+            "ACTION_WIFI_SETTINGS" to Settings.ACTION_WIFI_SETTINGS,
+            "ACTION_BLUETOOTH_SETTINGS" to Settings.ACTION_BLUETOOTH_SETTINGS
+        )
+
+        private val SETTINGS_ONLY_ACTIONS = setOf(
+            Settings.ACTION_SETTINGS,
+            Settings.ACTION_WIFI_SETTINGS,
+            Settings.ACTION_BLUETOOTH_SETTINGS
+        )
+
+        /**
+         * Validates that a requested URI scheme and Android Intent action strictly belong to the
+         * safe allowlist (blocking file://, content://, javascript:, intent:, and arbitrary actions).
+         */
+        fun validateSafeUriAndAction(
+            uriRaw: String,
+            actionRaw: String = ""
+        ): Result<Pair<String, String?>> {
+            val cleanActionKey = actionRaw.trim().uppercase()
+            val resolvedAction = if (cleanActionKey.isEmpty()) {
+                Intent.ACTION_VIEW
+            } else {
+                ALLOWED_INTENT_ACTIONS[cleanActionKey]
+                    ?: return Result.failure(
+                        IllegalArgumentException(
+                            "Intent action '$actionRaw' is not allowlisted. Allowed: ${ALLOWED_INTENT_ACTIONS.keys.joinToString(", ")}"
+                        )
+                    )
+            }
+
+            val cleanUri = uriRaw.trim()
+            if (cleanUri.isEmpty()) {
+                return if (resolvedAction in SETTINGS_ONLY_ACTIONS) {
+                    Result.success(resolvedAction to null)
+                } else {
+                    Result.failure(
+                        IllegalArgumentException("Missing 'uri' parameter for action $resolvedAction.")
+                    )
+                }
+            }
+
+            val colonIdx = cleanUri.indexOf(':')
+            if (colonIdx <= 0) {
+                return Result.failure(
+                    IllegalArgumentException("URI '$cleanUri' must include an explicit scheme (e.g. https:, geo:, tel:).")
+                )
+            }
+            val scheme = cleanUri.substring(0, colonIdx).lowercase()
+            if (scheme !in ALLOWED_URI_SCHEMES) {
+                return Result.failure(
+                    IllegalArgumentException(
+                        "URI scheme '$scheme:' is blocked for security. Allowed schemes: ${ALLOWED_URI_SCHEMES.joinToString(", ")}"
+                    )
+                )
+            }
+
+            return Result.success(resolvedAction to cleanUri)
+        }
+    }
 }

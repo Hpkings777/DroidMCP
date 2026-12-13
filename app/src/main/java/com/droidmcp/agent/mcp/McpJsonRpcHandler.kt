@@ -1,6 +1,7 @@
 package com.droidmcp.agent.mcp
 
 import com.droidmcp.agent.accessibility.McpContentItem
+import com.droidmcp.agent.domain.TokenScope
 import com.droidmcp.agent.security.AccessControlEngine
 import com.droidmcp.agent.security.JsonRpcErrorException
 import com.droidmcp.agent.security.PolicyProvider
@@ -29,6 +30,7 @@ class McpJsonRpcHandler(
     suspend fun handleMessage(
         rawBody: String,
         clientIp: String = "127.0.0.1",
+        tokenScope: TokenScope = TokenScope.FULL_CONTROL,
         onToolEvent: (String) -> Unit = {}
     ): JsonObject? {
         val parsed = runCatching { json.parseToJsonElement(rawBody).jsonObject }.getOrNull()
@@ -48,7 +50,7 @@ class McpJsonRpcHandler(
             "initialize" -> handleInitialize(id, params)
             "ping" -> successResponse(id, buildJsonObject {})
             "tools/list" -> handleToolsList(id)
-            "tools/call" -> handleToolsCall(id, params, clientIp, onToolEvent)
+            "tools/call" -> handleToolsCall(id, params, clientIp, tokenScope, onToolEvent)
             "resources/list" -> successResponse(id, buildJsonObject {
                 put("resources", McpPromptCatalog.listResourcesJson())
             })
@@ -131,6 +133,7 @@ class McpJsonRpcHandler(
         id: JsonElement,
         params: JsonObject,
         clientIp: String,
+        tokenScope: TokenScope,
         onToolEvent: (String) -> Unit
     ): JsonObject {
         val toolName = params["name"]?.jsonPrimitive?.content
@@ -143,7 +146,8 @@ class McpJsonRpcHandler(
             toolName = toolName,
             args = arguments,
             clientIp = clientIp,
-            method = "tools/call"
+            method = "tools/call",
+            tokenScope = tokenScope
         )
 
         return outcome.fold(

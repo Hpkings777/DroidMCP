@@ -13,12 +13,16 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
@@ -32,10 +36,15 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentPasteSearch
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Mic
@@ -43,7 +52,10 @@ import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.RemoveRedEye
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.StopCircle
+import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -61,6 +73,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -71,36 +84,47 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.droidmcp.agent.domain.AgentPillState
+import com.droidmcp.agent.domain.HitlDecision
 import com.droidmcp.agent.live.GeminiLiveUiState
+import com.droidmcp.agent.live.InstantScreenAction
 import com.droidmcp.agent.live.LiveSessionStatus
 import com.droidmcp.agent.ui.theme.tactilePressScale
 import com.example.ui.theme.JetBrainsMonoFamily
 import kotlinx.coroutines.delay
 
 /**
- * Hardware-native, draggable, collapsible Liquid Glass Floating Voice Control HUD rendered over
- * other apps during an active Voice Control session.
+ * Crisp frosted optical-glass Floating Voice Control HUD rendered over a sharp, unblurred screen.
  *
- * Crash-safety guarantees:
- * - Every `clickable` / `combinedClickable` supplies explicit `interactionSource` + `indication`.
- * - [VoiceControlVisualizer] and [liquidGlassSurface] guard against `<= 1px` frames during collapse.
+ * Features:
+ * - Subtle 1-line auto-fading Live Caption & tool status chip above the dock.
+ * - Vision (Eye) control: 1-tap "See Screen" frame stream; long-press toggles Live Watch (~0.5 FPS).
+ * - Hands-Free VAD mute toggle OR Hold-to-Talk Push-to-Talk gesture when PTT mode is enabled.
+ * - Collapsed mini-orb long-press opens a compact frosted Instant Screen Actions menu
+ *   (Summarize, Translate, Draft Reply, Extract Details).
+ * - Every clickable/combinedClickable specifies explicit `interactionSource` + `indication`.
  */
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun FloatingGeminiLiveDockContent(
     liveState: GeminiLiveUiState,
     collapsed: Boolean,
     textInputExpanded: Boolean,
-    hardwareBlurEnabled: Boolean = false,
+    pendingHitl: AgentPillState.AwaitingHitl? = null,
     onToggleCollapsed: () -> Unit,
     onSetTextInputExpanded: (Boolean) -> Unit,
     onToggleMicMute: () -> Unit,
+    onPttPressChange: (Boolean) -> Unit = {},
     onTogglePause: () -> Unit,
     onStopOrReconnect: () -> Unit,
     onToggleSpeakerMute: () -> Unit,
     onInterrupt: () -> Unit,
+    onCaptureScreen: () -> Unit = {},
+    onToggleLiveWatch: () -> Unit = {},
+    onRunInstantAction: (InstantScreenAction) -> Unit = {},
     onSendText: (String) -> Unit,
     onOpenLiveScreen: () -> Unit,
     onDragBy: (dxPx: Float, dyPx: Float) -> Unit,
@@ -111,6 +135,25 @@ fun FloatingGeminiLiveDockContent(
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusRequester = remember { FocusRequester() }
     var draftPrompt by remember { mutableStateOf("") }
+    var miniActionsMenuOpen by remember { mutableStateOf(false) }
+
+    // Auto-fading 1-line live caption state
+    var captionVisible by remember { mutableStateOf(false) }
+    LaunchedEffect(liveState.lastCaptionUpdatedMs, liveState.activeToolName) {
+        if (liveState.activeToolName != null) {
+            captionVisible = true
+        } else if (liveState.lastCaptionLine.isNotBlank() && liveState.lastCaptionUpdatedMs > 0L) {
+            captionVisible = true
+            delay(4_500L)
+            captionVisible = false
+        } else {
+            captionVisible = false
+        }
+    }
+
+    LaunchedEffect(collapsed) {
+        if (!collapsed) miniActionsMenuOpen = false
+    }
 
     LaunchedEffect(textInputExpanded) {
         if (textInputExpanded) {
@@ -122,17 +165,19 @@ fun FloatingGeminiLiveDockContent(
         }
     }
 
-    val statusAccent = when (liveState.status) {
-        LiveSessionStatus.SPEAKING -> VoiceAccentTeal
-        LiveSessionStatus.LISTENING -> VoiceAccentBlue
-        LiveSessionStatus.EXECUTING_TOOL -> VoiceAccentMint
-        LiveSessionStatus.CONNECTING -> VoiceSilverText
-        LiveSessionStatus.PAUSED -> VoiceAccentAmber
-        LiveSessionStatus.ERROR -> VoiceAccentRed
-        LiveSessionStatus.IDLE -> VoiceSilverText
+    val statusAccent = when {
+        liveState.isPttHolding -> VoiceAccentTeal
+        liveState.liveWatchEnabled -> VoiceAccentTeal
+        liveState.status == LiveSessionStatus.SPEAKING -> VoiceAccentTeal
+        liveState.status == LiveSessionStatus.LISTENING -> VoiceAccentBlue
+        liveState.status == LiveSessionStatus.EXECUTING_TOOL -> VoiceAccentMint
+        liveState.status == LiveSessionStatus.CONNECTING -> VoiceSilverText
+        liveState.status == LiveSessionStatus.PAUSED -> VoiceAccentAmber
+        liveState.status == LiveSessionStatus.ERROR -> VoiceAccentRed
+        else -> VoiceSilverText
     }
 
-    val hudTintAlpha = if (hardwareBlurEnabled) 0.54f else 0.86f
+    val hudTintAlpha = 0.88f
 
     AnimatedContent(
         targetState = collapsed,
@@ -144,54 +189,187 @@ fun FloatingGeminiLiveDockContent(
         modifier = modifier
     ) { isCollapsed ->
         if (isCollapsed) {
-            val miniInteraction = remember { MutableInteractionSource() }
-            Box(
-                modifier = Modifier
-                    .padding(4.dp)
-                    .tactilePressScale(0.92f, miniInteraction)
-                    .size(52.dp)
-                    .pointerInput(Unit) {
-                        detectDragGestures(
-                            onDragEnd = { onDragEnd() },
-                            onDragCancel = { onDragEnd() }
-                        ) { change, dragAmount ->
-                            change.consume()
-                            onDragBy(dragAmount.x, dragAmount.y)
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(4.dp)
+            ) {
+                if (pendingHitl != null) {
+                    FloatingHitlApprovalPill(hitl = pendingHitl)
+                }
+
+                // Context-Aware Mini-Orb Long-Press ("Instant Screen Actions")
+                AnimatedVisibility(
+                    visible = miniActionsMenuOpen,
+                    enter = fadeIn() + scaleIn(initialScale = 0.92f) + expandVertically(),
+                    exit = fadeOut() + scaleOut(targetScale = 0.92f) + shrinkVertically()
+                ) {
+                    LiquidGlassCard(
+                        cornerRadius = 20.dp,
+                        accentColor = VoiceAccentBlue,
+                        tintAlphaOverride = 0.92f,
+                        modifier = Modifier
+                            .widthIn(min = 216.dp, max = 264.dp)
+                            .testTag("floating_instant_actions_menu")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.widthIn(min = 196.dp)
+                            ) {
+                                Text(
+                                    text = "SCREEN ACTIONS",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = JetBrainsMonoFamily,
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 0.7.sp
+                                    ),
+                                    color = VoiceMutedText
+                                )
+                                val openFullInteraction = remember { MutableInteractionSource() }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .combinedClickable(
+                                            role = Role.Button,
+                                            interactionSource = openFullInteraction,
+                                            indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.35f)),
+                                            onClick = {
+                                                miniActionsMenuOpen = false
+                                                onOpenLiveScreen()
+                                            }
+                                        )
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        .testTag("floating_instant_open_app")
+                                ) {
+                                    Text(
+                                        text = "OPEN APP",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = JetBrainsMonoFamily,
+                                            fontSize = 8.5.sp,
+                                            fontWeight = FontWeight.Bold
+                                        ),
+                                        color = VoiceAccentBlue
+                                    )
+                                }
+                            }
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                InstantActionPill(
+                                    icon = Icons.Default.AutoAwesome,
+                                    label = InstantScreenAction.SUMMARIZE.label,
+                                    accent = VoiceAccentBlue,
+                                    testTag = "instant_action_summarize",
+                                    onClick = {
+                                        miniActionsMenuOpen = false
+                                        onRunInstantAction(InstantScreenAction.SUMMARIZE)
+                                    }
+                                )
+                                InstantActionPill(
+                                    icon = Icons.Default.Translate,
+                                    label = InstantScreenAction.TRANSLATE.label,
+                                    accent = VoiceAccentTeal,
+                                    testTag = "instant_action_translate",
+                                    onClick = {
+                                        miniActionsMenuOpen = false
+                                        onRunInstantAction(InstantScreenAction.TRANSLATE)
+                                    }
+                                )
+                                InstantActionPill(
+                                    icon = Icons.AutoMirrored.Filled.Reply,
+                                    label = InstantScreenAction.DRAFT_REPLY.label,
+                                    accent = VoiceAccentMint,
+                                    testTag = "instant_action_draft_reply",
+                                    onClick = {
+                                        miniActionsMenuOpen = false
+                                        onRunInstantAction(InstantScreenAction.DRAFT_REPLY)
+                                    }
+                                )
+                                InstantActionPill(
+                                    icon = Icons.Default.ContentPasteSearch,
+                                    label = InstantScreenAction.EXTRACT_DETAILS.label,
+                                    accent = VoiceAccentAmber,
+                                    testTag = "instant_action_extract",
+                                    onClick = {
+                                        miniActionsMenuOpen = false
+                                        onRunInstantAction(InstantScreenAction.EXTRACT_DETAILS)
+                                    }
+                                )
+                            }
                         }
                     }
-                    .clip(CircleShape)
-                    .liquidGlassSurface(
-                        cornerRadius = 26.dp,
-                        tintColor = VoiceGlassDarkFill,
-                        tintAlpha = hudTintAlpha,
-                        highlightAccent = statusAccent,
-                        highlightStrength = 0.34f
-                    )
-                    .semantics { contentDescription = "Expand Voice Control floating controls" }
-                    .combinedClickable(
-                        role = Role.Button,
-                        interactionSource = miniInteraction,
-                        indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.45f)),
-                        onClick = {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onToggleCollapsed()
-                        },
-                        onLongClick = {
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onOpenLiveScreen()
+                }
+
+                // Collapsed Mini-Orb
+                val miniInteraction = remember { MutableInteractionSource() }
+                Box(
+                    modifier = Modifier
+                        .tactilePressScale(0.92f, miniInteraction)
+                        .size(54.dp)
+                        .pointerInput(Unit) {
+                            detectDragGestures(
+                                onDragEnd = { onDragEnd() },
+                                onDragCancel = { onDragEnd() }
+                            ) { change, dragAmount ->
+                                change.consume()
+                                onDragBy(dragAmount.x, dragAmount.y)
+                            }
                         }
+                        .clip(CircleShape)
+                        .liquidGlassSurface(
+                            cornerRadius = 27.dp,
+                            tintColor = VoiceGlassDarkFill,
+                            tintAlpha = hudTintAlpha,
+                            highlightAccent = statusAccent,
+                            highlightStrength = 0.36f
+                        )
+                        .semantics { contentDescription = "Expand Voice Control HUD. Long press for Instant Screen Actions." }
+                        .combinedClickable(
+                            role = Role.Button,
+                            interactionSource = miniInteraction,
+                            indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.45f)),
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                if (miniActionsMenuOpen) {
+                                    miniActionsMenuOpen = false
+                                } else {
+                                    onToggleCollapsed()
+                                }
+                            },
+                            onLongClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                miniActionsMenuOpen = !miniActionsMenuOpen
+                            }
+                        )
+                        .testTag("floating_live_mini_orb"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    VoiceControlVisualizer(
+                        status = liveState.status,
+                        inputLevel = liveState.inputAudioLevel,
+                        outputLevel = liveState.outputAudioLevel,
+                        activeToolName = null,
+                        size = 42.dp,
+                        compact = true
                     )
-                    .testTag("floating_live_mini_orb"),
-                contentAlignment = Alignment.Center
-            ) {
-                VoiceControlVisualizer(
-                    status = liveState.status,
-                    inputLevel = liveState.inputAudioLevel,
-                    outputLevel = liveState.outputAudioLevel,
-                    activeToolName = null,
-                    size = 42.dp,
-                    compact = true
-                )
+                    if (liveState.liveWatchEnabled) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(6.dp)
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(VoiceAccentTeal)
+                        )
+                    }
+                }
             }
         } else {
             Column(
@@ -201,6 +379,54 @@ fun FloatingGeminiLiveDockContent(
                     .padding(horizontal = 6.dp, vertical = 4.dp)
                     .testTag("floating_live_dock")
             ) {
+                // High-priority HITL Approval Pill for sensitive actions (send/pay/delete/etc.)
+                AnimatedVisibility(
+                    visible = pendingHitl != null,
+                    enter = fadeIn() + scaleIn(initialScale = 0.94f) + expandVertically(),
+                    exit = fadeOut() + scaleOut(targetScale = 0.94f) + shrinkVertically()
+                ) {
+                    pendingHitl?.let { FloatingHitlApprovalPill(hitl = it) }
+                }
+
+                // Subtle 1-Line Live Caption & Tool Status Chip (auto-fades after idle)
+                AnimatedVisibility(
+                    visible = captionVisible && liveState.lastCaptionLine.isNotBlank() && !textInputExpanded,
+                    enter = fadeIn() + expandVertically(),
+                    exit = fadeOut() + shrinkVertically()
+                ) {
+                    LiquidGlassCard(
+                        cornerRadius = 999.dp,
+                        accentColor = if (liveState.activeToolName != null) VoiceAccentMint else VoiceAccentBlue,
+                        tintAlphaOverride = 0.86f,
+                        modifier = Modifier
+                            .widthIn(max = 312.dp)
+                            .testTag("floating_live_caption_chip")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(if (liveState.activeToolName != null) VoiceAccentMint else VoiceAccentTeal)
+                            )
+                            Text(
+                                text = liveState.lastCaptionLine,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium
+                                ),
+                                color = VoiceSilverText.copy(alpha = 0.92f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
                 // Instant Barge-In pill when speaking
                 AnimatedVisibility(
                     visible = liveState.status == LiveSessionStatus.SPEAKING && !textInputExpanded,
@@ -213,7 +439,6 @@ fun FloatingGeminiLiveDockContent(
                         onClick = onInterrupt,
                         accentColor = VoiceAccentAmber,
                         highlighted = true,
-                        hardwareBlurEnabled = hardwareBlurEnabled,
                         testTag = "floating_live_interrupt_button"
                     )
                 }
@@ -227,8 +452,7 @@ fun FloatingGeminiLiveDockContent(
                     LiquidGlassCard(
                         cornerRadius = 24.dp,
                         accentColor = VoiceAccentBlue,
-                        hardwareBlurEnabled = hardwareBlurEnabled,
-                        tintAlphaOverride = if (hardwareBlurEnabled) 0.64f else 0.90f,
+                        tintAlphaOverride = 0.92f,
                         modifier = Modifier
                             .widthIn(min = 276.dp, max = 330.dp)
                             .testTag("floating_live_text_bar")
@@ -289,7 +513,6 @@ fun FloatingGeminiLiveDockContent(
                                 active = draftPrompt.isNotBlank(),
                                 enabled = draftPrompt.isNotBlank(),
                                 accentColor = VoiceAccentBlue,
-                                hardwareBlurEnabled = hardwareBlurEnabled,
                                 testTag = "floating_live_send_button"
                             )
                             Spacer(modifier = Modifier.width(4.dp))
@@ -300,7 +523,6 @@ fun FloatingGeminiLiveDockContent(
                                 size = 34.dp,
                                 iconSize = 15.dp,
                                 accentColor = VoiceSilverText,
-                                hardwareBlurEnabled = hardwareBlurEnabled,
                                 testTag = "floating_live_text_close_button"
                             )
                         }
@@ -311,7 +533,6 @@ fun FloatingGeminiLiveDockContent(
                 LiquidGlassCard(
                     cornerRadius = 28.dp,
                     accentColor = null,
-                    hardwareBlurEnabled = hardwareBlurEnabled,
                     tintAlphaOverride = hudTintAlpha,
                     modifier = Modifier
                         .pointerInput(Unit) {
@@ -371,8 +592,15 @@ fun FloatingGeminiLiveDockContent(
                                         .clip(CircleShape)
                                         .background(statusAccent)
                                 )
+                                val statusText = when {
+                                    liveState.isReconnecting -> "RECONNECTING"
+                                    liveState.liveWatchEnabled -> "WATCH LIVE"
+                                    liveState.isPttHolding -> "TALKING"
+                                    liveState.pushToTalkEnabled -> "HOLD MIC"
+                                    else -> liveState.activeToolName ?: liveState.status.label
+                                }
                                 Text(
-                                    text = liveState.activeToolName ?: liveState.status.label,
+                                    text = statusText,
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         fontFamily = JetBrainsMonoFamily,
                                         fontSize = 8.5.sp,
@@ -411,37 +639,116 @@ fun FloatingGeminiLiveDockContent(
                             }
                         }
 
-                        // 5 Crisp Minimal Liquid Glass Controls
+                        // 6 Crisp Minimal Liquid Glass Controls: Mic/PTT, Vision, Center Orb, Pause, Text, Speaker
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            LiquidGlassIconButton(
-                                icon = if (liveState.micMuted) Icons.Default.MicOff else Icons.Default.Mic,
-                                contentDescription = if (liveState.micMuted) "Unmute Microphone" else "Mute Microphone",
-                                onClick = onToggleMicMute,
-                                size = 42.dp,
-                                iconSize = 18.dp,
-                                active = liveState.isConnected && !liveState.micMuted && !liveState.isPaused,
-                                accentColor = if (liveState.micMuted) VoiceAccentAmber else VoiceAccentBlue,
-                                tintColor = if (liveState.micMuted) VoiceAccentAmber else VoiceSilverText,
-                                hardwareBlurEnabled = hardwareBlurEnabled,
-                                testTag = "floating_live_mic_button"
-                            )
+                            if (liveState.pushToTalkEnabled) {
+                                // Push-to-Talk Hold Mic button
+                                Box(
+                                    modifier = Modifier
+                                        .size(42.dp)
+                                        .clip(CircleShape)
+                                        .liquidGlassSurface(
+                                            cornerRadius = 21.dp,
+                                            tintColor = VoiceGlassDarkFill,
+                                            tintAlpha = 0.82f,
+                                            highlightAccent = if (liveState.isPttHolding) VoiceAccentTeal else VoiceAccentBlue,
+                                            highlightStrength = if (liveState.isPttHolding) 0.56f else 0.24f
+                                        )
+                                        .semantics { contentDescription = "Hold to talk" }
+                                        .pointerInput(liveState.isConnected, liveState.isPaused) {
+                                            detectTapGestures(
+                                                onPress = {
+                                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    onPttPressChange(true)
+                                                    try {
+                                                        tryAwaitRelease()
+                                                    } finally {
+                                                        onPttPressChange(false)
+                                                    }
+                                                }
+                                            )
+                                        }
+                                        .testTag("floating_live_ptt_button"),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Mic,
+                                        contentDescription = null,
+                                        tint = if (liveState.isPttHolding) VoiceAccentTeal else VoiceSilverText,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            } else {
+                                LiquidGlassIconButton(
+                                    icon = if (liveState.micMuted) Icons.Default.MicOff else Icons.Default.Mic,
+                                    contentDescription = if (liveState.micMuted) "Unmute Microphone" else "Mute Microphone",
+                                    onClick = onToggleMicMute,
+                                    size = 42.dp,
+                                    iconSize = 18.dp,
+                                    active = liveState.isConnected && !liveState.micMuted && !liveState.isPaused,
+                                    accentColor = if (liveState.micMuted) VoiceAccentAmber else VoiceAccentBlue,
+                                    tintColor = if (liveState.micMuted) VoiceAccentAmber else VoiceSilverText,
+                                    testTag = "floating_live_mic_button"
+                                )
+                            }
 
-                            LiquidGlassIconButton(
-                                icon = if (liveState.isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
-                                contentDescription = if (liveState.isPaused) "Resume Voice Control" else "Pause Voice Control",
-                                onClick = onTogglePause,
-                                size = 42.dp,
-                                iconSize = 18.dp,
-                                active = liveState.isPaused,
-                                enabled = liveState.isConnected,
-                                accentColor = VoiceAccentAmber,
-                                tintColor = if (liveState.isPaused) VoiceAccentAmber else VoiceSilverText,
-                                hardwareBlurEnabled = hardwareBlurEnabled,
-                                testTag = "floating_live_pause_button"
-                            )
+                            // Vision (Eye): Tap = See Screen once; Long-press = Toggle Live Watch (~0.5 FPS)
+                            val visionInteraction = remember { MutableInteractionSource() }
+                            Box(
+                                modifier = Modifier
+                                    .tactilePressScale(0.92f, visionInteraction)
+                                    .size(42.dp)
+                                    .clip(CircleShape)
+                                    .liquidGlassSurface(
+                                        cornerRadius = 21.dp,
+                                        tintColor = VoiceGlassDarkFill,
+                                        tintAlpha = 0.80f,
+                                        highlightAccent = if (liveState.liveWatchEnabled) VoiceAccentTeal else VoiceAccentBlue,
+                                        highlightStrength = if (liveState.liveWatchEnabled) 0.52f else 0.22f
+                                    )
+                                    .semantics {
+                                        contentDescription = if (liveState.liveWatchEnabled) {
+                                            "Live Watch enabled. Tap to send screen frame, long press to disable Live Watch."
+                                        } else {
+                                            "See screen. Tap once to share screen, long press to toggle Live Watch."
+                                        }
+                                    }
+                                    .combinedClickable(
+                                        role = Role.Button,
+                                        interactionSource = visionInteraction,
+                                        indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.4f)),
+                                        onClick = {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onCaptureScreen()
+                                        },
+                                        onLongClick = {
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            onToggleLiveWatch()
+                                        }
+                                    )
+                                    .testTag("floating_live_vision_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.RemoveRedEye,
+                                    contentDescription = null,
+                                    tint = if (liveState.liveWatchEnabled) VoiceAccentTeal else VoiceSilverText,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                if (liveState.liveWatchEnabled) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(7.dp)
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(VoiceAccentTeal)
+                                    )
+                                }
+                            }
 
                             // Center reactive waveform button (tap to stop/reconnect, long-press to collapse)
                             val centerInteraction = remember { MutableInteractionSource() }
@@ -449,12 +756,12 @@ fun FloatingGeminiLiveDockContent(
                             Box(
                                 modifier = Modifier
                                     .tactilePressScale(0.91f, centerInteraction)
-                                    .size(48.dp)
+                                    .size(46.dp)
                                     .clip(CircleShape)
                                     .liquidGlassSurface(
-                                        cornerRadius = 24.dp,
+                                        cornerRadius = 23.dp,
                                         tintColor = VoiceGlassDarkFill,
-                                        tintAlpha = if (hardwareBlurEnabled) 0.56f else 0.78f,
+                                        tintAlpha = 0.80f,
                                         highlightAccent = if (isActive) VoiceAccentRed else VoiceAccentBlue,
                                         highlightStrength = 0.36f
                                     )
@@ -487,7 +794,7 @@ fun FloatingGeminiLiveDockContent(
                                     inputLevel = liveState.inputAudioLevel,
                                     outputLevel = liveState.outputAudioLevel,
                                     activeToolName = null,
-                                    size = 40.dp,
+                                    size = 38.dp,
                                     compact = true
                                 )
                                 if (isActive) {
@@ -511,14 +818,26 @@ fun FloatingGeminiLiveDockContent(
                             }
 
                             LiquidGlassIconButton(
+                                icon = if (liveState.isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                                contentDescription = if (liveState.isPaused) "Resume Voice Control" else "Pause Voice Control",
+                                onClick = onTogglePause,
+                                size = 40.dp,
+                                iconSize = 17.dp,
+                                active = liveState.isPaused,
+                                enabled = liveState.isConnected,
+                                accentColor = VoiceAccentAmber,
+                                tintColor = if (liveState.isPaused) VoiceAccentAmber else VoiceSilverText,
+                                testTag = "floating_live_pause_button"
+                            )
+
+                            LiquidGlassIconButton(
                                 icon = Icons.Default.Keyboard,
                                 contentDescription = "Toggle silent text input",
                                 onClick = { onSetTextInputExpanded(!textInputExpanded) },
-                                size = 42.dp,
-                                iconSize = 18.dp,
+                                size = 40.dp,
+                                iconSize = 17.dp,
                                 active = textInputExpanded,
                                 accentColor = VoiceAccentBlue,
-                                hardwareBlurEnabled = hardwareBlurEnabled,
                                 testTag = "floating_live_text_button"
                             )
 
@@ -526,12 +845,11 @@ fun FloatingGeminiLiveDockContent(
                                 icon = if (liveState.speakerMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
                                 contentDescription = if (liveState.speakerMuted) "Unmute Speaker" else "Mute Speaker",
                                 onClick = onToggleSpeakerMute,
-                                size = 42.dp,
-                                iconSize = 18.dp,
+                                size = 40.dp,
+                                iconSize = 17.dp,
                                 active = liveState.speakerMuted,
                                 accentColor = VoiceAccentAmber,
                                 tintColor = if (liveState.speakerMuted) VoiceAccentAmber else VoiceSilverText,
-                                hardwareBlurEnabled = hardwareBlurEnabled,
                                 testTag = "floating_live_speaker_button"
                             )
                         }
@@ -541,3 +859,190 @@ fun FloatingGeminiLiveDockContent(
         }
     }
 }
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun InstantActionPill(
+    icon: ImageVector,
+    label: String,
+    accent: Color,
+    testTag: String,
+    onClick: () -> Unit
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val shape = remember { RoundedCornerShape(12.dp) }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        modifier = Modifier
+            .tactilePressScale(0.94f, interaction)
+            .clip(shape)
+            .background(accent.copy(alpha = 0.14f))
+            .border(1.dp, accent.copy(alpha = 0.34f), shape)
+            .combinedClickable(
+                role = Role.Button,
+                interactionSource = interaction,
+                indication = ripple(bounded = true, color = accent.copy(alpha = 0.45f)),
+                onClick = onClick
+            )
+            .padding(horizontal = 9.dp, vertical = 6.dp)
+            .testTag(testTag)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = accent,
+            modifier = Modifier.size(13.dp)
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.SemiBold
+            ),
+            color = VoiceSilverText
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun FloatingHitlApprovalPill(
+    hitl: AgentPillState.AwaitingHitl
+) {
+    val haptics = LocalHapticFeedback.current
+    val approveInteraction = remember { MutableInteractionSource() }
+    val blockInteraction = remember { MutableInteractionSource() }
+    val btnShape = remember { RoundedCornerShape(12.dp) }
+
+    LiquidGlassCard(
+        cornerRadius = 20.dp,
+        accentColor = VoiceAccentAmber,
+        tintAlphaOverride = 0.94f,
+        modifier = Modifier
+            .widthIn(min = 248.dp, max = 332.dp)
+            .testTag("floating_hitl_approval_pill")
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Shield,
+                    contentDescription = "Approval required",
+                    tint = VoiceAccentAmber,
+                    modifier = Modifier.size(15.dp)
+                )
+                Text(
+                    text = "APPROVAL REQUIRED • ${hitl.request.toolName}",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.6.sp
+                    ),
+                    color = VoiceAccentAmber,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Text(
+                text = hitl.request.summary,
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                ),
+                color = VoiceSilverText,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .tactilePressScale(0.95f, blockInteraction)
+                        .clip(btnShape)
+                        .background(VoiceAccentRed.copy(alpha = 0.18f))
+                        .border(1.dp, VoiceAccentRed.copy(alpha = 0.45f), btnShape)
+                        .combinedClickable(
+                            role = Role.Button,
+                            interactionSource = blockInteraction,
+                            indication = ripple(bounded = true, color = VoiceAccentRed.copy(alpha = 0.45f)),
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                hitl.onDecision(HitlDecision.DENY)
+                            }
+                        )
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                        .testTag("floating_hitl_deny_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Block,
+                        contentDescription = null,
+                        tint = VoiceAccentRed,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = "BLOCK",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = VoiceAccentRed
+                    )
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .tactilePressScale(0.95f, approveInteraction)
+                        .clip(btnShape)
+                        .background(VoiceAccentMint.copy(alpha = 0.22f))
+                        .border(1.dp, VoiceAccentMint.copy(alpha = 0.50f), btnShape)
+                        .combinedClickable(
+                            role = Role.Button,
+                            interactionSource = approveInteraction,
+                            indication = ripple(bounded = true, color = VoiceAccentMint.copy(alpha = 0.45f)),
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                hitl.onDecision(HitlDecision.ALLOW_ONCE)
+                            }
+                        )
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                        .testTag("floating_hitl_approve_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = null,
+                        tint = VoiceAccentMint,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = "APPROVE",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = VoiceAccentMint
+                    )
+                }
+            }
+        }
+    }
+}
+

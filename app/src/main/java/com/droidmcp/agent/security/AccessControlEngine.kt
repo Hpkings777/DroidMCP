@@ -7,18 +7,22 @@ import com.droidmcp.agent.data.db.PolicyRepository
 import com.droidmcp.agent.data.db.ToolPolicyEntity
 import com.droidmcp.agent.domain.AgentConfig
 import com.droidmcp.agent.domain.AgentPillState
+import com.droidmcp.agent.domain.AppPrivacyMode
 import com.droidmcp.agent.domain.ExecutionTier
 import com.droidmcp.agent.domain.HitlDecision
 import com.droidmcp.agent.domain.HitlRequest
 import com.droidmcp.agent.accessibility.McpContentItem
 import com.droidmcp.agent.domain.McpToolSpec
+import com.droidmcp.agent.domain.TokenScope
 import com.droidmcp.agent.mcp.McpToolCatalog
 import com.droidmcp.agent.mcp.McpTrafficBus
 import com.droidmcp.agent.mcp.TrafficStatus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -32,8 +36,10 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
@@ -51,6 +57,8 @@ interface HitlPrompter {
 interface PolicyProvider {
     suspend fun getToolPolicy(toolName: String): ToolPolicyEntity?
     suspend fun isPackageBlocked(packageName: String?): Boolean
+    suspend fun getPackagePrivacyMode(packageName: String?): AppPrivacyMode =
+        if (isPackageBlocked(packageName)) AppPrivacyMode.BLOCKED else AppPrivacyMode.FULL_CONTROL
 }
 
 interface AuditSink {
@@ -63,6 +71,20 @@ interface AuditSink {
         durationMs: Long,
         clientIp: String
     )
+
+    suspend fun record(
+        toolName: String,
+        method: String,
+        sanitizedArgs: String,
+        responsePreview: String,
+        status: String,
+        durationMs: Long,
+        clientIp: String,
+        tapX: Int?,
+        tapY: Int?
+    ) {
+        record(toolName, method, sanitizedArgs, responsePreview, status, durationMs, clientIp)
+    }
 }
 
 @Singleton
@@ -201,9 +223,18 @@ class AccessControlEngine(
     private val toolExecutor: DeviceToolExecutor,
     private val activityBus: AgentActivityBus = AgentActivityBus(),
     private val trafficBus: McpTrafficBus = McpTrafficBus(),
-    private val clockMs: () -> Long = { System.currentTimeMillis() }
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val macroLookup: suspend (String) -> com.droidmcp.agent.data.db.MacroEntity? = { null }
 ) {
     private val temporaryApprovals = ConcurrentHashMap<String, Long>()
+    private val activeExecutionJobs: MutableSet<Job> = Collections.newSetFromMap(ConcurrentHashMap())
+
+    fun cancelAllActiveExecutions() {
+        activeExecutionJobs.forEach { job ->
+            runCatching { job.cancel(CancellationException("Halted by Panic Stop")) }
+        }
+        activeExecutionJobs.clear()
+    }
 
     private data class ParsedBatchStep(
         val tool: String,
@@ -217,16 +248,42 @@ class AccessControlEngine(
         toolName: String,
         args: JsonObject,
         clientIp: String = "127.0.0.1",
-        method: String = "tools/call"
+        method: String = "tools/call",
+        tokenScope: TokenScope = TokenScope.FULL_CONTROL
+    ): Result<ToolExecutionResult> {
+        val currentJob = currentCoroutineContext()[Job]
+        if (currentJob != null) activeExecutionJobs.add(currentJob)
+        return try {
+            evaluateAndExecuteInternal(
+                toolName = toolName,
+                args = args,
+                clientIp = clientIp,
+                method = method,
+                tokenScope = tokenScope
+            )
+        } finally {
+            if (currentJob != null) activeExecutionJobs.remove(currentJob)
+        }
+    }
+
+    private suspend fun evaluateAndExecuteInternal(
+        toolName: String,
+        args: JsonObject,
+        clientIp: String,
+        method: String,
+        tokenScope: TokenScope
     ): Result<ToolExecutionResult> {
         val startMs = clockMs()
         val sanitizedArgs = sanitizeArgs(args)
+        val initialTapCoords = extractTapCoordsFromArgs(toolName, args)
         val trafficId = trafficBus.onCallStarted(
             toolName = toolName,
             method = method,
             clientIp = clientIp,
             sanitizedArgs = sanitizedArgs,
-            summary = buildHumanSummary(toolName, args)
+            summary = buildHumanSummary(toolName, args),
+            tapX = initialTapCoords?.first,
+            tapY = initialTapCoords?.second
         )
         val spec = McpToolCatalog.find(toolName)
             ?: return failAndLog(
@@ -261,7 +318,7 @@ class AccessControlEngine(
         }
 
         // Composite batch execution path with full per-step policy & mid-batch Privacy Shield checks
-        if (toolName == "batch_actions") {
+        if (toolName == "batch_actions" || toolName == "run_steps") {
             return executeBatchActions(
                 batchPolicy = policy,
                 batchSpec = spec,
@@ -270,16 +327,94 @@ class AccessControlEngine(
                 clientIp = clientIp,
                 method = method,
                 startMs = startMs,
-                trafficId = trafficId
+                trafficId = trafficId,
+                tokenScope = tokenScope
             )
         }
 
-        // 2. Privacy Shield check for perception/input tools
+        // Recorded macro replay: expands saved steps and executes safely through batch gate
+        if (toolName == "run_macro") {
+            val macroName = args["name"]?.jsonPrimitive?.content?.trim().orEmpty()
+            if (macroName.isBlank()) {
+                return failAndLog(
+                    code = ERR_INVALID_PARAMS,
+                    message = "Missing required argument 'name' for run_macro.",
+                    toolName = "run_macro",
+                    method = method,
+                    sanitizedArgs = sanitizedArgs,
+                    status = "INVALID_PARAMS",
+                    startMs = startMs,
+                    clientIp = clientIp,
+                    trafficId = trafficId,
+                    trafficStatus = TrafficStatus.ERROR
+                )
+            }
+            val macro = macroLookup(macroName)
+                ?: return failAndLog(
+                    code = ERR_INVALID_PARAMS,
+                    message = "Recorded macro '$macroName' not found. Call list_macros to view available macros.",
+                    toolName = "run_macro",
+                    method = method,
+                    sanitizedArgs = sanitizedArgs,
+                    status = "MACRO_NOT_FOUND",
+                    startMs = startMs,
+                    clientIp = clientIp,
+                    trafficId = trafficId,
+                    trafficStatus = TrafficStatus.ERROR
+                )
+            val steps = com.droidmcp.agent.mcp.MacroRecorder.decodeSteps(macro.stepsJson)
+            val expandedArgs = buildJsonObject {
+                put("stop_on_error", args["stop_on_error"]?.jsonPrimitive?.booleanOrNull ?: true)
+                put("steps", kotlinx.serialization.json.buildJsonArray {
+                    steps.forEach { step ->
+                        add(
+                            buildJsonObject {
+                                put("tool", step.tool)
+                                put("arguments", com.droidmcp.agent.mcp.MacroRecorder.parseStepArgs(step.argsJson))
+                            }
+                        )
+                    }
+                })
+            }
+            return executeBatchActions(
+                batchPolicy = policy,
+                batchSpec = spec,
+                args = expandedArgs,
+                sanitizedArgs = sanitizedArgs,
+                clientIp = clientIp,
+                method = method,
+                startMs = startMs,
+                trafficId = trafficId,
+                tokenScope = tokenScope
+            )
+        }
+
+        val config = configProvider()
+        val effectiveMutating = isEffectivelyMutating(toolName, spec, args)
+
+        // 2. Scoped Bearer Token check (READ_ONLY tokens cannot execute mutating tools)
+        if (tokenScope == TokenScope.READ_ONLY && effectiveMutating) {
+            return failAndLog(
+                code = ERR_OBSERVE_ONLY,
+                message = "Blocked: Read-Only scoped bearer token cannot run mutating tool '$toolName'.",
+                toolName = toolName,
+                method = method,
+                sanitizedArgs = sanitizedArgs,
+                status = "TOKEN_SCOPE_BLOCKED",
+                startMs = startMs,
+                clientIp = clientIp,
+                trafficId = trafficId,
+                trafficStatus = TrafficStatus.BLOCKED
+            )
+        }
+
+        // 3. 3-Tier Per-App Privacy Matrix check (BLOCKED vs READ_ONLY vs FULL_CONTROL)
         val foregroundPkg = toolExecutor.getForegroundPackage()
-        if (spec.isPrivacySensitive && policyProvider.isPackageBlocked(foregroundPkg)) {
+        val privacyMode = policyProvider.getPackagePrivacyMode(foregroundPkg)
+        if (privacyMode == AppPrivacyMode.BLOCKED && (spec.isPrivacySensitive || effectiveMutating)) {
             return failAndLog(
                 code = ERR_PRIVACY_SHIELD,
-                message = "Blocked by Sensitive App Privacy Shield (${foregroundPkg ?: "protected"})",
+                message = "Blocked by Privacy Shield (${foregroundPkg ?: "protected"} — Completely Blocked)",
                 toolName = toolName,
                 method = method,
                 sanitizedArgs = sanitizedArgs,
@@ -290,11 +425,22 @@ class AccessControlEngine(
                 trafficStatus = TrafficStatus.BLOCKED
             )
         }
+        if (privacyMode == AppPrivacyMode.READ_ONLY && effectiveMutating) {
+            return failAndLog(
+                code = ERR_PRIVACY_SHIELD,
+                message = "Blocked by Read-Only Privacy Shield (${foregroundPkg ?: "protected"}): mutating tool '$toolName' denied.",
+                toolName = toolName,
+                method = method,
+                sanitizedArgs = sanitizedArgs,
+                status = "PRIVACY_SHIELD_RO",
+                startMs = startMs,
+                clientIp = clientIp,
+                trafficId = trafficId,
+                trafficStatus = TrafficStatus.BLOCKED
+            )
+        }
 
-        // 3. Execution Tier & HITL Policy enforcement
-        val config = configProvider()
-        val effectiveMutating = isEffectivelyMutating(toolName, spec, args)
-
+        // 4. Execution Tier & HITL Policy enforcement
         if (config.executionTier == ExecutionTier.OBSERVE_ONLY && effectiveMutating) {
             return failAndLog(
                 code = ERR_OBSERVE_ONLY,
@@ -311,19 +457,27 @@ class AccessControlEngine(
         }
 
         val toolRequiresHitl = policy?.requiresHitl ?: spec.defaultRequiresHitl
-        val containsSensitiveKeyword = hasSensitiveKeyword(args)
+        val matchedKeyword = findMatchedSensitiveKeyword(args, config.hitlSensitiveKeywords)
+        val containsSensitiveKeyword = matchedKeyword != null
         val needsHitl = when (config.executionTier) {
-            ExecutionTier.OBSERVE_ONLY -> toolRequiresHitl
+            ExecutionTier.OBSERVE_ONLY -> toolRequiresHitl || containsSensitiveKeyword
             ExecutionTier.GUARDED_CONTROL -> effectiveMutating || toolRequiresHitl || containsSensitiveKeyword
-            ExecutionTier.FULL_AUTONOMOUS -> toolRequiresHitl
+            ExecutionTier.FULL_AUTONOMOUS -> toolRequiresHitl || containsSensitiveKeyword
         }
 
-        if (needsHitl && !hasActiveTempApproval(toolName)) {
+        // Sensitive keyword triggers ALWAYS require fresh confirmation (never bypassed by 5-min approval)
+        if (needsHitl && (containsSensitiveKeyword || !hasActiveTempApproval(toolName))) {
             val timeoutSec = config.hitlTimeoutSec.coerceIn(5, 120)
+            val baseSummary = buildHumanSummary(toolName, args)
+            val hitlSummary = if (matchedKeyword != null) {
+                "Sensitive action ('$matchedKeyword'): $baseSummary"
+            } else {
+                baseSummary
+            }
             val request = HitlRequest(
                 requestId = UUID.randomUUID().toString(),
                 toolName = toolName,
-                summary = buildHumanSummary(toolName, args),
+                summary = hitlSummary,
                 argsPreview = sanitizedArgs,
                 timeoutSec = timeoutSec,
                 createdAtMs = clockMs()
@@ -370,6 +524,7 @@ class AccessControlEngine(
         return try {
             val result = toolExecutor.executeTool(toolName, args)
             val duration = (clockMs() - startMs).coerceAtLeast(0L)
+            val tapCoords = initialTapCoords ?: extractTapCoordsFromResult(toolName, result)
             auditSink.record(
                 toolName = toolName,
                 method = method,
@@ -377,13 +532,17 @@ class AccessControlEngine(
                 responsePreview = result.summary,
                 status = if (result.isError) "TOOL_ERROR" else "OK",
                 durationMs = duration,
-                clientIp = clientIp
+                clientIp = clientIp,
+                tapX = tapCoords?.first,
+                tapY = tapCoords?.second
             )
             trafficBus.onCallFinished(
                 eventId = trafficId,
                 status = if (result.isError) TrafficStatus.ERROR else TrafficStatus.OK,
                 summary = result.summary,
-                durationMs = duration
+                durationMs = duration,
+                tapX = tapCoords?.first,
+                tapY = tapCoords?.second
             )
             if (result.isError) {
                 activityBus.setError(ERR_INTERNAL, result.summary.ifBlank { "$toolName failed" })
@@ -391,6 +550,8 @@ class AccessControlEngine(
                 activityBus.setDone(toolName = toolName, summary = result.summary, durationMs = duration)
             }
             Result.success(result)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             val errMsg = "Tool execution failed: ${e.message ?: "unknown error"}"
             activityBus.setError(ERR_INTERNAL, errMsg)
@@ -417,7 +578,8 @@ class AccessControlEngine(
         clientIp: String,
         method: String,
         startMs: Long,
-        trafficId: String
+        trafficId: String,
+        tokenScope: TokenScope = TokenScope.FULL_CONTROL
     ): Result<ToolExecutionResult> {
         val rawSteps = args["steps"] as? JsonArray
             ?: return failAndLog(
@@ -452,9 +614,9 @@ class AccessControlEngine(
         val config = configProvider()
         val parsedSteps = mutableListOf<ParsedBatchStep>()
 
-        // Pre-validate every step against catalog, ACL, Tier, and initial Privacy Shield
+        // Pre-validate every step against catalog, ACL, TokenScope, Tier, and initial 3-Tier Privacy Matrix
         val initialForeground = toolExecutor.getForegroundPackage()
-        val initialBlocked = policyProvider.isPackageBlocked(initialForeground)
+        val initialPrivacyMode = policyProvider.getPackagePrivacyMode(initialForeground)
 
         for ((index, element) in rawSteps.withIndex()) {
             val stepObj = element as? JsonObject
@@ -485,11 +647,11 @@ class AccessControlEngine(
                     trafficStatus = TrafficStatus.ERROR
                 )
             }
-            if (stepTool == "batch_actions") {
+            if (stepTool == "batch_actions" || stepTool == "run_steps" || stepTool == "run_macro") {
                 return failAndLog(
                     code = ERR_INVALID_PARAMS,
-                    message = "Nested batch_actions calls are not permitted (step #${index + 1}).",
-                    toolName = "batch_actions",
+                    message = "Nested batch/macro calls ('$stepTool') are not permitted (step #${index + 1}).",
+                    toolName = batchSpec.name,
                     method = method,
                     sanitizedArgs = sanitizedArgs,
                     status = "INVALID_PARAMS",
@@ -541,11 +703,27 @@ class AccessControlEngine(
                 )
             }
 
-            if (stepSpec.isPrivacySensitive && initialBlocked) {
+            val stepMutating = isEffectivelyMutating(stepTool, stepSpec, stepArgs)
+            if (tokenScope == TokenScope.READ_ONLY && stepMutating) {
+                return failAndLog(
+                    code = ERR_OBSERVE_ONLY,
+                    message = "Blocked: Read-Only scoped bearer token cannot run mutating step #${index + 1} ('$stepTool').",
+                    toolName = batchSpec.name,
+                    method = method,
+                    sanitizedArgs = sanitizedArgs,
+                    status = "TOKEN_SCOPE_BLOCKED",
+                    startMs = startMs,
+                    clientIp = clientIp,
+                    trafficId = trafficId,
+                    trafficStatus = TrafficStatus.BLOCKED
+                )
+            }
+
+            if (initialPrivacyMode == AppPrivacyMode.BLOCKED && (stepSpec.isPrivacySensitive || stepMutating)) {
                 return failAndLog(
                     code = ERR_PRIVACY_SHIELD,
-                    message = "Blocked by Sensitive App Privacy Shield (${initialForeground ?: "protected"}) before step #${index + 1} ($stepTool)",
-                    toolName = "batch_actions",
+                    message = "Blocked by Privacy Shield (${initialForeground ?: "protected"}) before step #${index + 1} ($stepTool)",
+                    toolName = batchSpec.name,
                     method = method,
                     sanitizedArgs = sanitizedArgs,
                     status = "PRIVACY_SHIELD",
@@ -555,13 +733,26 @@ class AccessControlEngine(
                     trafficStatus = TrafficStatus.BLOCKED
                 )
             }
+            if (initialPrivacyMode == AppPrivacyMode.READ_ONLY && stepMutating) {
+                return failAndLog(
+                    code = ERR_PRIVACY_SHIELD,
+                    message = "Blocked by Read-Only Privacy Shield (${initialForeground ?: "protected"}) before mutating step #${index + 1} ($stepTool)",
+                    toolName = batchSpec.name,
+                    method = method,
+                    sanitizedArgs = sanitizedArgs,
+                    status = "PRIVACY_SHIELD_RO",
+                    startMs = startMs,
+                    clientIp = clientIp,
+                    trafficId = trafficId,
+                    trafficStatus = TrafficStatus.BLOCKED
+                )
+            }
 
-            val stepMutating = isEffectivelyMutating(stepTool, stepSpec, stepArgs)
             if (config.executionTier == ExecutionTier.OBSERVE_ONLY && stepMutating) {
                 return failAndLog(
                     code = ERR_OBSERVE_ONLY,
                     message = "Blocked by OBSERVE_ONLY execution tier: batch step #${index + 1} ('$stepTool') is mutating.",
-                    toolName = "batch_actions",
+                    toolName = batchSpec.name,
                     method = method,
                     sanitizedArgs = sanitizedArgs,
                     status = "TIER_BLOCKED",
@@ -583,18 +774,20 @@ class AccessControlEngine(
 
         // Consolidated single HITL prompt for the entire batch
         val batchRequiresHitl = batchPolicy?.requiresHitl ?: batchSpec.defaultRequiresHitl
+        var batchHasSensitiveKeyword = false
         val anyStepRequiresHitl = parsedSteps.any { step ->
             val perToolHitl = step.policy?.requiresHitl ?: step.spec.defaultRequiresHitl
-            val sensitive = hasSensitiveKeyword(step.args)
+            val sensitive = findMatchedSensitiveKeyword(step.args, config.hitlSensitiveKeywords) != null
+            if (sensitive) batchHasSensitiveKeyword = true
             when (config.executionTier) {
-                ExecutionTier.OBSERVE_ONLY -> perToolHitl
+                ExecutionTier.OBSERVE_ONLY -> perToolHitl || sensitive
                 ExecutionTier.GUARDED_CONTROL -> step.effectiveMutating || perToolHitl || sensitive
-                ExecutionTier.FULL_AUTONOMOUS -> perToolHitl
+                ExecutionTier.FULL_AUTONOMOUS -> perToolHitl || sensitive
             }
         }
         val needsBatchHitl = batchRequiresHitl || anyStepRequiresHitl
 
-        if (needsBatchHitl && !hasActiveTempApproval("batch_actions")) {
+        if (needsBatchHitl && (batchHasSensitiveKeyword || !hasActiveTempApproval("batch_actions"))) {
             val timeoutSec = config.hitlTimeoutSec.coerceIn(5, 120)
             val chainPreview = parsedSteps.joinToString(" → ") { it.tool }
             val request = HitlRequest(
@@ -648,23 +841,36 @@ class AccessControlEngine(
 
         return try {
             for ((idx, step) in parsedSteps.withIndex()) {
-                // Re-check Privacy Shield before every privacy-sensitive step in case foreground changed mid-batch
-                if (step.spec.isPrivacySensitive) {
-                    val liveFg = toolExecutor.getForegroundPackage()
-                    if (policyProvider.isPackageBlocked(liveFg)) {
-                        return failAndLog(
-                            code = ERR_PRIVACY_SHIELD,
-                            message = "Batch halted at step #${idx + 1} (${step.tool}): Blocked by Privacy Shield (${liveFg ?: "protected"})",
-                            toolName = "batch_actions",
-                            method = method,
-                            sanitizedArgs = sanitizedArgs,
-                            status = "PRIVACY_SHIELD",
-                            startMs = startMs,
-                            clientIp = clientIp,
-                            trafficId = trafficId,
-                            trafficStatus = TrafficStatus.BLOCKED
-                        )
-                    }
+                // Re-check 3-Tier Privacy Matrix before every step in case foreground changed mid-batch
+                val liveFg = toolExecutor.getForegroundPackage()
+                val liveMode = policyProvider.getPackagePrivacyMode(liveFg)
+                if (liveMode == AppPrivacyMode.BLOCKED && (step.spec.isPrivacySensitive || step.effectiveMutating)) {
+                    return failAndLog(
+                        code = ERR_PRIVACY_SHIELD,
+                        message = "Batch halted at step #${idx + 1} (${step.tool}): Blocked by Privacy Shield (${liveFg ?: "protected"})",
+                        toolName = batchSpec.name,
+                        method = method,
+                        sanitizedArgs = sanitizedArgs,
+                        status = "PRIVACY_SHIELD",
+                        startMs = startMs,
+                        clientIp = clientIp,
+                        trafficId = trafficId,
+                        trafficStatus = TrafficStatus.BLOCKED
+                    )
+                }
+                if (liveMode == AppPrivacyMode.READ_ONLY && step.effectiveMutating) {
+                    return failAndLog(
+                        code = ERR_PRIVACY_SHIELD,
+                        message = "Batch halted at step #${idx + 1} (${step.tool}): Blocked by Read-Only Privacy Shield (${liveFg ?: "protected"})",
+                        toolName = batchSpec.name,
+                        method = method,
+                        sanitizedArgs = sanitizedArgs,
+                        status = "PRIVACY_SHIELD_RO",
+                        startMs = startMs,
+                        clientIp = clientIp,
+                        trafficId = trafficId,
+                        trafficStatus = TrafficStatus.BLOCKED
+                    )
                 }
 
                 activityBus.setExecuting(
@@ -744,6 +950,8 @@ class AccessControlEngine(
                 )
             }
             Result.success(result)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             val errMsg = "Batch execution failed: ${e.message ?: "unknown error"}"
             activityBus.setError(ERR_INTERNAL, errMsg)
@@ -820,7 +1028,7 @@ class AccessControlEngine(
         const val ERR_OBSERVE_ONLY = -32005
         const val ERR_HITL_DENIED = -32006
 
-        const val MAX_BATCH_STEPS = 10
+        const val MAX_BATCH_STEPS = 12
         private const val FIVE_MINUTES_MS = 5 * 60 * 1_000L
 
         private val SENSITIVE_KEYWORDS = listOf(
@@ -841,18 +1049,61 @@ class AccessControlEngine(
             RegexOption.IGNORE_CASE
         )
 
-        fun containsSensitiveKeywordText(text: String): Boolean {
-            if (text.isBlank()) return false
-            return SENSITIVE_KEYWORD_REGEXES.any { it.containsMatchIn(text) }
+        fun containsSensitiveKeywordText(
+            text: String,
+            extraKeywords: List<String> = emptyList()
+        ): Boolean = findMatchedSensitiveKeywordText(text, extraKeywords) != null
+
+        fun findMatchedSensitiveKeywordText(
+            text: String,
+            extraKeywords: List<String> = emptyList()
+        ): String? {
+            if (text.isBlank()) return null
+            for (i in SENSITIVE_KEYWORDS.indices) {
+                if (SENSITIVE_KEYWORD_REGEXES[i].containsMatchIn(text)) {
+                    return SENSITIVE_KEYWORDS[i]
+                }
+            }
+            for (kw in extraKeywords) {
+                val clean = kw.trim()
+                if (clean.isEmpty()) continue
+                val regex = Regex("""\b${Regex.escape(clean)}\b""", RegexOption.IGNORE_CASE)
+                if (regex.containsMatchIn(text)) return clean
+            }
+            return null
         }
 
-        fun hasSensitiveKeyword(args: JsonObject): Boolean {
+        fun hasSensitiveKeyword(
+            args: JsonObject,
+            extraKeywords: List<String> = emptyList()
+        ): Boolean = findMatchedSensitiveKeyword(args, extraKeywords) != null
+
+        fun findMatchedSensitiveKeyword(
+            args: JsonObject,
+            extraKeywords: List<String> = emptyList()
+        ): String? {
             for ((k, v) in args) {
-                if (containsSensitiveKeywordText(k)) return true
+                findMatchedSensitiveKeywordText(k, extraKeywords)?.let { return it }
                 val rawValue = runCatching { v.jsonPrimitive.content }.getOrElse { v.toString() }
-                if (containsSensitiveKeywordText(rawValue)) return true
+                findMatchedSensitiveKeywordText(rawValue, extraKeywords)?.let { return it }
             }
-            return false
+            return null
+        }
+
+        private fun extractTapCoordsFromArgs(toolName: String, args: JsonObject): Pair<Int, Int>? {
+            if (toolName !in setOf("tap", "double_tap", "long_press", "swipe")) return null
+            val x = args["x"]?.jsonPrimitive?.intOrNull ?: args["start_x"]?.jsonPrimitive?.intOrNull
+            val y = args["y"]?.jsonPrimitive?.intOrNull ?: args["start_y"]?.jsonPrimitive?.intOrNull
+            return if (x != null && y != null) x to y else null
+        }
+
+        private fun extractTapCoordsFromResult(toolName: String, result: ToolExecutionResult): Pair<Int, Int>? {
+            if (toolName !in setOf("click_node", "tap", "double_tap", "long_press")) return null
+            val raw = result.content.firstOrNull { it.type == "text" }?.text ?: return null
+            val obj = runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return null
+            val x = obj["x"]?.jsonPrimitive?.intOrNull
+            val y = obj["y"]?.jsonPrimitive?.intOrNull
+            return if (x != null && y != null) x to y else null
         }
 
         fun sanitizeArgs(args: JsonObject): String {
@@ -928,10 +1179,14 @@ class AccessControlEngine(
                 "share_content" -> "Sharing text content"
                 "haptic_feedback" -> "Triggering haptic cue"
                 "show_toast" -> "Showing on-screen toast"
-                "batch_actions" -> {
+                "batch_actions", "run_steps" -> {
                     val count = (args["steps"] as? JsonArray)?.size ?: 0
-                    "Agent running $count-step batch"
+                    "Agent running $count-step sequence"
                 }
+                "run_macro" -> "Running macro '${args["name"]?.jsonPrimitive?.content ?: "saved"}'"
+                "wait_for_ui" -> "Waiting for UI state"
+                "open_uri" -> "Opening URI"
+                "save_file_to_downloads" -> "Saving file to Downloads"
                 else -> "Agent executing $toolName"
             }
         }
@@ -947,6 +1202,9 @@ class RoomPolicyProvider @Inject constructor(
 
     override suspend fun isPackageBlocked(packageName: String?): Boolean =
         policyRepository.isPackageBlocked(packageName)
+
+    override suspend fun getPackagePrivacyMode(packageName: String?): AppPrivacyMode =
+        policyRepository.getPackagePrivacyMode(packageName)
 }
 
 @Singleton
@@ -962,6 +1220,20 @@ class RoomAuditSink @Inject constructor(
         durationMs: Long,
         clientIp: String
     ) {
+        record(toolName, method, sanitizedArgs, responsePreview, status, durationMs, clientIp, null, null)
+    }
+
+    override suspend fun record(
+        toolName: String,
+        method: String,
+        sanitizedArgs: String,
+        responsePreview: String,
+        status: String,
+        durationMs: Long,
+        clientIp: String,
+        tapX: Int?,
+        tapY: Int?
+    ) {
         auditRepository.record(
             toolName = toolName,
             method = method,
@@ -969,7 +1241,9 @@ class RoomAuditSink @Inject constructor(
             responsePreview = responsePreview,
             status = status,
             durationMs = durationMs,
-            clientIp = clientIp
+            clientIp = clientIp,
+            tapX = tapX,
+            tapY = tapY
         )
     }
 }

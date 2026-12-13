@@ -86,6 +86,51 @@ enum class PillAnchorPosition(val label: String) {
     TOP_RIGHT("Right")
 }
 
+enum class VoiceBehaviorPreset(val label: String, val directive: String) {
+    FAST_BRIEF(
+        label = "Fast & Brief",
+        directive = "Reply in at most 1 short, crisp sentence. Execute tools immediately with zero filler or small talk."
+    ),
+    CONVERSATIONAL(
+        label = "Conversational",
+        directive = "Speak warmly and naturally in 1–3 clear sentences while still executing requested phone actions promptly."
+    ),
+    CUSTOM(
+        label = "Custom",
+        directive = ""
+    )
+}
+
+enum class AppPrivacyMode(val label: String, val shortLabel: String) {
+    FULL_CONTROL("Full Control", "Full"),
+    READ_ONLY("Read-Only", "Read-Only"),
+    BLOCKED("Completely Blocked", "Blocked")
+}
+
+@Serializable
+enum class TokenScope(val label: String) {
+    READ_ONLY("Read-Only"),
+    FULL_CONTROL("Full Control")
+}
+
+@Serializable
+data class ScopedBearerToken(
+    val id: String,
+    val name: String,
+    val token: String,
+    val scope: TokenScope = TokenScope.READ_ONLY,
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+val DEFAULT_HITL_SENSITIVE_KEYWORDS: List<String> = listOf(
+    "Pay",
+    "Send",
+    "Delete",
+    "Place Order",
+    "Uninstall",
+    "Transfer"
+)
+
 data class AgentConfig(
     val mcpBearerToken: String = "",
     val localPort: Int = 8765,
@@ -109,7 +154,19 @@ data class AgentConfig(
     val geminiApiKey: String = "",
     val geminiLiveModel: String = "",
     val geminiLiveVoiceName: String = "Aoede",
-    val geminiLiveFloatDockEnabled: Boolean = true
+    val geminiLiveFloatDockEnabled: Boolean = true,
+    val voicePushToTalkEnabled: Boolean = false,
+    val voicePocketModeEnabled: Boolean = false,
+    val voiceBehaviorPreset: VoiceBehaviorPreset = VoiceBehaviorPreset.FAST_BRIEF,
+    val voiceCustomInstructions: String = "",
+    val voicePersonalMemory: List<String> = emptyList(),
+    val voiceLocalFastPathEnabled: Boolean = true,
+    val otpAutoCopyEnabled: Boolean = true,
+    val autoMaskSensitiveData: Boolean = true,
+    val hitlSensitiveKeywords: List<String> = DEFAULT_HITL_SENSITIVE_KEYWORDS,
+    val shakePanicStopEnabled: Boolean = false,
+    val scopedTokens: List<ScopedBearerToken> = emptyList(),
+    val liveBrowserMirrorEnabled: Boolean = false
 )
 
 data class McpToolSpec(

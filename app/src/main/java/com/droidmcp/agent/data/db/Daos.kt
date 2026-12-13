@@ -53,6 +53,9 @@ interface BlockedPackageDao {
     @Query("UPDATE blocked_packages SET enabled = :enabled WHERE packageName = :packageName")
     suspend fun updateEnabled(packageName: String, enabled: Boolean)
 
+    @Query("UPDATE blocked_packages SET privacyMode = :privacyMode, enabled = :enabled WHERE packageName = :packageName")
+    suspend fun updatePrivacyMode(packageName: String, privacyMode: String, enabled: Boolean)
+
     @Query("DELETE FROM blocked_packages WHERE packageName = :packageName")
     suspend fun deleteByPackageName(packageName: String)
 }
@@ -73,4 +76,22 @@ interface AuditLogDao {
 
     @Query("DELETE FROM audit_logs WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY timestampMs DESC LIMIT 1000)")
     suspend fun pruneOldLogs()
+}
+
+@Dao
+interface MacroDao {
+    @Query("SELECT * FROM macros ORDER BY createdAtMs DESC")
+    fun observeAll(): Flow<List<MacroEntity>>
+
+    @Query("SELECT * FROM macros ORDER BY createdAtMs DESC")
+    suspend fun getAll(): List<MacroEntity>
+
+    @Query("SELECT * FROM macros WHERE LOWER(name) = LOWER(:name) LIMIT 1")
+    suspend fun findByName(name: String): MacroEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(macro: MacroEntity): Long
+
+    @Query("DELETE FROM macros WHERE id = :id")
+    suspend fun deleteById(id: Long)
 }

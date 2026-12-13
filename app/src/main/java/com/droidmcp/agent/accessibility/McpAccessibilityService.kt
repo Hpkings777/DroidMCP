@@ -28,6 +28,11 @@ class McpAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        val recorder = if (com.droidmcp.agent.mcp.MacroRecorder.isRecordingActive) {
+            com.droidmcp.agent.mcp.MacroRecorder.activeRecorder
+        } else {
+            null
+        }
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
             AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
@@ -45,12 +50,35 @@ class McpAccessibilityService : AccessibilityService() {
                     }
                 } else if (!activePkg.isNullOrBlank()) {
                     _currentForegroundPackage.value = activePkg
+                    if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                        recorder?.recordAppSwitch(activePkg, packageName)
+                    }
+                }
+            }
+            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
+                bumpUiEventVersion()
+                if (recorder != null && event.packageName?.toString() != packageName) {
+                    val src = runCatching { event.source }.getOrNull()
+                    val text = src?.text?.toString()
+                        ?: event.text.firstOrNull()?.toString()
+                    val desc = src?.contentDescription?.toString()
+                        ?: event.contentDescription?.toString()
+                    val resId = src?.viewIdResourceName
+                    recorder.recordClick(text = text, contentDescription = desc, viewIdResourceName = resId)
                 }
             }
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
-            AccessibilityEvent.TYPE_VIEW_SCROLLED,
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
+                bumpUiEventVersion()
+            }
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
                 bumpUiEventVersion()
+                if (recorder != null && event.packageName?.toString() != packageName) {
+                    val typed = event.text.joinToString("").trim()
+                    if (typed.isNotEmpty()) {
+                        recorder.recordTextInput(typed)
+                    }
+                }
             }
         }
     }

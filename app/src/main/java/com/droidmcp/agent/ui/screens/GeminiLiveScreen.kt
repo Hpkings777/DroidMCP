@@ -10,6 +10,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -46,6 +47,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.BluetoothAudio
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CheckCircle
@@ -56,14 +58,17 @@ import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.RemoveRedEye
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Visibility
@@ -94,7 +99,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -103,6 +111,8 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.droidmcp.agent.domain.VoiceBehaviorPreset
+import com.droidmcp.agent.live.AudioOutputRoute
 import com.droidmcp.agent.live.GeminiLiveModelInfo
 import com.droidmcp.agent.live.GeminiLiveUiState
 import com.droidmcp.agent.live.GeminiVoiceCatalog
@@ -115,17 +125,26 @@ import com.example.ui.theme.DotoDisplayFamily
 import com.example.ui.theme.JetBrainsMonoFamily
 import kotlinx.coroutines.delay
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun GeminiLiveScreen(
     liveState: GeminiLiveUiState,
     savedApiKey: String,
+    bottomBarInsetDp: Int = 86,
     onClose: () -> Unit,
     onConnectVoice: () -> Unit,
     onDisconnect: () -> Unit,
     onReconnect: () -> Unit = onConnectVoice,
     onToggleMicMute: () -> Unit,
+    onPttPressChange: (Boolean) -> Unit = {},
+    onTogglePushToTalk: (Boolean) -> Unit = {},
+    onTogglePocketMode: (Boolean) -> Unit = {},
     onTogglePause: () -> Unit,
     onToggleSpeakerMute: () -> Unit,
+    onCycleAudioRoute: () -> Unit = {},
+    onCaptureScreen: () -> Unit = {},
+    onToggleLiveWatch: () -> Unit = {},
+    onMinimizeToFloatingHud: () -> Unit = {},
     onInterrupt: () -> Unit,
     onSendText: (String) -> Unit,
     onSaveApiKeyAndFetchModels: (String) -> Unit,
@@ -137,14 +156,27 @@ fun GeminiLiveScreen(
     overlayGranted: Boolean = true,
     onToggleFloatDock: (Boolean) -> Unit = {},
     onRequestOverlayPermission: () -> Unit = {},
+    behaviorPreset: VoiceBehaviorPreset = VoiceBehaviorPreset.FAST_BRIEF,
+    customInstructions: String = "",
+    personalMemory: List<String> = emptyList(),
+    localFastPathEnabled: Boolean = true,
+    otpAutoCopyEnabled: Boolean = true,
+    onSelectBehaviorPreset: (VoiceBehaviorPreset) -> Unit = {},
+    onSaveCustomInstructions: (String) -> Unit = {},
+    onAddPersonalMemory: (String) -> Unit = {},
+    onRemovePersonalMemory: (String) -> Unit = {},
+    onToggleLocalFastPath: (Boolean) -> Unit = {},
+    onToggleOtpAutoCopy: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     var apiKeyDraft by remember(savedApiKey) { mutableStateOf(savedApiKey) }
     var showApiKey by remember { mutableStateOf(false) }
     var setupExpanded by rememberSaveable { mutableStateOf(savedApiKey.isBlank()) }
     var textBarVisible by rememberSaveable { mutableStateOf(false) }
     var textPrompt by rememberSaveable { mutableStateOf("") }
+    var pendingStarterPrompt by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(savedApiKey) {
         if (savedApiKey.isNotBlank() && liveState.availableModels.isEmpty() && !liveState.fetchingModels) {
@@ -152,6 +184,15 @@ fun GeminiLiveScreen(
         }
         if (savedApiKey.isBlank()) {
             setupExpanded = true
+        }
+    }
+
+    LaunchedEffect(liveState.isConnected, pendingStarterPrompt) {
+        val queued = pendingStarterPrompt
+        if (liveState.isConnected && !queued.isNullOrBlank()) {
+            pendingStarterPrompt = null
+            delay(280L)
+            onSendText(queued)
         }
     }
 
@@ -232,10 +273,20 @@ fun GeminiLiveScreen(
                 .navigationBarsPadding()
                 .imePadding()
                 .widthIn(max = 680.dp)
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = (10 + bottomBarInsetDp).dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // 1. Top Liquid Glass Header Bar
+            // 1. Compact Liquid Glass Header Bar with Progressive-Disclosure Voice & Model Pill
+            val shortModelLabel = remember(liveState.selectedModelId) {
+                val id = liveState.selectedModelId
+                when {
+                    id.contains("4.0") -> "4.0 Live"
+                    id.contains("3.1") -> "3.1 Live"
+                    id.contains("2.5") -> "2.5 Audio"
+                    id.contains("2.0") -> "2.0 Live"
+                    else -> id.substringAfter("gemini-").take(12).ifBlank { "Live" }
+                }
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -245,88 +296,125 @@ fun GeminiLiveScreen(
                     icon = Icons.AutoMirrored.Filled.ArrowBack,
                     contentDescription = "Back to Control",
                     onClick = onClose,
-                    size = 44.dp,
-                    iconSize = 19.dp,
+                    size = 42.dp,
+                    iconSize = 18.dp,
                     backdrop = backdrop,
                     testTag = "live_close_button"
                 )
 
+                val headerPillInteraction = remember { MutableInteractionSource() }
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier
                         .weight(1f)
-                        .padding(horizontal = 10.dp)
+                        .padding(horizontal = 8.dp)
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(
+                                if (setupExpanded || savedApiKey.isBlank()) VoiceAccentBlue.copy(alpha = 0.16f)
+                                else Color.White.copy(alpha = 0.07f)
+                            )
+                            .border(
+                                width = 1.dp,
+                                color = when {
+                                    savedApiKey.isBlank() -> VoiceAccentAmber.copy(alpha = 0.65f)
+                                    setupExpanded -> VoiceAccentBlue.copy(alpha = 0.58f)
+                                    else -> Color.White.copy(alpha = 0.16f)
+                                },
+                                shape = RoundedCornerShape(999.dp)
+                            )
+                            .clickable(
+                                interactionSource = headerPillInteraction,
+                                indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.35f)),
+                                onClick = { setupExpanded = !setupExpanded }
+                            )
+                            .padding(horizontal = 12.dp, vertical = 7.dp)
+                            .testTag("live_header_model_pill"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         Box(
                             modifier = Modifier
                                 .size(7.dp)
                                 .clip(CircleShape)
-                                .background(statusAccent)
+                                .background(if (savedApiKey.isBlank()) VoiceAccentAmber else statusAccent)
                         )
-                        Spacer(modifier = Modifier.width(7.dp))
                         Text(
-                            text = "VOICE CONTROL",
-                            style = MaterialTheme.typography.titleMedium.copy(
-                                fontFamily = DotoDisplayFamily,
-                                fontWeight = FontWeight.ExtraBold,
-                                fontSize = 17.sp,
-                                letterSpacing = 1.4.sp
+                            text = "${liveState.selectedVoiceName} • $shortModelLabel",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontFamily = JetBrainsMonoFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 11.5.sp
                             ),
-                            color = VoiceSilverText
+                            color = VoiceSilverText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Icon(
+                            imageVector = if (setupExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = "Voice Control Settings",
+                            tint = VoiceMutedText,
+                            modifier = Modifier.size(15.dp)
                         )
                     }
-                    Spacer(modifier = Modifier.height(2.dp))
+                    Spacer(modifier = Modifier.height(3.dp))
                     VoiceStatusSubtitle(
                         status = liveState.status,
                         startedAtMs = liveState.sessionStartedAtMs,
-                        selectedVoiceName = liveState.selectedVoiceName,
+                        selectedVoiceName = if (liveState.isReconnecting) "Reconnecting" else if (liveState.pushToTalkEnabled) "PTT" else "Hands-Free",
                         enabledToolsCount = liveState.enabledToolsCount,
                         accentColor = statusAccent
                     )
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val routeIcon = when (liveState.audioRoute) {
+                        AudioOutputRoute.BLUETOOTH -> Icons.Default.BluetoothAudio
+                        AudioOutputRoute.SPEAKER -> Icons.AutoMirrored.Filled.VolumeUp
+                        AudioOutputRoute.AUTO -> if (liveState.bluetoothAvailable) Icons.Default.Headphones else Icons.AutoMirrored.Filled.VolumeUp
+                    }
+                    LiquidGlassIconButton(
+                        icon = routeIcon,
+                        contentDescription = "Audio output route: ${liveState.audioRoute.label}",
+                        onClick = onCycleAudioRoute,
+                        size = 42.dp,
+                        iconSize = 18.dp,
+                        active = liveState.audioRoute == AudioOutputRoute.BLUETOOTH || liveState.bluetoothAvailable,
+                        accentColor = if (liveState.audioRoute == AudioOutputRoute.BLUETOOTH) VoiceAccentTeal else VoiceAccentBlue,
+                        backdrop = backdrop,
+                        testTag = "live_audio_route_button"
+                    )
                     if (liveState.transcript.isNotEmpty()) {
                         LiquidGlassIconButton(
                             icon = Icons.Default.DeleteSweep,
                             contentDescription = "Clear Transcript",
                             onClick = onClearTranscript,
-                            size = 44.dp,
+                            size = 42.dp,
                             iconSize = 18.dp,
                             backdrop = backdrop,
                             testTag = "live_clear_transcript_button"
                         )
-                    }
-                    Box {
+                    } else {
                         LiquidGlassIconButton(
                             icon = Icons.Default.Tune,
                             contentDescription = "Voice Control Settings",
                             onClick = { setupExpanded = !setupExpanded },
-                            size = 44.dp,
+                            size = 42.dp,
                             iconSize = 18.dp,
                             active = setupExpanded || savedApiKey.isBlank(),
                             accentColor = if (savedApiKey.isBlank()) VoiceAccentAmber else VoiceAccentBlue,
                             backdrop = backdrop,
                             testTag = "live_settings_button"
                         )
-                        if (savedApiKey.isBlank()) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(3.dp)
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(VoiceAccentAmber)
-                            )
-                        }
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
-            // 2. Collapsible Liquid Glass Settings Panel (Voice Picker + API Key + Model + Floating HUD)
+            // 2. Collapsible Liquid Glass Settings Panel (Voice Picker + API Key + Model + Modes)
             AnimatedVisibility(
                 visible = setupExpanded,
                 enter = expandVertically() + fadeIn(),
@@ -362,6 +450,21 @@ fun GeminiLiveScreen(
                     overlayGranted = overlayGranted,
                     onToggleFloatDock = onToggleFloatDock,
                     onRequestOverlayPermission = onRequestOverlayPermission,
+                    pushToTalkEnabled = liveState.pushToTalkEnabled,
+                    onTogglePushToTalk = onTogglePushToTalk,
+                    pocketModeEnabled = liveState.pocketModeEnabled,
+                    onTogglePocketMode = onTogglePocketMode,
+                    behaviorPreset = behaviorPreset,
+                    customInstructions = customInstructions,
+                    personalMemory = personalMemory,
+                    localFastPathEnabled = localFastPathEnabled,
+                    otpAutoCopyEnabled = otpAutoCopyEnabled,
+                    onSelectBehaviorPreset = onSelectBehaviorPreset,
+                    onSaveCustomInstructions = onSaveCustomInstructions,
+                    onAddPersonalMemory = onAddPersonalMemory,
+                    onRemovePersonalMemory = onRemovePersonalMemory,
+                    onToggleLocalFastPath = onToggleLocalFastPath,
+                    onToggleOtpAutoCopy = onToggleOtpAutoCopy,
                     onCollapse = { setupExpanded = false },
                     backdrop = backdrop
                 )
@@ -453,31 +556,58 @@ fun GeminiLiveScreen(
                     Text(
                         text = when {
                             savedApiKey.isBlank() -> "Add your Gemini API key in Settings to enable Voice Control"
-                            isSessionActive && liveState.micMuted -> "Connected • Unmute mic or send a silent command"
-                            isSessionActive -> "Speak naturally — Voice Control can inspect & operate your phone"
-                            else -> "Direct hands-free Voice Control • ${liveState.enabledToolsCount} Android tools"
+                            isSessionActive && liveState.pushToTalkEnabled -> "Push-to-Talk active • Hold the mic button while speaking"
+                            isSessionActive && liveState.micMuted -> "Connected • Unmute mic or tap a starter prompt"
+                            isSessionActive -> "Speak naturally — Voice Control can see & operate your phone"
+                            else -> "Tap START or pick an instant prompt below"
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = VoiceMutedText,
                         modifier = Modifier.padding(horizontal = 16.dp)
                     )
                     Spacer(modifier = Modifier.height(14.dp))
-                    if (isSessionActive) {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.padding(horizontal = 4.dp)
+                    if (savedApiKey.isNotBlank()) {
+                        val triggerStarter: (String) -> Unit = { prompt ->
+                            if (liveState.isConnected) {
+                                onSendText(prompt)
+                            } else {
+                                pendingStarterPrompt = prompt
+                                onConnectVoice()
+                            }
+                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 6.dp)
                         ) {
                             LiquidGlassPillButton(
-                                text = "Battery & Wi-Fi",
-                                onClick = { onSendText("Check my phone's battery level, network, and current screen.") },
+                                text = "Check my latest notifications",
+                                onClick = { triggerStarter("Check my latest notifications and give me a quick summary.") },
                                 accentColor = VoiceAccentBlue,
-                                backdrop = backdrop
+                                backdrop = backdrop,
+                                testTag = "live_starter_notifications"
                             )
                             LiquidGlassPillButton(
-                                text = "Read screen",
-                                onClick = { onSendText("Extract what is currently visible on my screen and summarize it briefly.") },
+                                text = "Open YouTube",
+                                onClick = { triggerStarter("Open YouTube on my phone.") },
                                 accentColor = VoiceAccentTeal,
-                                backdrop = backdrop
+                                backdrop = backdrop,
+                                testTag = "live_starter_youtube"
+                            )
+                            LiquidGlassPillButton(
+                                text = "What's on my screen?",
+                                onClick = {
+                                    if (liveState.isConnected) {
+                                        onCaptureScreen()
+                                    } else {
+                                        triggerStarter("What is currently visible on my screen? Summarize it briefly.")
+                                    }
+                                },
+                                accentColor = VoiceAccentMint,
+                                backdrop = backdrop,
+                                testTag = "live_starter_screen"
                             )
                         }
                     }
@@ -498,22 +628,92 @@ fun GeminiLiveScreen(
                 }
             }
 
-            // 6. Instant Barge-In / Interrupt Pill while speaking
+            // 6. Active Session Quick Pill Bar: See Screen / Live Watch + Float Over Apps + Interrupt
             AnimatedVisibility(
-                visible = liveState.status == LiveSessionStatus.SPEAKING,
+                visible = isSessionActive,
                 enter = fadeIn() + expandVertically(),
                 exit = fadeOut() + shrinkVertically()
             ) {
-                Box(modifier = Modifier.padding(bottom = 8.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    // Vision pill: tap = See Screen snapshot, long-press = toggle Live Watch (~0.5 FPS)
+                    val visionColor = if (liveState.liveWatchEnabled) VoiceAccentMint else VoiceAccentTeal
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(
+                                if (liveState.liveWatchEnabled) visionColor.copy(alpha = 0.22f)
+                                else Color.White.copy(alpha = 0.08f)
+                            )
+                            .border(
+                                width = 1.dp,
+                                color = visionColor.copy(alpha = if (liveState.liveWatchEnabled) 0.72f else 0.36f),
+                                shape = RoundedCornerShape(999.dp)
+                            )
+                            .pointerInput(liveState.isConnected, liveState.liveWatchEnabled) {
+                                detectTapGestures(
+                                    onTap = {
+                                        if (liveState.isConnected) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onCaptureScreen()
+                                        }
+                                    },
+                                    onLongPress = {
+                                        if (liveState.isConnected) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            onToggleLiveWatch()
+                                        }
+                                    }
+                                )
+                            }
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                            .testTag("live_vision_button"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.RemoveRedEye,
+                            contentDescription = "See Screen or Hold for Live Watch",
+                            tint = visionColor,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = if (liveState.liveWatchEnabled) "LIVE WATCH" else "SEE SCREEN",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.sp
+                            ),
+                            color = if (liveState.liveWatchEnabled) visionColor else VoiceSilverText
+                        )
+                    }
+
                     LiquidGlassPillButton(
-                        text = "INTERRUPT",
-                        leadingIcon = Icons.Default.StopCircle,
-                        onClick = onInterrupt,
-                        accentColor = VoiceAccentAmber,
+                        text = "FLOAT OVER APPS",
+                        leadingIcon = Icons.Default.PictureInPictureAlt,
+                        onClick = onMinimizeToFloatingHud,
+                        accentColor = VoiceAccentBlue,
                         highlighted = true,
                         backdrop = backdrop,
-                        testTag = "live_interrupt_button"
+                        testTag = "live_float_handoff_button"
                     )
+
+                    if (liveState.status == LiveSessionStatus.SPEAKING) {
+                        LiquidGlassPillButton(
+                            text = "STOP",
+                            leadingIcon = Icons.Default.StopCircle,
+                            onClick = onInterrupt,
+                            accentColor = VoiceAccentAmber,
+                            highlighted = true,
+                            backdrop = backdrop,
+                            testTag = "live_interrupt_button"
+                        )
+                    }
                 }
             }
 
@@ -596,19 +796,74 @@ fun GeminiLiveScreen(
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                LiquidGlassIconButton(
-                    icon = if (liveState.micMuted) Icons.Default.MicOff else Icons.Default.Mic,
-                    contentDescription = if (liveState.micMuted) "Unmute Microphone" else "Mute Microphone",
-                    label = if (liveState.micMuted) "MUTED" else "MIC",
-                    onClick = onToggleMicMute,
-                    size = 52.dp,
-                    iconSize = 20.dp,
-                    active = liveState.isConnected && !liveState.micMuted && !liveState.isPaused,
-                    accentColor = if (liveState.micMuted) VoiceAccentAmber else VoiceAccentBlue,
-                    tintColor = if (liveState.micMuted) VoiceAccentAmber else VoiceSilverText,
-                    backdrop = backdrop,
-                    testTag = "live_mic_button"
-                )
+                if (liveState.pushToTalkEnabled) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(52.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (liveState.isPttHolding) VoiceAccentBlue.copy(alpha = 0.28f)
+                                    else Color.White.copy(alpha = 0.08f)
+                                )
+                                .border(
+                                    width = if (liveState.isPttHolding) 1.5.dp else 1.dp,
+                                    color = if (liveState.isPttHolding) VoiceAccentBlue else Color.White.copy(alpha = 0.20f),
+                                    shape = CircleShape
+                                )
+                                .pointerInput(liveState.isConnected) {
+                                    detectTapGestures(
+                                        onPress = {
+                                            if (liveState.isConnected) {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                onPttPressChange(true)
+                                                try {
+                                                    tryAwaitRelease()
+                                                } finally {
+                                                    onPttPressChange(false)
+                                                }
+                                            }
+                                        }
+                                    )
+                                }
+                                .testTag("live_mic_button"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (liveState.isPttHolding) Icons.Default.Mic else Icons.Default.MicOff,
+                                contentDescription = "Hold to Talk",
+                                tint = if (liveState.isPttHolding) VoiceAccentBlue else VoiceSilverText,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Text(
+                            text = if (liveState.isPttHolding) "TALKING" else "HOLD",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.SemiBold
+                            ),
+                            color = if (liveState.isPttHolding) VoiceAccentBlue else VoiceMutedText
+                        )
+                    }
+                } else {
+                    LiquidGlassIconButton(
+                        icon = if (liveState.micMuted) Icons.Default.MicOff else Icons.Default.Mic,
+                        contentDescription = if (liveState.micMuted) "Unmute Microphone" else "Mute Microphone",
+                        label = if (liveState.micMuted) "MUTED" else "MIC",
+                        onClick = onToggleMicMute,
+                        size = 52.dp,
+                        iconSize = 20.dp,
+                        active = liveState.isConnected && !liveState.micMuted && !liveState.isPaused,
+                        accentColor = if (liveState.micMuted) VoiceAccentAmber else VoiceAccentBlue,
+                        tintColor = if (liveState.micMuted) VoiceAccentAmber else VoiceSilverText,
+                        backdrop = backdrop,
+                        testTag = "live_mic_button"
+                    )
+                }
 
                 LiquidGlassIconButton(
                     icon = if (liveState.isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
@@ -743,10 +998,27 @@ private fun VoiceSetupGlassPanel(
     overlayGranted: Boolean,
     onToggleFloatDock: (Boolean) -> Unit,
     onRequestOverlayPermission: () -> Unit,
+    pushToTalkEnabled: Boolean,
+    onTogglePushToTalk: (Boolean) -> Unit,
+    pocketModeEnabled: Boolean,
+    onTogglePocketMode: (Boolean) -> Unit,
+    behaviorPreset: VoiceBehaviorPreset,
+    customInstructions: String,
+    personalMemory: List<String>,
+    localFastPathEnabled: Boolean,
+    otpAutoCopyEnabled: Boolean,
+    onSelectBehaviorPreset: (VoiceBehaviorPreset) -> Unit,
+    onSaveCustomInstructions: (String) -> Unit,
+    onAddPersonalMemory: (String) -> Unit,
+    onRemovePersonalMemory: (String) -> Unit,
+    onToggleLocalFastPath: (Boolean) -> Unit,
+    onToggleOtpAutoCopy: (Boolean) -> Unit,
     onCollapse: () -> Unit,
     backdrop: LiquidGlassBackdropState
 ) {
     var showAllVoices by rememberSaveable { mutableStateOf(false) }
+    var customDraft by remember(customInstructions) { mutableStateOf(customInstructions) }
+    var memoryDraft by remember { mutableStateOf("") }
     val scrollState = rememberScrollState()
 
     LiquidGlassCard(
@@ -1138,6 +1410,350 @@ private fun VoiceSetupGlassPanel(
                     ),
                     modifier = Modifier.testTag("live_float_dock_switch")
                 )
+            }
+
+            // Section D: Push-to-Talk vs Hands-Free VAD Toggle
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color.White.copy(alpha = 0.04f))
+                    .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                    Text(
+                        text = "Push-to-Talk Mode",
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = VoiceSilverText
+                    )
+                    Text(
+                        text = if (pushToTalkEnabled) {
+                            "Hold mic button to stream audio (ideal for noisy environments)"
+                        } else {
+                            "Hands-Free VAD listening continuously when unmuted"
+                        },
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        color = VoiceMutedText
+                    )
+                }
+                Switch(
+                    checked = pushToTalkEnabled,
+                    onCheckedChange = onTogglePushToTalk,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = VoiceAccentTeal.copy(alpha = 0.72f),
+                        uncheckedThumbColor = Color.White.copy(alpha = 0.72f),
+                        uncheckedTrackColor = Color.White.copy(alpha = 0.14f)
+                    ),
+                    modifier = Modifier.testTag("live_ptt_switch")
+                )
+            }
+
+            // Section E: Pocket Mode (Earbuds / Screen Off)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color.White.copy(alpha = 0.04f))
+                    .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                    Text(
+                        text = "Pocket Mode (Screen Off)",
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = VoiceSilverText
+                    )
+                    Text(
+                        text = "Keep Voice Control & Bluetooth earbuds active when the screen turns off",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        color = VoiceMutedText
+                    )
+                }
+                Switch(
+                    checked = pocketModeEnabled,
+                    onCheckedChange = onTogglePocketMode,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = VoiceAccentMint.copy(alpha = 0.72f),
+                        uncheckedThumbColor = Color.White.copy(alpha = 0.72f),
+                        uncheckedTrackColor = Color.White.copy(alpha = 0.14f)
+                    ),
+                    modifier = Modifier.testTag("live_pocket_mode_switch")
+                )
+            }
+
+            // Section F: Hybrid Local Command Fast-Path Toggle
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color.White.copy(alpha = 0.04f))
+                    .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                    Text(
+                        text = "Instant Local Fast-Path",
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = VoiceSilverText
+                    )
+                    Text(
+                        text = "Execute volume, flashlight, home, back, screenshot & app launches in <50ms locally",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        color = VoiceMutedText
+                    )
+                }
+                Switch(
+                    checked = localFastPathEnabled,
+                    onCheckedChange = onToggleLocalFastPath,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = VoiceAccentBlue.copy(alpha = 0.72f),
+                        uncheckedThumbColor = Color.White.copy(alpha = 0.72f),
+                        uncheckedTrackColor = Color.White.copy(alpha = 0.14f)
+                    ),
+                    modifier = Modifier.testTag("live_local_fast_path_switch")
+                )
+            }
+
+            // Section G: Smart Notification Rule (Auto-Copy 6-Digit OTPs)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color.White.copy(alpha = 0.04f))
+                    .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                    Text(
+                        text = "Auto-Copy 6-Digit OTPs",
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = VoiceSilverText
+                    )
+                    Text(
+                        text = "Automatically copy verification codes from incoming notifications to Android's sensitive clipboard",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        color = VoiceMutedText
+                    )
+                }
+                Switch(
+                    checked = otpAutoCopyEnabled,
+                    onCheckedChange = onToggleOtpAutoCopy,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = VoiceAccentTeal.copy(alpha = 0.72f),
+                        uncheckedThumbColor = Color.White.copy(alpha = 0.72f),
+                        uncheckedTrackColor = Color.White.copy(alpha = 0.14f)
+                    ),
+                    modifier = Modifier.testTag("live_otp_auto_copy_switch")
+                )
+            }
+
+            // Section H: Behavior Presets & Custom Instructions
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color.White.copy(alpha = 0.04f))
+                    .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(12.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "BEHAVIOR PRESET & INSTRUCTIONS",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = JetBrainsMonoFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 10.sp,
+                        letterSpacing = 0.6.sp
+                    ),
+                    color = VoiceSilverText
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    VoiceBehaviorPreset.entries.forEach { preset ->
+                        val selected = preset == behaviorPreset
+                        val chipInteraction = remember { MutableInteractionSource() }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    if (selected) VoiceAccentBlue.copy(alpha = 0.20f)
+                                    else Color.White.copy(alpha = 0.04f)
+                                )
+                                .border(
+                                    width = 1.dp,
+                                    color = if (selected) VoiceAccentBlue.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.12f),
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                .clickable(
+                                    interactionSource = chipInteraction,
+                                    indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.35f)),
+                                    onClick = { onSelectBehaviorPreset(preset) }
+                                )
+                                .padding(vertical = 8.dp, horizontal = 6.dp)
+                                .testTag("voice_preset_${preset.name.lowercase()}"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = preset.label,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    fontSize = 10.5.sp
+                                ),
+                                color = if (selected) VoiceSilverText else VoiceMutedText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = customDraft,
+                    onValueChange = { customDraft = it },
+                    maxLines = 3,
+                    label = { Text("Custom Instructions (optional)", color = VoiceMutedText) },
+                    placeholder = { Text("e.g. Always confirm before sending messages…", color = Color.White.copy(alpha = 0.30f)) },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = VoiceSilverText,
+                        unfocusedTextColor = VoiceSilverText,
+                        focusedBorderColor = VoiceAccentBlue,
+                        unfocusedBorderColor = Color.White.copy(alpha = 0.18f),
+                        cursorColor = VoiceAccentBlue
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("voice_custom_instructions_input")
+                )
+                if (customDraft.trim() != customInstructions.trim()) {
+                    LiquidGlassPillButton(
+                        text = "SAVE INSTRUCTIONS",
+                        onClick = { onSaveCustomInstructions(customDraft) },
+                        accentColor = VoiceAccentBlue,
+                        highlighted = true,
+                        backdrop = backdrop,
+                        testTag = "voice_save_instructions_button"
+                    )
+                }
+            }
+
+            // Section I: Editable Personal Memory List
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color.White.copy(alpha = 0.04f))
+                    .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(12.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "PERSONAL MEMORY (${personalMemory.size})",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = JetBrainsMonoFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 10.sp,
+                        letterSpacing = 0.6.sp
+                    ),
+                    color = VoiceSilverText
+                )
+                if (personalMemory.isEmpty()) {
+                    Text(
+                        text = "Add concise personal facts (e.g. \"Home city is Austin\", \"Prefer WhatsApp over SMS\") appended to Voice Control.",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        color = VoiceMutedText
+                    )
+                } else {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        personalMemory.forEach { fact ->
+                            val removeInteraction = remember { MutableInteractionSource() }
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(VoiceAccentTeal.copy(alpha = 0.14f))
+                                    .border(1.dp, VoiceAccentTeal.copy(alpha = 0.40f), RoundedCornerShape(999.dp))
+                                    .clickable(
+                                        interactionSource = removeInteraction,
+                                        indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.3f)),
+                                        onClick = { onRemovePersonalMemory(fact) }
+                                    )
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Text(
+                                    text = fact,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+                                    color = VoiceSilverText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Remove memory item",
+                                    tint = VoiceMutedText,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = memoryDraft,
+                        onValueChange = { memoryDraft = it },
+                        singleLine = true,
+                        placeholder = { Text("Add a memory fact…", color = Color.White.copy(alpha = 0.30f)) },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = VoiceSilverText,
+                            unfocusedTextColor = VoiceSilverText,
+                            focusedBorderColor = VoiceAccentTeal,
+                            unfocusedBorderColor = Color.White.copy(alpha = 0.18f),
+                            cursorColor = VoiceAccentTeal
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("voice_memory_input")
+                    )
+                    LiquidGlassPillButton(
+                        text = "ADD",
+                        onClick = {
+                            if (memoryDraft.isNotBlank()) {
+                                onAddPersonalMemory(memoryDraft)
+                                memoryDraft = ""
+                            }
+                        },
+                        enabled = memoryDraft.isNotBlank(),
+                        accentColor = VoiceAccentTeal,
+                        highlighted = true,
+                        backdrop = backdrop,
+                        testTag = "voice_memory_add_button"
+                    )
+                }
             }
 
             Row(

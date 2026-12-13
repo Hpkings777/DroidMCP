@@ -8,21 +8,28 @@ import com.droidmcp.agent.data.config.SecureConfigStore
 import com.droidmcp.agent.data.db.AuditLogEntity
 import com.droidmcp.agent.data.db.AuditRepository
 import com.droidmcp.agent.data.db.BlockedPackageEntity
+import com.droidmcp.agent.data.db.MacroEntity
+import com.droidmcp.agent.data.db.MacroRepository
 import com.droidmcp.agent.data.db.PolicyRepository
 import com.droidmcp.agent.data.db.ToolPolicyEntity
 import com.droidmcp.agent.domain.AgentConfig
 import com.droidmcp.agent.domain.AgentPillState
+import com.droidmcp.agent.domain.AppPrivacyMode
 import com.droidmcp.agent.domain.ExecutionTier
 import com.droidmcp.agent.domain.HitlRequest
 import com.droidmcp.agent.domain.PermissionSnapshot
 import com.droidmcp.agent.domain.PillAnchorPosition
 import com.droidmcp.agent.domain.ServerMetrics
 import com.droidmcp.agent.domain.SurvivalDiagnosticResult
+import com.droidmcp.agent.domain.TokenScope
 import com.droidmcp.agent.domain.TunnelProviderType
 import com.droidmcp.agent.domain.TunnelState
+import com.droidmcp.agent.domain.VoiceBehaviorPreset
 import com.droidmcp.agent.domain.WakeLockMode
 import com.droidmcp.agent.live.GeminiLiveSessionController
 import com.droidmcp.agent.live.GeminiLiveUiState
+import com.droidmcp.agent.mcp.MacroRecorder
+import com.droidmcp.agent.mcp.MacroStep
 import com.droidmcp.agent.mcp.McpClientPreset
 import com.droidmcp.agent.mcp.McpClientPresets
 import com.droidmcp.agent.mcp.McpHttpServer
@@ -31,6 +38,7 @@ import com.droidmcp.agent.mcp.McpTrafficBus
 import com.droidmcp.agent.mcp.McpTrafficEvent
 import com.droidmcp.agent.security.AccessControlEngine
 import com.droidmcp.agent.security.AgentActivityBus
+import com.droidmcp.agent.security.PanicStopController
 import com.droidmcp.agent.service.DynamicAgentOverlayController
 import com.droidmcp.agent.service.GeminiLiveFloatingDockController
 import com.droidmcp.agent.service.McpHostForegroundService
@@ -90,7 +98,10 @@ class DroidMcpViewModel @Inject constructor(
     private val actionFxBus: ToolActionFxBus,
     private val okHttpClient: OkHttpClient,
     private val geminiLiveController: GeminiLiveSessionController,
-    private val floatingDockController: GeminiLiveFloatingDockController
+    private val floatingDockController: GeminiLiveFloatingDockController,
+    private val macroRepository: MacroRepository,
+    private val macroRecorder: MacroRecorder,
+    private val panicStopController: PanicStopController
 ) : ViewModel() {
 
     private val prettyJson = Json { prettyPrint = true; ignoreUnknownKeys = true }
@@ -115,6 +126,12 @@ class DroidMcpViewModel @Inject constructor(
 
     val auditLogs: StateFlow<List<AuditLogEntity>> = auditRepository.recentLogs
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val macros: StateFlow<List<MacroEntity>> = macroRepository.macros
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val isRecordingMacro: StateFlow<Boolean> = macroRecorder.isRecording
+    val recordedMacroSteps: StateFlow<List<MacroStep>> = macroRecorder.recordedSteps
 
     private val _localLanIp = MutableStateFlow("127.0.0.1")
     val localLanIp: StateFlow<String> = _localLanIp.asStateFlow()
@@ -224,6 +241,30 @@ class DroidMcpViewModel @Inject constructor(
         geminiLiveController.reconnectSession()
     }
 
+    fun cycleGeminiLiveAudioRoute() {
+        geminiLiveController.cycleAudioRoute()
+    }
+
+    fun captureVoiceScreen() {
+        geminiLiveController.captureAndStreamScreen()
+    }
+
+    fun toggleVoiceLiveWatch() {
+        geminiLiveController.toggleLiveWatchMode()
+    }
+
+    fun setVoicePushToTalkEnabled(enabled: Boolean) {
+        geminiLiveController.setPushToTalkEnabled(enabled)
+    }
+
+    fun setVoicePttHolding(holding: Boolean) {
+        geminiLiveController.setPttHolding(holding)
+    }
+
+    fun setVoicePocketModeEnabled(enabled: Boolean) {
+        geminiLiveController.setPocketModeEnabled(enabled)
+    }
+
     fun clearGeminiLiveTranscript() {
         geminiLiveController.clearTranscript()
     }
@@ -235,6 +276,42 @@ class DroidMcpViewModel @Inject constructor(
     fun updateGeminiLiveFloatDockEnabled(enabled: Boolean) {
         viewModelScope.launch {
             configStore.updateGeminiLiveFloatDockEnabled(enabled)
+        }
+    }
+
+    fun updateVoiceBehaviorPreset(preset: VoiceBehaviorPreset) {
+        viewModelScope.launch {
+            configStore.updateVoiceBehaviorPreset(preset)
+        }
+    }
+
+    fun updateVoiceCustomInstructions(instructions: String) {
+        viewModelScope.launch {
+            configStore.updateVoiceCustomInstructions(instructions)
+        }
+    }
+
+    fun addVoicePersonalMemory(fact: String) {
+        viewModelScope.launch {
+            configStore.addVoicePersonalMemory(fact)
+        }
+    }
+
+    fun removeVoicePersonalMemory(fact: String) {
+        viewModelScope.launch {
+            configStore.removeVoicePersonalMemory(fact)
+        }
+    }
+
+    fun updateVoiceLocalFastPathEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            configStore.updateVoiceLocalFastPathEnabled(enabled)
+        }
+    }
+
+    fun updateOtpAutoCopyEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            configStore.updateOtpAutoCopyEnabled(enabled)
         }
     }
 
@@ -514,10 +591,101 @@ class DroidMcpViewModel @Inject constructor(
         }
     }
 
+    fun setPackagePrivacyMode(packageName: String, mode: AppPrivacyMode) {
+        viewModelScope.launch {
+            policyRepository.setPackagePrivacyMode(packageName, mode)
+        }
+    }
+
     fun removeBlockedPackage(packageName: String) {
         viewModelScope.launch {
             policyRepository.removeBlockedPackage(packageName)
         }
+    }
+
+    // ── Phase 5: Privacy, Panic Stop, Scoped Tokens & Live Browser Mirror ───────────────────
+
+    fun updateAutoMaskSensitiveData(enabled: Boolean) {
+        viewModelScope.launch {
+            configStore.updateAutoMaskSensitiveData(enabled)
+        }
+    }
+
+    fun addHitlSensitiveKeyword(keyword: String) {
+        viewModelScope.launch {
+            configStore.addHitlSensitiveKeyword(keyword)
+        }
+    }
+
+    fun removeHitlSensitiveKeyword(keyword: String) {
+        viewModelScope.launch {
+            configStore.removeHitlSensitiveKeyword(keyword)
+        }
+    }
+
+    fun resetHitlSensitiveKeywords() {
+        viewModelScope.launch {
+            configStore.resetHitlSensitiveKeywords()
+        }
+    }
+
+    fun updateShakePanicStopEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            configStore.updateShakePanicStopEnabled(enabled)
+        }
+    }
+
+    fun triggerPanicStop() {
+        panicStopController.triggerPanicStop("User STOP ALL Button")
+    }
+
+    fun createScopedToken(name: String, scope: TokenScope) {
+        viewModelScope.launch {
+            configStore.createScopedToken(name, scope)
+        }
+    }
+
+    fun revokeScopedToken(id: String) {
+        viewModelScope.launch {
+            configStore.revokeScopedToken(id)
+        }
+    }
+
+    fun updateLiveBrowserMirrorEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            configStore.updateLiveBrowserMirrorEnabled(enabled)
+        }
+    }
+
+    // ── Recorded Macros ("Teach by Example") ────────────────────────────────────────────────
+
+    fun startMacroRecording() {
+        macroRecorder.startRecording()
+    }
+
+    fun cancelMacroRecording() {
+        macroRecorder.cancelRecording()
+    }
+
+    fun stopAndSaveMacro(name: String, description: String) {
+        val captured = macroRecorder.stopRecording()
+        if (captured.isEmpty() || name.isBlank()) return
+        viewModelScope.launch {
+            runCatching {
+                macroRepository.saveMacro(name = name, description = description, steps = captured)
+            }
+        }
+    }
+
+    fun deleteMacro(id: Long) {
+        viewModelScope.launch {
+            macroRepository.deleteMacro(id)
+        }
+    }
+
+    fun runMacro(name: String) {
+        val argsJson = buildJsonObject { put("name", name) }.toString()
+        runToolTest("run_macro", argsJson)
     }
 
     fun runToolTest(toolName: String, rawArgsJson: String) {
